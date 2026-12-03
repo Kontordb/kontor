@@ -1,0 +1,21 @@
+[package]
+name = "kontor-bench"
+description = "Kontor's M0 benchmarks: leaf encoding experiments (Q-10.1) and engine costs that inform rebuild cadence (Q-14.1). See BENCHMARKS.md."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-crypto = { path = "../kontor-crypto" }
+kontor-host-std = { path = "../kontor-host-std" }
+kontor-kv = { path = "../kontor-kv" }
+kontor-page = { path = "../kontor-page" }
+kontor-sim = { path = "../kontor-sim" }
+kontor-types = { path = "../kontor-types" }
+
+[lints]
+workspace = true

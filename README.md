@@ -24,6 +24,7 @@ Nothing here is usable yet.
 | `kontor-kv` | `no_std` | Single-process engine: committed log, conflict resolution over blinded IDs, deterministic cross-checked rebuilds, verified reads, subjects and shreds, offline writes, re-keying, crash recovery (spec docs 03, 04, 14; `ENGINE.md`) |
 | `kontor-host-std` | `std` | Capabilities on a Unix host: file-backed `BlockStore` with `fsync` durability, OS entropy, system clocks; the composition root's building blocks (D-67) |
 | `kontor-sim` | `std` | Deterministic simulator: seeded schedule, virtual time, fault-injecting disk (D-36) |
+| `kontor-bench` | `std` | M0 benchmarks: leaf encoding experiments (Q-10.1) and engine costs (Q-14.1); results in `BENCHMARKS.md` |
 | `xtask` | `std` | CI helpers: Defended Rust checks |
 | `lints/` (`kontor-lints`) | nightly | `dylint` lint rejecting interior-mutable statics and `thread_local!` everywhere (D-75); run with `cargo dylint --path lints --all` |
 
@@ -56,6 +57,11 @@ cargo audit
 
 Simulation failures print their seed; `Sim::new(seed)` replays the run
 exactly.
+
+TLA+ models of the commit protocol, page versioning and rebuilds live in
+[`tla/`](tla/README.md), with validation of simulator traces against the
+commit model; the nightly workflow runs them, along with long simulation
+and fuzzing runs.
 
 `unsafe` is denied everywhere except files registered in
 [`UNSAFE.md`](UNSAFE.md). Dependencies are vetted with `cargo-vet`
