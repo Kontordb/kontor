@@ -18,7 +18,7 @@ use crate::entry::{Anchor, Ciphertext, Entry, Limits, Origin, Sealed};
 use crate::header::{HEADER_LEN, Header, LogPageId, PageKind, TreePageId};
 use crate::log::{SignedStatement, Transaction, unpack};
 use crate::manifest::{AcceptedRoot, VerifiedLogManifest};
-use crate::tree::{ChildRef, LeafValue, Node};
+use crate::tree::{ChildRef, LeafEntry, LeafValue, Node};
 
 /// `H("kontor/v1/page-hash" || page)`: covers header, ciphertext, and tag,
 /// so storage nodes can check it without keys (doc 10 §3).
@@ -204,52 +204,107 @@ impl<S: CipherSuite> Page<Opened<S>> {
         &self.st.node
     }
 
+    /// The node's level: 0 for a leaf.
+    fn level(&self) -> u8 {
+        match &self.st.node {
+            Node::Leaf(_) => 0,
+            Node::Internal { level, .. } => *level,
+        }
+    }
+
+    /// Whether this page, verified and opened earlier, is what
+    /// [`RawPage::verify_root`] and [`Page::open`] would produce now for
+    /// `accepted`. Repeats their checks except hashing and decryption.
+    ///
+    /// For a cache of opened pages: sound only if the caller found this
+    /// page under the key `(root hash, root hash)`, that is, it was opened
+    /// from bytes hashing to the root's hash. The anchor check ties it to
+    /// that root.
+    pub fn is_root_of(&self, accepted: &AcceptedRoot<S>) -> bool {
+        let m = accepted.manifest();
+        let Some(root) = m.root else {
+            return false;
+        };
+        self.st.anchor == (Anchor::Tree { root: root.hash })
+            && matches!(self.st.header.kind, PageKind::Tree(id, _) if id == TreePageId { page_no: root.page_no, version: root.version })
+            && self.st.header.location == m.location
+    }
+
+    /// Whether this page, verified and opened earlier, is what
+    /// [`RawPage::verify_child`] and [`Page::open`] would produce now for
+    /// `child` of `parent`. Repeats their checks except hashing and
+    /// decryption.
+    ///
+    /// For a cache of opened pages: sound only if the caller found this
+    /// page under the key `(root hash, child.hash)`, that is, it was opened
+    /// from bytes hashing to `child.hash` under the same root as `parent`.
+    pub fn is_child_of(&self, parent: &Page<Opened<S>>, child: &ChildRef<S::Digest>) -> bool {
+        let Node::Internal { level, children } = &parent.st.node else {
+            return false;
+        };
+        children.iter().any(|(_, c)| c == child)
+            && self.st.anchor == parent.st.anchor
+            && matches!(self.st.header.kind, PageKind::Tree(id, _) if id == TreePageId { page_no: child.page_no, version: child.version })
+            && self.st.header.location == parent.st.header.location
+            && level.checked_sub(1) == Some(self.level())
+    }
+
     /// The leaf's entries, sealed, in key order.
     pub fn entries(&self) -> Vec<Entry<Sealed<S>>> {
         let Node::Leaf(entries) = &self.st.node else {
             return Vec::new();
         };
-        entries
-            .iter()
-            .map(|e| {
-                let (origin, ct) = match &e.value {
-                    LeafValue::Record {
-                        addr,
-                        position,
-                        sealed,
-                    } => (
-                        Origin::LeafRecord {
-                            key: e.key.clone(),
-                            addr: *addr,
-                            position: *position,
-                        },
-                        sealed.clone(),
-                    ),
-                    LeafValue::Merged {
-                        epoch,
-                        position,
-                        row_id,
-                        subject,
-                        sealed,
-                    } => (
-                        Origin::LeafMerged {
-                            key: e.key.clone(),
-                            epoch: *epoch,
-                            position: *position,
-                            row_id: *row_id,
-                            subject: *subject,
-                        },
-                        sealed.clone(),
-                    ),
-                };
-                Entry::new(Sealed {
-                    partition: self.st.header.location.partition,
-                    origin,
-                    anchor: self.st.anchor,
-                    ct,
-                })
-            })
-            .collect()
+        entries.iter().map(|e| self.sealed(e)).collect()
+    }
+
+    /// The leaf's entry for `key`, sealed, if there is one.
+    pub fn entry(&self, key: &[u8]) -> Option<Entry<Sealed<S>>> {
+        let Node::Leaf(entries) = &self.st.node else {
+            return None;
+        };
+        let i = entries
+            .binary_search_by(|e| e.key.as_slice().cmp(key))
+            .ok()?;
+        entries.get(i).map(|e| self.sealed(e))
+    }
+
+    fn sealed(&self, e: &LeafEntry) -> Entry<Sealed<S>> {
+        let (origin, ct) = match &e.value {
+            LeafValue::Record {
+                addr,
+                position,
+                sealed,
+            } => (
+                Origin::LeafRecord {
+                    key: e.key.clone(),
+                    addr: *addr,
+                    position: *position,
+                },
+                sealed.clone(),
+            ),
+            LeafValue::Merged {
+                epoch,
+                position,
+                row_id,
+                subject,
+                sealed,
+            } => (
+                Origin::LeafMerged {
+                    key: e.key.clone(),
+                    epoch: *epoch,
+                    position: *position,
+                    row_id: *row_id,
+                    subject: *subject,
+                },
+                sealed.clone(),
+            ),
+        };
+        Entry::new(Sealed {
+            partition: self.st.header.location.partition,
+            origin,
+            anchor: self.st.anchor,
+            ct,
+        })
     }
 }
 

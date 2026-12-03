@@ -67,6 +67,14 @@ simulation found them; the trace showed what the engine wrote):
   checked first, and page reads are retried before data is declared lost.
 - Read repairs were not synced, so a crash could undo one and leave a
   single copy.
+- A page of an unacknowledged commit recovered from one mirror (the
+  other's copy unsynced and lost in the crash) had a single copy until
+  the scrub, whose own read could rot it. The first good read now copies
+  a page to every mirror that has none. The model's scrub reads cannot
+  fault, so it could not show this.
+- A stale read during the recovery scan could hide a page's only good
+  copy from the index. A read that finds no copy now searches the
+  mirrors before declaring the page lost.
 
 ## Running
 

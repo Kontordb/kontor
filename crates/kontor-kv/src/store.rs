@@ -58,6 +58,8 @@ pub(crate) struct Store<S: CipherSuite, B> {
     repairs: u64,
     /// Repair copies appended since the last successful sync.
     unsynced_repairs: bool,
+    /// Tree pages verified and opened, for reads.
+    pub(crate) opened: crate::tree::OpenedPages<S>,
 }
 
 fn chunk_room<D: DigestBytes>(page_len: usize) -> Result<usize, KvError> {
@@ -83,6 +85,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             last: alloc::vec![None; n],
             repairs: 0,
             unsynced_repairs: false,
+            opened: crate::tree::OpenedPages::new(OPENED_PAGES),
         })
     }
 
@@ -170,10 +173,30 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 break;
             }
         }
+        if good.is_none() && io.is_none() {
+            good = self.search(h).await?;
+        }
         let Some(bytes) = good else {
             return Err(io.map_or(KvError::DataLoss, KvError::Io));
         };
-        for (m, pos) in bad {
+        // Mirrors with no copy at all get one too: a page recovered from a
+        // single mirror (the other copy unsynced and lost in a crash) is
+        // otherwise one fault from loss, and the next read of that copy
+        // could be the one that rots it (found by the simulation).
+        let held: Vec<usize> = self
+            .pages
+            .get(h)
+            .map(|c| c.iter().map(|(m, _)| *m).collect())
+            .unwrap_or_default();
+        let absent = (0..self.mirrors.len())
+            .filter(|m| !held.contains(m))
+            .map(|m| (m, None));
+        let repairs: Vec<(usize, Option<SegmentPos>)> = bad
+            .into_iter()
+            .map(|(m, pos)| (m, Some(pos)))
+            .chain(absent)
+            .collect();
+        for (m, old) in repairs {
             let buf = self.buf(&bytes)?;
             let Some(store) = self.mirrors.get(m) else {
                 continue;
@@ -182,7 +205,9 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 continue;
             };
             if let Some(copies) = self.pages.get_mut(h) {
-                copies.retain(|c| *c != (m, pos));
+                if let Some(pos) = old {
+                    copies.retain(|c| *c != (m, pos));
+                }
                 copies.push((m, new));
             }
             if let Some(l) = self.last.get_mut(m) {
@@ -205,6 +230,43 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             self.sync().await?;
         }
         Ok(())
+    }
+
+    /// The last resort before a page is declared lost: reads every slot of
+    /// every mirror for a copy the index does not know. A stale read during
+    /// the recovery scan serves another slot's page, so the index can miss
+    /// a good copy (found by the simulation: that copy was the only one
+    /// left once the other mirror's rotted). Records and returns the first
+    /// copy found.
+    async fn search(&mut self, h: &S::Digest) -> Result<Option<Vec<u8>>, KvError> {
+        for (m, store) in self.mirrors.iter().enumerate() {
+            let mut segment = 0u64;
+            loop {
+                let mut slot = 0u64;
+                loop {
+                    let pos = SegmentPos::new(segment, slot);
+                    let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
+                    match store.read(pos, &mut buf).await {
+                        Ok(()) => {}
+                        Err(IoError::OutOfRange) => break,
+                        Err(e) => return Err(KvError::Io(e)),
+                    }
+                    if page_hash::<S>(buf.as_bytes()) == *h {
+                        let copies = self.pages.entry(*h).or_default();
+                        if !copies.contains(&(m, pos)) {
+                            copies.push((m, pos));
+                        }
+                        return Ok(Some(buf.as_bytes().to_vec()));
+                    }
+                    slot = slot.checked_add(1).ok_or(KvError::TooLarge)?;
+                }
+                if slot == 0 {
+                    break;
+                }
+                segment = segment.checked_add(1).ok_or(KvError::TooLarge)?;
+            }
+        }
+        Ok(None)
     }
 
     /// Scrub: copies a page to every mirror without a valid copy of it.
@@ -427,6 +489,9 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
 /// Times the copies of a page are read before it is declared lost.
 const READ_ATTEMPTS: u32 = 3;
+
+/// Opened tree pages kept for reads: 1,024 pages, 16 MiB of 16 KiB pages.
+const OPENED_PAGES: usize = 1024;
 
 /// Passes a scan makes at most when it finds a gap.
 const SCAN_PASSES: u32 = 3;

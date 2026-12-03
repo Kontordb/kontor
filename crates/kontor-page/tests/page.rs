@@ -445,6 +445,18 @@ fn tree<S: CipherSuite>() {
             .is_err()
     );
     let leaf = leaf.open(&sk).unwrap();
+    // An opened page can be reused (from a cache) only where it was
+    // verified: as this root's root, and as this child of this parent.
+    assert!(root.is_root_of(&accepted));
+    assert!(!leaf.is_root_of(&accepted));
+    assert!(leaf.is_child_of(&root, &child));
+    assert!(!root.is_child_of(&root, &child));
+    assert!(!leaf.is_child_of(&leaf, &child));
+    let moved = ChildRef {
+        page_no: PageNo::from_u64(5),
+        ..child
+    };
+    assert!(!leaf.is_child_of(&root, &moved));
     let mut entries = leaf.entries().into_iter();
     let apple = entries
         .next()

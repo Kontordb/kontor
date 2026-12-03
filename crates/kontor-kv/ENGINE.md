@@ -16,8 +16,19 @@ to every mirror, and reads try each mirror in turn.
   is synced: an unsynced repair lost in a crash would leave one copy, and
   the next fault would lose the page. Read faults can be transient (a
   stale read, a bit flipped on the read path), so when every copy fails,
-  the copies are read again, up to three times, before the page is
-  declared lost (`DataLoss`).
+  the copies are read again, up to three times, and then every slot of
+  every mirror is searched for a copy the index missed (a stale read
+  during the recovery scan can hide one) before the page is declared
+  lost (`DataLoss`). A mirror with no copy at all also gets one on the
+  first good read: a page recovered from one mirror, its other copy
+  unsynced and lost in the crash, is otherwise one fault from loss, and
+  the scrub's own read of that copy could be the fault.
+- **Opened tree pages** are cached, verified and decrypted, up to 1,024
+  of them, keyed by the accepted root's hash and the page's hash. A hit
+  is checked again against the parent that names it (everything
+  verification checks except the hash and decryption), so the cache
+  never serves a page where verification would refuse it. The cache is
+  emptied when keys are erased (re-keying, completed shreds).
 - **Frames** hold engine metadata. A frame is a sequence of page-sized
   slots. Each slot is laid out as follows:
 
@@ -210,9 +221,11 @@ a committed re-key superseded are destroyed.
    partition's log head and chain hash), the recovered state must
    contain it. Otherwise open fails with `Rollback` (D-125). This runs
    right after replay, before the void marker of step 4 or the scrub of
-   step 5 writes anything. Transient read faults on both mirrors can hide the
-   newest frames, so a caller should reopen a few times before treating
-   `Rollback` as an attack: reopening is safe because nothing was written.
+   step 5 writes anything; only repair copies of pages may have been
+   appended. Transient read faults on both mirrors can hide the newest
+   frames, so a caller should reopen a few times before treating
+   `Rollback` as an attack: reopening is safe because no frame was
+   written.
 
 The commit protocol and recovery are modelled in `tla/SingleNodeCommit.tla`,
 and simulator traces of this code are validated against it

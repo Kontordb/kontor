@@ -11,6 +11,7 @@
 //! key range only ever shrinks and leaf lineage is a list of splits.
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use kontor_caps::BlockStore;
@@ -30,7 +31,75 @@ use crate::store::Store;
 /// A tree being read: the pages opened so far, from one accepted root.
 pub struct Tree<S: CipherSuite> {
     root: Option<(PageNo, ChildRef<S::Digest>)>,
-    pages: BTreeMap<PageNo, Page<Opened<S>>>,
+    pages: BTreeMap<PageNo, Rc<Page<Opened<S>>>>,
+}
+
+/// Tree pages already verified and opened, so a read need not fetch, hash
+/// and decrypt every page on its path again (bench/baseline: that was most
+/// of a point read). Keyed by the accepted root's hash and the page's hash,
+/// as [`Page::is_root_of`] and [`Page::is_child_of`] require; a hit is
+/// still checked against where it is used. Least recently used pages are
+/// dropped beyond the capacity.
+pub(crate) struct OpenedPages<S: CipherSuite> {
+    cap: usize,
+    tick: u64,
+    /// Each page, and the tick it was last used.
+    map: BTreeMap<CacheKey<S::Digest>, (Shared<S>, u64)>,
+    order: BTreeMap<u64, CacheKey<S::Digest>>,
+}
+
+/// An opened page's root hash and own hash.
+type CacheKey<D> = (D, D);
+
+/// An opened page shared between the cache and the trees reading it.
+type Shared<S> = Rc<Page<Opened<S>>>;
+
+impl<S: CipherSuite> OpenedPages<S> {
+    /// A cache holding at most `cap` pages.
+    pub(crate) const fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            tick: 0,
+            map: BTreeMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, root: &S::Digest, page: &S::Digest) -> Option<Rc<Page<Opened<S>>>> {
+        let key = (*root, *page);
+        let tick = self.tick.wrapping_add(1);
+        let (p, used) = self.map.get_mut(&key)?;
+        self.order.remove(used);
+        *used = tick;
+        self.order.insert(tick, key);
+        self.tick = tick;
+        Some(Rc::clone(p))
+    }
+
+    fn put(&mut self, root: &S::Digest, page: &S::Digest, opened: Rc<Page<Opened<S>>>) {
+        if self.cap == 0 {
+            return;
+        }
+        let key = (*root, *page);
+        self.tick = self.tick.wrapping_add(1);
+        if let Some((_, used)) = self.map.insert(key, (opened, self.tick)) {
+            self.order.remove(&used);
+        }
+        self.order.insert(self.tick, key);
+        while self.map.len() > self.cap {
+            let Some((_, old)) = self.order.pop_first() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+    }
+
+    /// Drops every page: after keys are erased (re-keying, completed
+    /// shreds), no plaintext structure should outlive them in memory.
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 /// Index of the child whose range holds `key`.
@@ -82,10 +151,19 @@ impl<S: CipherSuite> Tree<S> {
         let root = match accepted.manifest().root {
             None => None,
             Some(r) => {
-                let bytes = store.get_page(&r.hash).await?;
-                let raw = RawPage::new(bytes, store.page_size())?;
-                let page =
-                    open_page(store, keys, &location, raw, |raw| raw.verify_root(accepted)).await?;
+                let page = match store.opened.get(&r.hash, &r.hash) {
+                    Some(p) if p.is_root_of(accepted) => p,
+                    _ => {
+                        let bytes = store.get_page(&r.hash).await?;
+                        let raw = RawPage::new(bytes, store.page_size())?;
+                        let p = Rc::new(
+                            open_page(store, keys, &location, raw, |raw| raw.verify_root(accepted))
+                                .await?,
+                        );
+                        store.opened.put(&r.hash, &r.hash, Rc::clone(&p));
+                        p
+                    }
+                };
                 pages.insert(r.page_no, page);
                 Some((r.page_no, r))
             }
@@ -94,7 +172,7 @@ impl<S: CipherSuite> Tree<S> {
     }
 
     fn node(&self, p: PageNo) -> Result<&Node<S::Digest>, KvError> {
-        self.pages.get(&p).map(Page::node).ok_or(KvError::Corrupt)
+        self.pages.get(&p).map(|p| p.node()).ok_or(KvError::Corrupt)
     }
 
     async fn load_child<B: BlockStore>(
@@ -107,14 +185,24 @@ impl<S: CipherSuite> Tree<S> {
         if self.pages.contains_key(&child.page_no) {
             return Ok(());
         }
+        let root = self.root.map(|(_, r)| r.hash).ok_or(KvError::Corrupt)?;
+        let p = self.pages.get(&parent).ok_or(KvError::Corrupt)?;
+        if let Some(page) = store.opened.get(&root, &child.hash)
+            && page.is_child_of(p, &child)
+        {
+            self.pages.insert(child.page_no, page);
+            return Ok(());
+        }
         let bytes = store.get_page(&child.hash).await?;
         let raw = RawPage::new(bytes, store.page_size())?;
-        let p = self.pages.get(&parent).ok_or(KvError::Corrupt)?;
         let location = p.header().location;
-        let page = open_page(store, keys, &location, raw, |raw| {
-            raw.verify_child(p, &child)
-        })
-        .await?;
+        let page = Rc::new(
+            open_page(store, keys, &location, raw, |raw| {
+                raw.verify_child(p, &child)
+            })
+            .await?,
+        );
+        store.opened.put(&root, &child.hash, Rc::clone(&page));
         self.pages.insert(child.page_no, page);
         Ok(())
     }
@@ -154,13 +242,10 @@ impl<S: CipherSuite> Tree<S> {
             return Ok(None);
         };
         let page = self.pages.get(&leaf).ok_or(KvError::Corrupt)?;
-        let Node::Leaf(entries) = page.node() else {
+        if !matches!(page.node(), Node::Leaf(_)) {
             return Err(KvError::Corrupt);
-        };
-        let Some(i) = entries.iter().position(|e| e.key == key) else {
-            return Ok(None);
-        };
-        Ok(page.entries().into_iter().nth(i))
+        }
+        Ok(page.entry(key))
     }
 
     /// Every leaf whose range meets `[lo, hi)` (`hi = None`: unbounded),

@@ -776,9 +776,12 @@ fn model_under_faults() {
 /// and 2001752 (a page damaged on both while running): double faults the
 /// engine must report.
 /// 663: a transient false rollback, cleared by reopening.
+/// 586: a stale read during the recovery scan hid a page's good copy.
+/// 2895: an unacknowledged commit recovered from one mirror lost its only
+/// page copy to rot before the scrub copied it.
 #[test]
 fn seeds_that_found_bugs() {
-    for seed in [25, 27, 42, 663, 2260, 1_002_716, 2_001_752] {
+    for seed in [25, 27, 42, 586, 663, 2260, 2895, 1_002_716, 2_001_752] {
         assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
     }
 }
