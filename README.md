@@ -18,6 +18,7 @@ Nothing here is usable yet.
 |-------|--------|---------|
 | `kontor-types` | `no_std` | Newtypes for identifiers, positions, and units (D-71) |
 | `kontor-caps` | `no_std` | Capability traits: the only source of authority (D-66, D-109 to D-114) |
+| `kontor-exec` | `no_std` | Deterministic single-threaded executor, one per core (D-38, D-114) |
 | `xtask` | `std` | CI helpers: Defended Rust checks |
 
 Core crates are `#![no_std]`; `cargo xtask no-std` builds them for
