@@ -1262,6 +1262,11 @@ where
         part.resolver
             .record(s.author, s.seq, &s.write_set, link.position);
         part.by_tx.insert((s.author, s.seq), link.position);
+        // The statement was just verified (signatures, pages, chain), so
+        // reads of the transaction's rows from the tree can check them
+        // against it without loading and verifying the transaction again.
+        part.statements
+            .put(link.position, checked.statement.records());
         if s.kind == TxKind::Shred {
             part.shreds.push(ShredRec {
                 position: link.position,
@@ -1335,6 +1340,14 @@ where
         part.statements.put(position, view.statement.records());
         part.views.put(position, Rc::clone(&view));
         Ok(view)
+    }
+
+    /// Sets how many opened tree pages are kept for reads (default 4,096).
+    /// Each holds a decrypted page, so the cache takes up to about this
+    /// many pages of memory; a miss costs a page read, its hash check, and
+    /// its decryption. 0 keeps none.
+    pub fn set_page_cache(&mut self, pages: usize) {
+        self.store.opened.resize(pages);
     }
 
     /// Reads `key` as of `at` (default: the head): the latest accepted tree
@@ -1422,10 +1435,18 @@ where
                     .into_iter()
                     .collect::<Vec<_>>()
             } else {
+                // Boundary leaves also hold keys outside the range: skip
+                // those before paying to decrypt and verify them.
                 tree.leaves(store, &k, lo, hi)
                     .await?
                     .into_iter()
                     .flat_map(|(_, e)| e)
+                    .filter(|e| match e.origin() {
+                        Origin::LeafRecord { key, .. } | Origin::LeafMerged { key, .. } => {
+                            key.as_slice() >= lo && hi.is_none_or(|h| key.as_slice() < h)
+                        }
+                        Origin::Log(_) => true,
+                    })
                     .collect()
             };
             (entries, acc.manifest().end)

@@ -788,11 +788,18 @@ fn model_under_faults() {
 /// 1931, 1000673: with log pages embedded in commit frames, a stale read
 /// during the recovery scan indexed a frame slot where it does not live,
 /// and the other mirror's copy then rotted. 2616: a double fault found by
-/// the final check, which now accepts it as the run loop does.
+/// the final check, which now accepts it as the run loop does. 1000132:
+/// a high device-error rate failed 20 opens in a row, each on one failed
+/// read during the recovery scan; those reads are now retried. 1582: a
+/// stale read during the scan hid the only surviving slot of a frame
+/// abandoned in a crash, so recovery reused its id and the next open found
+/// that frame garbled and voided seven acknowledged commits; the scan now
+/// reads again positions that look like a transient fault.
 #[test]
 fn seeds_that_found_bugs() {
     for seed in [
-        25, 27, 42, 586, 663, 1931, 2260, 2616, 2895, 1_000_673, 1_002_716, 2_001_752,
+        25, 27, 42, 586, 663, 1582, 1931, 2260, 2616, 2895, 1_000_132, 1_000_673, 1_002_716,
+        2_001_752,
     ] {
         assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
     }

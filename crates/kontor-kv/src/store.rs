@@ -403,7 +403,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 loop {
                     let pos = SegmentPos::new(segment, slot);
                     let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
-                    match store.read(pos, &mut buf).await {
+                    match read_retrying(store, pos, &mut buf).await {
                         Ok(()) => {}
                         Err(IoError::OutOfRange) => break,
                         Err(e) => return Err(KvError::Io(e)),
@@ -447,7 +447,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 loop {
                     let pos = SegmentPos::new(segment, slot);
                     let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
-                    match store.read(pos, &mut buf).await {
+                    match read_retrying(store, pos, &mut buf).await {
                         Ok(()) => {}
                         Err(IoError::OutOfRange) => break,
                         Err(e) => return Err(KvError::Io(e)),
@@ -679,6 +679,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
     /// One pass over every mirror, adding what it finds to `found`.
     async fn read_all(&mut self, room: usize, found: &mut Found<S::Digest>) -> Result<(), KvError> {
+        let mut suspects: Vec<(usize, SegmentPos)> = Vec::new();
         for (m, store) in self.mirrors.iter().enumerate() {
             let mut segment = 0u64;
             loop {
@@ -686,7 +687,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 loop {
                     let pos = SegmentPos::new(segment, slot);
                     let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
-                    match store.read(pos, &mut buf).await {
+                    match read_retrying(store, pos, &mut buf).await {
                         Ok(()) => {}
                         Err(IoError::OutOfRange) => break,
                         Err(e) => return Err(KvError::Io(e)),
@@ -694,26 +695,9 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                     if let Some(l) = self.last.get_mut(m) {
                         *l = Some(pos);
                     }
-                    let b = buf.as_bytes();
-                    if b.get(..4) == Some(&MAGIC[..]) {
-                        let at = found.pages.entry(page_hash::<S>(b)).or_default();
-                        if !at.contains(&(m, pos)) {
-                            at.push((m, pos));
-                        }
-                    } else if let Some((id, kind, part, total, chunk)) = parse_slot::<S>(b, room) {
-                        let h = found
-                            .holders
-                            .entry((id, part))
-                            .or_insert_with(|| (b.to_vec(), Vec::new()));
-                        if h.0 == b && !h.1.iter().any(|(x, _)| *x == m) {
-                            h.1.push((m, pos));
-                        }
-                        let e = found
-                            .parts
-                            .entry(id)
-                            .or_insert_with(|| (kind, total, BTreeMap::new()));
-                        if e.0 == kind && e.1 == total {
-                            e.2.entry(part).or_insert(chunk);
+                    for s in found.take::<S>(m, pos, buf.as_bytes(), room) {
+                        if !suspects.contains(&s) {
+                            suspects.push(s);
                         }
                     }
                     slot = slot.checked_add(1).ok_or(KvError::TooLarge)?;
@@ -724,6 +708,25 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 segment = segment.checked_add(1).ok_or(KvError::TooLarge)?;
             }
         }
+        // A transient read fault can hide a slot without leaving a gap
+        // (P-37): a stale read serves another position's bytes, which show
+        // up as a second copy on the same mirror, and a flipped bit leaves
+        // bytes that do not parse. If the hidden slot belonged to a frame
+        // abandoned in a crash, recovery would not void it and would reuse
+        // its id, and the next open would find that frame garbled (found by
+        // the simulation, seed 1582). So those positions are read again.
+        for (m, pos) in suspects {
+            let Some(store) = self.mirrors.get(m) else {
+                continue;
+            };
+            let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
+            match read_retrying(store, pos, &mut buf).await {
+                Ok(()) => {
+                    let _ = found.take::<S>(m, pos, buf.as_bytes(), room);
+                }
+                Err(e) => return Err(KvError::Io(e)),
+            }
+        }
         Ok(())
     }
 }
@@ -731,8 +734,30 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 /// Times the copies of a page are read before it is declared lost.
 const READ_ATTEMPTS: u32 = 3;
 
-/// Opened tree pages kept for reads: 1,024 pages, 16 MiB of 16 KiB pages.
-const OPENED_PAGES: usize = 1024;
+/// Reads one slot of a mirror walk, retrying a failed read: a read changes
+/// nothing, so it is retried, as page reads are. Without this every open
+/// over a long log is likelier to meet one transient device error and fail
+/// (found by the simulation, seed 1000132). The end of the mirror
+/// (`OutOfRange`) is not retried.
+async fn read_retrying<B: BlockStore>(
+    store: &B,
+    pos: SegmentPos,
+    buf: &mut PageBuf,
+) -> Result<(), IoError> {
+    let mut result = store.read(pos, buf).await;
+    for _ in 1..READ_ATTEMPTS {
+        match result {
+            Ok(()) | Err(IoError::OutOfRange) => break,
+            Err(_) => result = store.read(pos, buf).await,
+        }
+    }
+    result
+}
+
+/// Opened tree pages kept for reads by default: 4,096 pages, 64 MiB of
+/// 16 KiB pages. [`Engine::set_page_cache`](crate::Engine::set_page_cache)
+/// changes it.
+pub(crate) const OPENED_PAGES: usize = 4096;
 
 /// Passes a scan makes at most when it finds a gap.
 const SCAN_PASSES: u32 = 3;
@@ -743,6 +768,52 @@ struct Found<D> {
     parts: BTreeMap<u64, Parts>,
     /// Each frame slot's bytes and the valid copies: mirror and position.
     holders: BTreeMap<(u64, u16), (Vec<u8>, FrameCopies)>,
+}
+
+impl<D: Ord + Copy> Found<D> {
+    /// Indexes the bytes read at `pos` on mirror `m`. Returns the positions
+    /// worth reading again: this one if the bytes are not a valid page or
+    /// frame slot, and both copies if the same bytes are already held at
+    /// another position on this mirror (what a stale read looks like).
+    fn take<S: CipherSuite<Digest = D>>(
+        &mut self,
+        m: usize,
+        pos: SegmentPos,
+        b: &[u8],
+        room: usize,
+    ) -> Vec<(usize, SegmentPos)> {
+        if b.get(..4) == Some(&MAGIC[..]) {
+            let at = self.pages.entry(page_hash::<S>(b)).or_default();
+            let twin = at.iter().find(|(x, p)| *x == m && *p != pos).copied();
+            if !at.contains(&(m, pos)) {
+                at.push((m, pos));
+            }
+            return twin.map_or_else(Vec::new, |t| alloc::vec![t, (m, pos)]);
+        }
+        let Some((id, kind, part, total, chunk)) = parse_slot::<S>(b, room) else {
+            return alloc::vec![(m, pos)];
+        };
+        let h = self
+            .holders
+            .entry((id, part))
+            .or_insert_with(|| (b.to_vec(), Vec::new()));
+        let mut twin = None;
+        if h.0 == b {
+            match h.1.iter().find(|(x, _)| *x == m) {
+                Some(&(_, p)) if p != pos => twin = Some((m, p)),
+                Some(_) => {}
+                None => h.1.push((m, pos)),
+            }
+        }
+        let e = self
+            .parts
+            .entry(id)
+            .or_insert_with(|| (kind, total, BTreeMap::new()));
+        if e.0 == kind && e.1 == total {
+            e.2.entry(part).or_insert(chunk);
+        }
+        twin.map_or_else(Vec::new, |t| alloc::vec![t, (m, pos)])
+    }
 }
 
 impl<D> Found<D> {

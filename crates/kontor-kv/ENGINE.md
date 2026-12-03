@@ -23,8 +23,10 @@ to every mirror, and reads try each mirror in turn.
   first good read: a page recovered from one mirror, its other copy
   unsynced and lost in the crash, is otherwise one fault from loss, and
   the scrub's own read of that copy could be the fault.
-- **Opened tree pages** are cached, verified and decrypted, up to 1,024
-  of them, keyed by the accepted root's hash and the page's hash. A hit
+- **Opened tree pages** are cached, verified and decrypted, up to 4,096
+  of them by default (64 MiB of 16 KiB pages; `Engine::set_page_cache`
+  changes it). At 100,000 rows, raising it from 1,024 took point reads
+  from about 55 to 32 µs. Entries are keyed by the accepted root's hash and the page's hash. A hit
   is checked again against the parent that names it (everything
   verification checks except the hash and decryption), so the cache
   never serves a page where verification would refuse it. The cache is
@@ -37,7 +39,14 @@ to every mirror, and reads try each mirror in turn.
   sequence number, record count and commitment root, made only from a
   verified statement), so those are kept separately, 65,536 per
   partition, and a read that finds one skips the log page and the
-  signature.
+  signature. Committing or recovering a transaction caches its
+  `StatementRecords` at once, since both just verified the statement.
+- **Scans** decrypt and check only the leaf entries inside the range; a
+  boundary leaf's other entries are skipped by their key, which the page
+  shows once opened. What remains per row is the reader's check the spec
+  requires (doc 14 §5): the entry's synthetic-IV decryption under `N_e`
+  and its commitment's Merkle path against the statement's root, about
+  42,000 instructions, nearly all of a scan's time.
 - **Frames** hold engine metadata. A frame is a sequence of page-sized
   slots. Each slot is laid out as follows:
 
@@ -220,7 +229,17 @@ a committed re-key superseded are destroyed.
 ## Recovery
 
 1. **Scan.** Read every slot of every mirror. Index the valid pages by
-   hash, and collect the frame parts.
+   hash, and collect the frame parts. A read that fails with a device
+   error is retried, up to three times, before the open fails: a read
+   changes nothing, and an open over a long log would otherwise rarely
+   finish under a modest rate of transient errors. Positions that look like a
+   transient fault are read once more in the same pass: bytes that parse
+   as neither page nor frame slot, and bytes this mirror already holds at
+   another position (a stale read serves another position's bytes; both
+   positions are re-read). A stale read could otherwise hide the only
+   surviving slot of a frame abandoned in a crash: recovery would see no
+   frame there, reuse the id without voiding it, and the next open would
+   find that frame mixing two writes and void every frame after it.
 2. **Sequence.** Walk the frames from id 0. Where a void marker's range
    starts, jump past it. Stop at the first missing or incomplete frame.
    If frames exist past that point, they are about to be voided for good,
