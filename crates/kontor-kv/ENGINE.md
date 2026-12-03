@@ -29,6 +29,10 @@ to every mirror, and reads try each mirror in turn.
   verification checks except the hash and decryption), so the cache
   never serves a page where verification would refuse it. The cache is
   emptied when keys are erased (re-keying, completed shreds).
+- **Verified transactions** (the signed statement and the decrypted
+  records, which reads check leaf entries against and rebuilds fold) are
+  cached too, the 4,096 most recently used per partition, and emptied on
+  the same occasions.
 - **Frames** hold engine metadata. A frame is a sequence of page-sized
   slots. Each slot is laid out as follows:
 

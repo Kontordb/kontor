@@ -31,6 +31,7 @@ pub mod control;
 mod engine;
 mod keys;
 pub mod keytree;
+mod lru;
 mod rebuild;
 mod rekey;
 mod replay;

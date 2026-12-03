@@ -34,73 +34,11 @@ pub struct Tree<S: CipherSuite> {
     pages: BTreeMap<PageNo, Rc<Page<Opened<S>>>>,
 }
 
-/// Tree pages already verified and opened, so a read need not fetch, hash
-/// and decrypt every page on its path again (bench/baseline: that was most
-/// of a point read). Keyed by the accepted root's hash and the page's hash,
-/// as [`Page::is_root_of`] and [`Page::is_child_of`] require; a hit is
-/// still checked against where it is used. Least recently used pages are
-/// dropped beyond the capacity.
-pub(crate) struct OpenedPages<S: CipherSuite> {
-    cap: usize,
-    tick: u64,
-    /// Each page, and the tick it was last used.
-    map: BTreeMap<CacheKey<S::Digest>, (Shared<S>, u64)>,
-    order: BTreeMap<u64, CacheKey<S::Digest>>,
-}
-
 /// An opened page's root hash and own hash.
-type CacheKey<D> = (D, D);
+pub(crate) type CacheKey<D> = (D, D);
 
 /// An opened page shared between the cache and the trees reading it.
-type Shared<S> = Rc<Page<Opened<S>>>;
-
-impl<S: CipherSuite> OpenedPages<S> {
-    /// A cache holding at most `cap` pages.
-    pub(crate) const fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            tick: 0,
-            map: BTreeMap::new(),
-            order: BTreeMap::new(),
-        }
-    }
-
-    fn get(&mut self, root: &S::Digest, page: &S::Digest) -> Option<Rc<Page<Opened<S>>>> {
-        let key = (*root, *page);
-        let tick = self.tick.wrapping_add(1);
-        let (p, used) = self.map.get_mut(&key)?;
-        self.order.remove(used);
-        *used = tick;
-        self.order.insert(tick, key);
-        self.tick = tick;
-        Some(Rc::clone(p))
-    }
-
-    fn put(&mut self, root: &S::Digest, page: &S::Digest, opened: Rc<Page<Opened<S>>>) {
-        if self.cap == 0 {
-            return;
-        }
-        let key = (*root, *page);
-        self.tick = self.tick.wrapping_add(1);
-        if let Some((_, used)) = self.map.insert(key, (opened, self.tick)) {
-            self.order.remove(&used);
-        }
-        self.order.insert(self.tick, key);
-        while self.map.len() > self.cap {
-            let Some((_, old)) = self.order.pop_first() else {
-                break;
-            };
-            self.map.remove(&old);
-        }
-    }
-
-    /// Drops every page: after keys are erased (re-keying, completed
-    /// shreds), no plaintext structure should outlive them in memory.
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
-}
+pub(crate) type Shared<S> = Rc<Page<Opened<S>>>;
 
 /// Index of the child whose range holds `key`.
 fn route<D>(children: &[(Vec<u8>, ChildRef<D>)], key: &[u8]) -> usize {
@@ -151,7 +89,7 @@ impl<S: CipherSuite> Tree<S> {
         let root = match accepted.manifest().root {
             None => None,
             Some(r) => {
-                let page = match store.opened.get(&r.hash, &r.hash) {
+                let page = match store.opened.get(&(r.hash, r.hash)) {
                     Some(p) if p.is_root_of(accepted) => p,
                     _ => {
                         let bytes = store.get_page(&r.hash).await?;
@@ -160,7 +98,7 @@ impl<S: CipherSuite> Tree<S> {
                             open_page(store, keys, &location, raw, |raw| raw.verify_root(accepted))
                                 .await?,
                         );
-                        store.opened.put(&r.hash, &r.hash, Rc::clone(&p));
+                        store.opened.put((r.hash, r.hash), Rc::clone(&p));
                         p
                     }
                 };
@@ -187,7 +125,7 @@ impl<S: CipherSuite> Tree<S> {
         }
         let root = self.root.map(|(_, r)| r.hash).ok_or(KvError::Corrupt)?;
         let p = self.pages.get(&parent).ok_or(KvError::Corrupt)?;
-        if let Some(page) = store.opened.get(&root, &child.hash)
+        if let Some(page) = store.opened.get(&(root, child.hash))
             && page.is_child_of(p, &child)
         {
             self.pages.insert(child.page_no, page);
@@ -202,7 +140,7 @@ impl<S: CipherSuite> Tree<S> {
             })
             .await?,
         );
-        store.opened.put(&root, &child.hash, Rc::clone(&page));
+        store.opened.put((root, child.hash), Rc::clone(&page));
         self.pages.insert(child.page_no, page);
         Ok(())
     }

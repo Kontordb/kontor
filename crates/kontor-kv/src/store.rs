@@ -58,8 +58,12 @@ pub(crate) struct Store<S: CipherSuite, B> {
     repairs: u64,
     /// Repair copies appended since the last successful sync.
     unsynced_repairs: bool,
-    /// Tree pages verified and opened, for reads.
-    pub(crate) opened: crate::tree::OpenedPages<S>,
+    /// Tree pages already verified and opened, so a read need not fetch,
+    /// hash and decrypt every page on its path again (bench/baseline: that
+    /// was most of a point read). Keyed by the accepted root's hash and the
+    /// page's hash, as `Page::is_root_of` and `Page::is_child_of` require;
+    /// a hit is still checked against where it is used.
+    pub(crate) opened: crate::lru::Lru<crate::tree::CacheKey<S::Digest>, crate::tree::Shared<S>>,
 }
 
 fn chunk_room<D: DigestBytes>(page_len: usize) -> Result<usize, KvError> {
@@ -85,7 +89,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             last: alloc::vec![None; n],
             repairs: 0,
             unsynced_repairs: false,
-            opened: crate::tree::OpenedPages::new(OPENED_PAGES),
+            opened: crate::lru::Lru::new(OPENED_PAGES),
         })
     }
 

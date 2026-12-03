@@ -42,6 +42,11 @@ pub(crate) use crate::store::F_VOID;
 /// Clocks may disagree by this much before it is counted (D-131).
 const CLOCK_BOUND_MS: u64 = 5_000;
 
+/// Verified, decrypted transactions kept per partition for reads and
+/// rebuilds: 4,096, a few KiB each (the hybrid signature dominates).
+/// Unbounded, memory grew with the log and kept every record's plaintext.
+const VIEWS: usize = 4096;
+
 /// A principal's signing key, held on its device.
 pub struct Signer<S: CipherSuite> {
     id: AuthorId,
@@ -254,7 +259,8 @@ pub(crate) struct Part<S: CipherSuite> {
     pub(crate) shreds: Vec<ShredRec>,
     pub(crate) progress: BTreeMap<AuthorId, Version>,
     pub(crate) flags: Vec<Flag>,
-    pub(crate) views: BTreeMap<Version, Rc<TxView<S>>>,
+    /// Transactions read and verified, decrypted, most recently used kept.
+    pub(crate) views: crate::lru::Lru<Version, Rc<TxView<S>>>,
     pub(crate) verdict_cache: BTreeMap<Version, Verdict>,
     /// Re-keys applied (doc 14 §7).
     pub(crate) rekeys: u32,
@@ -506,7 +512,7 @@ where
                         shreds: Vec::new(),
                         progress: BTreeMap::new(),
                         flags: Vec::new(),
-                        views: BTreeMap::new(),
+                        views: crate::lru::Lru::new(VIEWS),
                         verdict_cache: BTreeMap::new(),
                         rekeys: 0,
                     },
@@ -1265,8 +1271,8 @@ where
         p: PartitionId,
         position: Version,
     ) -> Result<Rc<TxView<S>>, KvError> {
-        if let Some(v) = self.part(&p)?.views.get(&position) {
-            return Ok(Rc::clone(v));
+        if let Some(v) = self.part_mut(&p)?.views.get(&position) {
+            return Ok(v);
         }
         let Self {
             store,
@@ -1285,7 +1291,7 @@ where
             statement,
             records,
         });
-        self.part_mut(&p)?.views.insert(position, Rc::clone(&view));
+        self.part_mut(&p)?.views.put(position, Rc::clone(&view));
         Ok(view)
     }
 
