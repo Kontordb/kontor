@@ -41,8 +41,12 @@ KONTOR_SIM_SEEDS=8 KONTOR_SIM_TRACE_DIR=/tmp/traces \
 tla/check-traces.sh tla2tools.jar /tmp/traces
 ```
 
-A trace of 80 simulated steps (about 350 events, several crashes) checks
-in under a minute; TLC finds exactly one matching behaviour. A failing
+A trace of 80 simulated steps (about 450 events, several crashes) checks
+in seconds; TLC finds exactly one matching behaviour. The scan in the model
+indexes slots by frame, and recovery binds it with `\E` so TLC computes it
+once per step: written as plain `LET` definitions over every slot seen, it
+was recomputed at each use, and once commit frames grew to two slots some
+traces took over an hour. A failing
 trace reports how many events matched before the first it could not.
 
 What it has caught so far:

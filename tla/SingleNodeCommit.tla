@@ -92,19 +92,22 @@ Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 ScanOf(seen) ==
   LET ids == {x.f : x \in seen}
       pairs == {<<x.f, x.c>> : x \in seen}
-      complete == {f \in ids : /\ \E pr \in pairs :
-                                 /\ pr[1] = f
-                                 /\ \A s \in 1..pr[2].parts : \E x \in seen : x.f = f /\ x.s = s
-                               /\ \A pr \in pairs : pr[1] = f => pr[2].w \notin lost}
-      mixed == {f \in ids : \E a, b \in pairs : a[1] = f /\ b[1] = f /\ a[2] # b[2]}
+      \* Each frame's slots and contents, indexed once: the scan's sets
+      \* below would otherwise each range over every slot seen.
+      at == [f \in ids |-> {x \in seen : x.f = f}]
+      cs == [f \in ids |-> {x.c : x \in at[f]}]
+      complete == {f \in ids : /\ \E c \in cs[f] :
+                                   \A s \in 1..c.parts : \E x \in at[f] : x.s = s
+                               /\ \A c \in cs[f] : c.w \notin lost}
+      mixed == {f \in ids : Cardinality(cs[f]) > 1}
       \* Void markers as <<first id discarded, marker id>>.
-      voids == {<<pr[2].first, pr[1]>> :
-                  pr \in {pr \in pairs : /\ pr[1] \in complete \ mixed
-                                          /\ pr[2].kind = "void"
-                                          /\ pr[2].first <= pr[2].last
-                                          /\ pr[1] > pr[2].last}}
-  IN [ids |-> ids, pairs |-> pairs, complete |-> complete, mixed |-> mixed,
-      voids |-> voids]
+      voids == UNION {{<<c.first, f>> :
+                        c \in {c \in cs[f] : /\ c.kind = "void"
+                                            /\ c.first <= c.last
+                                            /\ f > c.last}} :
+                       f \in complete \ mixed}
+  IN [ids |-> ids, pairs |-> pairs, cs |-> cs, complete |-> complete,
+      mixed |-> mixed, voids |-> voids]
 
 \* The id the scan expects next: a void marker discarding from e jumps past
 \* its range; the latest marker wins.
@@ -119,7 +122,7 @@ Walk(sc, e, acc) == LET j == Jump(sc, e) IN
 
 \* The content applied for a recovered frame.
 ValueOf(sc, f) == IF f \in sc.mixed THEN Garbled
-                  ELSE CHOOSE c \in {pr[2] : pr \in {pr \in sc.pairs : pr[1] = f}} : TRUE
+                  ELSE CHOOSE c \in sc.cs[f] : TRUE
 
 Init == /\ disk = [m \in Mirrors |-> {}]
         /\ vol = [m \in Mirrors |-> {}]
@@ -236,9 +239,9 @@ Rot(m, x) == /\ faults < MaxFaults
 \* and void the ids after it.
 RecoverStart ==
   /\ status = "down"
-  /\ LET seen == Seen
-         sc == ScanOf(seen)
-         w == Walk(sc, 0, <<>>)
+  \* Bound with \E so TLC computes the scan once, not at each use.
+  /\ \E seen \in {Seen} : \E sc \in {ScanOf(seen)} :
+     LET w == Walk(sc, 0, <<>>)
          seq == Range(w[1])
          end == w[2]
          kept == {ValueOf(sc, f) : f \in seq}
