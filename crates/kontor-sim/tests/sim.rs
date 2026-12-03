@@ -12,9 +12,12 @@ use core::cell::Cell;
 
 use kontor_caps::{
     BlockReader, BlockStore, IoError, MonoDuration, MonoInstant, MonotonicClock, PageBuf,
-    SegmentPos, Share, Spawner,
+    SegmentPos, Share, Spawner, WallClock,
 };
-use kontor_sim::{DiskFaults, FaultEvent, Outcome, PerMillion, Sim, check_seeds};
+use kontor_sim::{
+    ClockEvent, ClockFaults, DiskFaults, FaultEvent, Outcome, PerMillion, Sim, SimRng,
+    SimWallClock, check_seeds,
+};
 use kontor_types::PageSize;
 
 const SIZE: PageSize = PageSize::MIN;
@@ -352,4 +355,94 @@ fn wrong_page_size_is_rejected() {
         })
         .unwrap();
     assert_eq!(got, Outcome::Completed(Err(IoError::SizeMismatch)));
+}
+
+#[test]
+fn stale_read_serves_another_page() {
+    let mut sim = Sim::new(8);
+    let faults = DiskFaults {
+        stale_read: PerMillion::ALWAYS,
+        ..DiskFaults::NONE
+    };
+    let disk = sim.disk(SIZE, 4, faults);
+    let store = disk.store();
+    let got = sim
+        .run(async move {
+            let a = store.append(&page(1)).await.unwrap();
+            for fill in 2..8 {
+                store.append(&page(fill)).await.unwrap();
+            }
+            read(&store, a).await
+        })
+        .unwrap()
+        .completed()
+        .unwrap()
+        .unwrap();
+    let stale = disk
+        .faults()
+        .iter()
+        .any(|e| matches!(e, FaultEvent::StaleRead { .. }));
+    // Either the generator picked the page itself, or it served another.
+    assert!(stale != (got.first() == Some(&1)));
+}
+
+#[test]
+fn rollback_forgets_durable_pages() {
+    let mut sim = Sim::new(9);
+    let faults = DiskFaults {
+        rollback_on_crash: PerMillion::ALWAYS,
+        ..DiskFaults::NONE
+    };
+    let disk = sim.disk(SIZE, 4, faults);
+    let store = disk.store();
+    sim.run(async move {
+        for fill in 0..10 {
+            store.append(&page(fill)).await.unwrap();
+        }
+        let _ = store.sync().await.unwrap();
+    })
+    .unwrap();
+    disk.crash();
+    let [FaultEvent::Rollback { kept }] = disk.faults()[..] else {
+        panic!("expected one rollback: {:?}", disk.faults());
+    };
+    assert!(kept < 10);
+    assert_eq!(disk.len(), kept);
+}
+
+#[test]
+fn wall_clocks_skew_drift_and_jump() {
+    let sim = Sim::new(10);
+    let faults = ClockFaults {
+        max_offset_ms: 500,
+        max_drift_ppm: 100,
+        jump: PerMillion::new(10_000).unwrap(),
+        max_jump_ms: 2_000,
+        unavailable: PerMillion::new(10_000).unwrap(),
+    };
+    let wall = SimWallClock::new(sim.clock(), 1_700_000_000_000, faults, SimRng::from_seed(4));
+    let mut failures = 0;
+    for _ in 0..1_000 {
+        match wall.now() {
+            Ok(t) => {
+                let err = t.to_millis().abs_diff(wall.true_time().to_millis());
+                let jumps: u64 = wall
+                    .events()
+                    .iter()
+                    .map(|e| match e {
+                        ClockEvent::Jump(j) => j.unsigned_abs(),
+                        ClockEvent::Unavailable => 0,
+                    })
+                    .sum();
+                assert!(
+                    err <= 500 + jumps,
+                    "error {err} beyond offset plus jumps {jumps}"
+                );
+            }
+            Err(_) => failures += 1,
+        }
+    }
+    assert!(failures > 0, "unavailability never injected");
+    let perfect = SimWallClock::new(sim.clock(), 7, ClockFaults::NONE, SimRng::from_seed(1));
+    assert_eq!(perfect.now().unwrap(), perfect.true_time());
 }

@@ -1,6 +1,9 @@
-//! Local monotonic time (spec doc 11 §2.1).
+//! Time (spec doc 11 §2.1): local monotonic time, untrusted wall-clock
+//! time, and trusted log time.
 
-use kontor_types::Overflow;
+use core::fmt;
+
+use kontor_types::{LogTime, Overflow};
 
 /// A reading of a monotonic clock, in nanoseconds from an arbitrary
 /// per-clock origin. Readings from different clocks are not comparable, and
@@ -92,6 +95,51 @@ pub trait MonotonicClock {
 
     /// Completes once [`now`](Self::now) has reached `deadline`.
     async fn sleep_until(&self, deadline: MonoInstant);
+}
+
+/// A wall-clock reading: milliseconds since the Unix epoch, UTC. Untrusted
+/// (D-131): a separate type from [`LogTime`], so a local reading cannot be
+/// used where trusted time is required.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct UnixTime(u64);
+
+impl UnixTime {
+    /// The time this many milliseconds after the Unix epoch.
+    pub const fn from_millis(millis: u64) -> Self {
+        Self(millis)
+    }
+
+    /// Milliseconds since the Unix epoch.
+    pub const fn to_millis(self) -> u64 {
+        self.0
+    }
+}
+
+/// A wall clock could not be read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClockError;
+
+impl fmt::Display for ClockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("wall clock unavailable")
+    }
+}
+
+impl core::error::Error for ClockError {}
+
+/// Wall-clock time. Untrusted: used for display, audit timestamps, and as
+/// one input to log time, never alone for ordering or security decisions.
+pub trait WallClock {
+    /// The current reading.
+    fn now(&self) -> Result<UnixTime, ClockError>;
+}
+
+/// Trusted time: log time from the control log (D-131), monotonic and
+/// robust to lying clocks. The only time used for expiries, windows, and
+/// rotations (D-155).
+pub trait TrustedTime {
+    /// The current log time.
+    fn log_time(&self) -> LogTime;
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ mod entropy;
 mod rng;
 mod schedule;
 mod sim;
+mod wall;
 
 pub use clock::SimClock;
 pub use disk::{DiskFaults, FaultEvent, SimBlockStore, SimDisk};
@@ -41,3 +42,4 @@ pub use entropy::SimEntropy;
 pub use rng::{PerMillion, SimRng};
 pub use schedule::SeededSchedule;
 pub use sim::{Outcome, SeedFailure, Sim, check_seeds};
+pub use wall::{ClockEvent, ClockFaults, SimWallClock};

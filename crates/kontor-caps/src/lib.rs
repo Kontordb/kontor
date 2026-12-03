@@ -55,4 +55,6 @@ pub use share::Share;
 pub use storage::{BlockReader, BlockStore, IoError, PageBuf, ReadOnly, SegmentPos, Synced};
 pub use task::{SpawnError, Spawner, TaskId};
 pub use telemetry::{Discard, Event, Field, Telemetry, Value};
-pub use time::{MonoDuration, MonoInstant, MonotonicClock};
+pub use time::{
+    ClockError, MonoDuration, MonoInstant, MonotonicClock, TrustedTime, UnixTime, WallClock,
+};

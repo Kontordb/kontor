@@ -30,6 +30,11 @@ pub struct DiskFaults {
     pub bitrot_per_read: PerMillion,
     /// A read, append, or sync fails with [`IoError::Device`].
     pub io_error: PerMillion,
+    /// Byzantine storage: a read returns another stored page's contents.
+    pub stale_read: PerMillion,
+    /// Byzantine storage: on restart, the device presents an older state,
+    /// forgetting even durable pages after some point (a rollback).
+    pub rollback_on_crash: PerMillion,
 }
 
 impl DiskFaults {
@@ -41,6 +46,8 @@ impl DiskFaults {
         misdirected_write: PerMillion::NEVER,
         bitrot_per_read: PerMillion::NEVER,
         io_error: PerMillion::NEVER,
+        stale_read: PerMillion::NEVER,
+        rollback_on_crash: PerMillion::NEVER,
     };
 }
 
@@ -76,6 +83,18 @@ pub enum FaultEvent {
     },
     /// An operation failed with a device error.
     DeviceError,
+    /// A read of `pos` was served the page stored at `served`.
+    StaleRead {
+        /// The position read.
+        pos: SegmentPos,
+        /// The position whose contents were returned.
+        served: SegmentPos,
+    },
+    /// On restart the device kept only its first `kept` pages.
+    Rollback {
+        /// Pages kept.
+        kept: usize,
+    },
 }
 
 struct StoredPage {
@@ -137,6 +156,18 @@ impl DiskState {
             self.events.push(FaultEvent::BitRot { pos: at, byte, bit });
         }
         buf.as_bytes_mut().copy_from_slice(&page.data);
+        if self.faults.stale_read != PerMillion::NEVER
+            && self.pages.len() > 1
+            && self.rng.chance(self.faults.stale_read)
+        {
+            let other = self.rng.index(self.pages.len());
+            if other != index
+                && let (Some(p), Some(served)) = (self.pages.get(other), self.pos(other))
+            {
+                buf.as_bytes_mut().copy_from_slice(&p.data);
+                self.events.push(FaultEvent::StaleRead { pos: at, served });
+            }
+        }
         Ok(())
     }
 
@@ -218,6 +249,14 @@ impl DiskState {
             && lost_indices.contains(&last)
         {
             self.pages.pop();
+        }
+        if self.faults.rollback_on_crash != PerMillion::NEVER
+            && !self.pages.is_empty()
+            && self.rng.chance(self.faults.rollback_on_crash)
+        {
+            let kept = self.rng.index(self.pages.len());
+            self.pages.truncate(kept);
+            self.events.push(FaultEvent::Rollback { kept });
         }
     }
 }
