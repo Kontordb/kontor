@@ -1,0 +1,32 @@
+# Baseline: Kontor against established embedded databases on the same
+# workload. Its own workspace, like lints/ and fuzz/: it pulls in SQLite,
+# RocksDB, LMDB and redb, which Kontor never ships, so they stay out of the
+# vetted dependency graph. See BASELINE.md.
+[package]
+name = "kontor-baseline"
+description = "Benchmarks Kontor against SQLite, RocksDB, LMDB and redb on one workload."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[dependencies]
+etcd-client = "0.21"
+heed = "0.23"
+kontor-caps = { path = "../../crates/kontor-caps" }
+kontor-crypto = { path = "../../crates/kontor-crypto" }
+kontor-exec = { path = "../../crates/kontor-exec" }
+kontor-host-std = { path = "../../crates/kontor-host-std" }
+kontor-kv = { path = "../../crates/kontor-kv" }
+kontor-sim = { path = "../../crates/kontor-sim" }
+kontor-types = { path = "../../crates/kontor-types" }
+postgres = "0.19"
+redb = "5"
+rocksdb = { version = "0.25", default-features = false, features = ["lz4"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[profile.release]
+debug = false
+
+[workspace]

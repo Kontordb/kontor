@@ -37,10 +37,13 @@ pub fn check(manifests: &[SourceFile]) -> Vec<String> {
 }
 
 /// `fuzz/` (cargo-fuzz) and `lints/` (dylint) are their own workspaces on
-/// pinned nightlies, so they cannot inherit the root lints. Their code is
-/// tooling only and never ships.
+/// pinned nightlies, and `bench/` holds workspaces that pull in other
+/// databases for comparison; none can inherit the root lints. Their code
+/// is tooling only and never ships.
 fn is_tool_root(manifest: &SourceFile) -> bool {
-    (manifest.path.starts_with("fuzz/") || manifest.path.starts_with("lints/"))
+    ["fuzz/", "lints/", "bench/"]
+        .iter()
+        .any(|root| manifest.path.starts_with(root))
         && manifest
             .contents
             .lines()
@@ -81,6 +84,15 @@ mod tests {
             contents: "[package]\nname = \"f\"\n".into(),
         };
         assert_eq!(check(&[m]).len(), 1);
+    }
+
+    #[test]
+    fn standalone_bench_workspace_is_exempt() {
+        let m = SourceFile {
+            path: "bench/baseline/Cargo.toml".into(),
+            contents: "[package]\nname = \"b\"\n[workspace]\n".into(),
+        };
+        assert!(check(&[m]).is_empty());
     }
 
     fn manifest(contents: &str) -> SourceFile {

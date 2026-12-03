@@ -58,6 +58,9 @@ cargo audit
 Simulation failures print their seed; `Sim::new(seed)` replays the run
 exactly.
 
+`bench/baseline/` compares the engine with SQLite, RocksDB, LMDB, redb,
+PostgreSQL and etcd on one workload (`BASELINE.md`).
+
 TLA+ models of the commit protocol, page versioning and rebuilds live in
 [`tla/`](tla/README.md), with validation of simulator traces against the
 commit model; the nightly workflow runs them, along with long simulation
