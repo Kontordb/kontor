@@ -46,11 +46,17 @@ pub enum Label {
     Manifest,
     /// Control-log hash chain (D-150).
     ControlChain,
+    /// A principal's key ID, from its verifying key.
+    KeyId,
+    /// Checksum of a local storage frame.
+    Frame,
+    /// Associated data of a wrapped key in a key-deletion tree (D-53).
+    KeyTree,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 24] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -72,6 +78,9 @@ impl Label {
         Self::Statement,
         Self::Manifest,
         Self::ControlChain,
+        Self::KeyId,
+        Self::Frame,
+        Self::KeyTree,
     ];
 
     /// The label's registered string.
@@ -98,6 +107,9 @@ impl Label {
             Self::Statement => "kontor/v1/statement",
             Self::Manifest => "kontor/v1/manifest",
             Self::ControlChain => "kontor/v1/control-chain",
+            Self::KeyId => "kontor/v1/key-id",
+            Self::Frame => "kontor/v1/frame",
+            Self::KeyTree => "kontor/v1/key-tree",
         }
     }
 }

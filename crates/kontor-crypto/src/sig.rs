@@ -194,7 +194,18 @@ impl<S: CipherSuite> VerifyingKey<S> {
         })
     }
 
-    /// The encoded key.
+    /// The key ID that names this key's principal:
+    /// `H("kontor/v1/key-id" || key)`, truncated to 16 bytes.
+    pub fn key_id(&self) -> [u8; 16] {
+        let h = crate::hash::<S>(crate::Label::KeyId, &[&self.to_bytes()]);
+        let mut id = [0u8; 16];
+        for (o, b) in id.iter_mut().zip(h.as_ref()) {
+            *o = *b;
+        }
+        id
+    }
+
+    /// The encoding: Ed25519 public key, then ML-DSA-65 public key.
     pub fn to_bytes(&self) -> [u8; VERIFYING_KEY_LEN] {
         let mut out = [0u8; VERIFYING_KEY_LEN];
         let (ed, ml) = out.split_at_mut(ED_PK);

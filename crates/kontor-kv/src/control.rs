@@ -1,0 +1,547 @@
+//! The control log (D-150, D-173): signed, hash-chained, plaintext entries
+//! for facts storage nodes act on (membership, revocation, grants,
+//! partitions, epoch rotation, log time, shred completion). It holds no
+//! tenant data.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+
+use kontor_caps::Entropy;
+use kontor_crypto::{CipherSuite, DigestBytes, Label, SigContext, hash, sig};
+use kontor_types::{
+    AuthorId, ControlPos, DomainId, Epoch, KeyspaceId, LogTime, PageSize, PartitionId, Version,
+};
+
+use crate::KvError;
+use crate::codec::{Reader, Writer};
+
+/// What a principal may do (D-145: delegates never rebuild).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    /// Signs control entries and re-certifications; may hold shred grants.
+    Admin,
+    /// Writes, relays, and rebuilds.
+    Member,
+    /// Reads within its grant; cannot write or rebuild.
+    Delegate,
+}
+
+/// Consistency mode of a keyspace (doc 04 §4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Strictly serializable.
+    Serializable,
+    /// Mergeable (CRDT) writes.
+    Mergeable,
+}
+
+/// A control-log entry's content.
+pub enum Body<S: CipherSuite> {
+    /// The first entry: the domain and its admins, with the
+    /// re-certification threshold (D-143).
+    Genesis {
+        /// The domain.
+        domain: DomainId,
+        /// Admin keys.
+        admins: Vec<sig::VerifyingKey<S>>,
+        /// Admin signatures a re-certification needs.
+        threshold: u8,
+    },
+    /// Adds a principal.
+    Add {
+        /// Its key.
+        key: alloc::boxed::Box<sig::VerifyingKey<S>>,
+        /// Its role.
+        role: Role,
+    },
+    /// Revokes a principal from this position on (D-155).
+    Revoke(AuthorId),
+    /// Grants an admin the right to append shreds (D-182).
+    ShredGrant(AuthorId),
+    /// Creates a sealed partition.
+    Partition {
+        /// Its keyspace.
+        keyspace: KeyspaceId,
+        /// The blinded partition ID.
+        partition: PartitionId,
+        /// The keyspace's mode.
+        mode: Mode,
+        /// The keyspace's page size (D-51).
+        page_size: PageSize,
+    },
+    /// Starts a new key epoch for a partition (D-44); writes under older
+    /// epochs are rejected from here on (D-126).
+    Rotate(PartitionId, Epoch),
+    /// Advances log time (D-173).
+    Heartbeat,
+    /// A deletion epoch completed: the subject generation's secret is
+    /// destroyed (D-118, D-182).
+    ShredComplete {
+        /// The partition.
+        partition: PartitionId,
+        /// The shred's log position.
+        position: Version,
+    },
+}
+
+/// A signed control-log entry.
+pub struct Entry<S: CipherSuite> {
+    /// Its position.
+    pub pos: ControlPos,
+    /// The previous entry's chain hash.
+    pub prev: S::Digest,
+    /// Log time.
+    pub log_time: LogTime,
+    /// The content.
+    pub body: Body<S>,
+    /// The admin who signed it.
+    pub signer: AuthorId,
+    signature: sig::Signature<S>,
+}
+
+fn write_vk<S: CipherSuite>(w: &mut Writer, k: &sig::VerifyingKey<S>) {
+    w.put(&k.to_bytes());
+}
+
+fn read_vk<S: CipherSuite>(r: &mut Reader<'_>) -> Result<sig::VerifyingKey<S>, KvError> {
+    Ok(sig::VerifyingKey::from_bytes(&r.array()?)?)
+}
+
+impl<S: CipherSuite> Body<S> {
+    fn write(&self, w: &mut Writer) -> Result<(), KvError> {
+        match self {
+            Self::Genesis {
+                domain,
+                admins,
+                threshold,
+            } => {
+                w.u8(1).put(&domain.to_bytes()).len16(admins.len())?;
+                for a in admins {
+                    write_vk(w, a);
+                }
+                w.u8(*threshold);
+            }
+            Self::Add { key, role } => {
+                w.u8(2);
+                write_vk(w, key);
+                w.u8(match role {
+                    Role::Admin => 1,
+                    Role::Member => 2,
+                    Role::Delegate => 3,
+                });
+            }
+            Self::Revoke(id) => {
+                w.u8(3).put(&id.to_bytes());
+            }
+            Self::ShredGrant(id) => {
+                w.u8(4).put(&id.to_bytes());
+            }
+            Self::Partition {
+                keyspace,
+                partition,
+                mode,
+                page_size,
+            } => {
+                let size = u32::try_from(page_size.to_usize().map_err(|_| KvError::Config)?)
+                    .map_err(|_| KvError::Config)?;
+                w.u8(5)
+                    .put(&keyspace.to_bytes())
+                    .put(&partition.to_bytes())
+                    .u8(match mode {
+                        Mode::Serializable => 1,
+                        Mode::Mergeable => 2,
+                    });
+                w.u32(size);
+            }
+            Self::Rotate(p, e) => {
+                w.u8(6).put(&p.to_bytes()).put(&e.to_be_bytes());
+            }
+            Self::Heartbeat => {
+                w.u8(7);
+            }
+            Self::ShredComplete {
+                partition,
+                position,
+            } => {
+                w.u8(8)
+                    .put(&partition.to_bytes())
+                    .put(&position.to_be_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, KvError> {
+        Ok(match r.u8()? {
+            1 => {
+                let domain = DomainId::from_bytes(r.array()?);
+                let n = r.u16()?;
+                let mut admins = Vec::new();
+                for _ in 0..n {
+                    admins.push(read_vk(r)?);
+                }
+                Self::Genesis {
+                    domain,
+                    admins,
+                    threshold: r.u8()?,
+                }
+            }
+            2 => {
+                let key = read_vk(r)?;
+                let role = match r.u8()? {
+                    1 => Role::Admin,
+                    2 => Role::Member,
+                    3 => Role::Delegate,
+                    _ => return Err(KvError::Corrupt),
+                };
+                Self::Add {
+                    key: alloc::boxed::Box::new(key),
+                    role,
+                }
+            }
+            3 => Self::Revoke(AuthorId::from_bytes(r.array()?)),
+            4 => Self::ShredGrant(AuthorId::from_bytes(r.array()?)),
+            5 => {
+                let keyspace = KeyspaceId::from_bytes(r.array()?);
+                let partition = PartitionId::from_bytes(r.array()?);
+                let mode = match r.u8()? {
+                    1 => Mode::Serializable,
+                    2 => Mode::Mergeable,
+                    _ => return Err(KvError::Corrupt),
+                };
+                let page_size = PageSize::from_bytes(r.u32()?).ok_or(KvError::Corrupt)?;
+                Self::Partition {
+                    keyspace,
+                    partition,
+                    mode,
+                    page_size,
+                }
+            }
+            6 => Self::Rotate(
+                PartitionId::from_bytes(r.array()?),
+                Epoch::from_be_bytes(r.array()?),
+            ),
+            7 => Self::Heartbeat,
+            8 => Self::ShredComplete {
+                partition: PartitionId::from_bytes(r.array()?),
+                position: kontor_types::Version::from_be_bytes(r.array()?),
+            },
+            _ => return Err(KvError::Corrupt),
+        })
+    }
+}
+
+impl<S: CipherSuite> Entry<S> {
+    fn message(
+        pos: ControlPos,
+        prev: &S::Digest,
+        log_time: LogTime,
+        body: &Body<S>,
+    ) -> Result<Vec<u8>, KvError> {
+        let mut w = Writer::new();
+        w.put(&pos.to_be_bytes())
+            .put(prev.as_ref())
+            .put(&log_time.to_be_bytes());
+        body.write(&mut w)?;
+        Ok(w.finish())
+    }
+
+    /// Encoding, as stored.
+    pub fn encode(&self) -> Result<Vec<u8>, KvError> {
+        let mut w = Writer::new();
+        w.put(&Self::message(
+            self.pos,
+            &self.prev,
+            self.log_time,
+            &self.body,
+        )?)
+        .put(&self.signer.to_bytes())
+        .put(&self.signature.to_bytes());
+        Ok(w.finish())
+    }
+
+    /// Decoding.
+    pub fn decode(bytes: &[u8]) -> Result<Self, KvError> {
+        let mut r = Reader::new(bytes);
+        let pos = ControlPos::from_be_bytes(r.array()?);
+        let prev = S::Digest::from_slice(r.take(<S::Digest as DigestBytes>::LEN)?)
+            .ok_or(KvError::Corrupt)?;
+        let log_time = LogTime::from_be_bytes(r.array()?);
+        let body = Body::read(&mut r)?;
+        let signer = AuthorId::from_bytes(r.array()?);
+        let signature = sig::Signature::from_bytes(&r.array()?)?;
+        r.finish()?;
+        Ok(Self {
+            pos,
+            prev,
+            log_time,
+            body,
+            signer,
+            signature,
+        })
+    }
+
+    fn chain(&self) -> Result<S::Digest, KvError> {
+        Ok(hash::<S>(Label::ControlChain, &[&self.encode()?]))
+    }
+}
+
+/// A principal known to the control log.
+pub struct Principal<S: CipherSuite> {
+    /// Its key.
+    pub key: sig::VerifyingKey<S>,
+    /// Its role.
+    pub role: Role,
+    /// Where it was revoked, if it was.
+    pub revoked: Option<ControlPos>,
+}
+
+/// A partition's configuration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PartitionConfig {
+    /// Its keyspace.
+    pub keyspace: KeyspaceId,
+    /// Its mode.
+    pub mode: Mode,
+    /// Its page size.
+    pub page_size: PageSize,
+    /// The current epoch.
+    pub epoch: Epoch,
+}
+
+/// The state the control log defines.
+pub struct Control<S: CipherSuite> {
+    domain: Option<DomainId>,
+    threshold: u8,
+    head: S::Digest,
+    next: ControlPos,
+    log_time: LogTime,
+    principals: BTreeMap<AuthorId, Principal<S>>,
+    shred_grants: BTreeSet<AuthorId>,
+    partitions: BTreeMap<PartitionId, PartitionConfig>,
+}
+
+/// A principal's ID: its key ID.
+pub fn id_of<S: CipherSuite>(key: &sig::VerifyingKey<S>) -> AuthorId {
+    AuthorId::from_bytes(key.key_id())
+}
+
+impl<S: CipherSuite> Default for Control<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: CipherSuite> Control<S> {
+    /// An empty control log.
+    pub fn new() -> Self {
+        Self {
+            domain: None,
+            threshold: 0,
+            head: S::Digest::ZERO,
+            next: ControlPos::ZERO,
+            log_time: LogTime::ZERO,
+            principals: BTreeMap::new(),
+            shred_grants: BTreeSet::new(),
+            partitions: BTreeMap::new(),
+        }
+    }
+
+    /// The domain, once the genesis entry exists.
+    pub const fn domain(&self) -> Option<DomainId> {
+        self.domain
+    }
+
+    /// Admin signatures a re-certification needs.
+    pub const fn threshold(&self) -> u8 {
+        self.threshold
+    }
+
+    /// The next position.
+    pub const fn next(&self) -> ControlPos {
+        self.next
+    }
+
+    /// The chain head.
+    pub const fn head(&self) -> &S::Digest {
+        &self.head
+    }
+
+    /// The latest log time.
+    pub const fn log_time(&self) -> LogTime {
+        self.log_time
+    }
+
+    /// A principal.
+    pub fn principal(&self, id: &AuthorId) -> Option<&Principal<S>> {
+        self.principals.get(id)
+    }
+
+    /// Admins with their keys, unrevoked.
+    pub fn admins(&self) -> Vec<(AuthorId, &sig::VerifyingKey<S>)> {
+        self.principals
+            .iter()
+            .filter(|(_, p)| p.role == Role::Admin && p.revoked.is_none())
+            .map(|(id, p)| (*id, &p.key))
+            .collect()
+    }
+
+    /// A partition's configuration.
+    pub fn partition(&self, p: &PartitionId) -> Option<&PartitionConfig> {
+        self.partitions.get(p)
+    }
+
+    /// Every partition.
+    pub fn partitions(&self) -> impl Iterator<Item = (&PartitionId, &PartitionConfig)> {
+        self.partitions.iter()
+    }
+
+    fn active(&self, id: &AuthorId, roles: &[Role]) -> Option<&Principal<S>> {
+        self.principals
+            .get(id)
+            .filter(|p| roles.contains(&p.role) && p.revoked.is_none())
+    }
+
+    /// The key of a principal that may write (members and admins).
+    pub fn writer(&self, id: &AuthorId) -> Result<&sig::VerifyingKey<S>, KvError> {
+        self.active(id, &[Role::Member, Role::Admin])
+            .map(|p| &p.key)
+            .ok_or(KvError::Unauthorized)
+    }
+
+    /// The key of a principal that may rebuild (D-145).
+    pub fn rebuilder(&self, id: &AuthorId) -> Result<&sig::VerifyingKey<S>, KvError> {
+        self.writer(id)
+    }
+
+    /// The key of an admin holding a shred grant (D-182).
+    pub fn shredder(&self, id: &AuthorId) -> Result<&sig::VerifyingKey<S>, KvError> {
+        if !self.shred_grants.contains(id) {
+            return Err(KvError::Unauthorized);
+        }
+        self.active(id, &[Role::Admin])
+            .map(|p| &p.key)
+            .ok_or(KvError::Unauthorized)
+    }
+
+    /// Signs a new entry as `signer`, an admin (or the first admin, for the
+    /// genesis entry).
+    pub fn sign<E: Entropy>(
+        &self,
+        body: Body<S>,
+        log_time: LogTime,
+        signer: &sig::SigningKey<S>,
+        entropy: &mut E,
+    ) -> Result<Entry<S>, KvError> {
+        let log_time = log_time.max(self.log_time);
+        let m = Entry::message(self.next, &self.head, log_time, &body)?;
+        let signature = signer.sign(entropy, SigContext::Control, &m)?;
+        Ok(Entry {
+            pos: self.next,
+            prev: self.head,
+            log_time,
+            body,
+            signer: id_of(&signer.verifying_key()),
+            signature,
+        })
+    }
+
+    /// Checks and applies an entry: position, chain, monotonic log time,
+    /// and an admin signature valid at this point of the log.
+    pub fn apply(&mut self, e: &Entry<S>) -> Result<(), KvError> {
+        if e.pos != self.next || e.prev != self.head || e.log_time < self.log_time {
+            return Err(KvError::Corrupt);
+        }
+        let m = Entry::message(e.pos, &e.prev, e.log_time, &e.body)?;
+        let key = match (&e.body, self.domain) {
+            (Body::Genesis { admins, .. }, None) => admins.first().ok_or(KvError::Corrupt)?,
+            (Body::Genesis { .. }, Some(_)) | (_, None) => return Err(KvError::Corrupt),
+            (_, Some(_)) => self
+                .active(&e.signer, &[Role::Admin])
+                .map(|p| &p.key)
+                .ok_or(KvError::Unauthorized)?,
+        };
+        if id_of(key) != e.signer {
+            return Err(KvError::Unauthorized);
+        }
+        key.verify(SigContext::Control, &m, &e.signature)?;
+        match &e.body {
+            Body::Genesis {
+                domain,
+                admins,
+                threshold,
+            } => {
+                if *threshold == 0 || usize::from(*threshold) > admins.len() {
+                    return Err(KvError::Corrupt);
+                }
+                self.domain = Some(*domain);
+                self.threshold = *threshold;
+                for a in admins {
+                    self.principals.insert(
+                        id_of(a),
+                        Principal {
+                            key: a.clone(),
+                            role: Role::Admin,
+                            revoked: None,
+                        },
+                    );
+                }
+            }
+            Body::Add { key, role } => {
+                let id = id_of(key);
+                if self.principals.contains_key(&id) {
+                    return Err(KvError::Exists);
+                }
+                self.principals.insert(
+                    id,
+                    Principal {
+                        key: (**key).clone(),
+                        role: *role,
+                        revoked: None,
+                    },
+                );
+            }
+            Body::Revoke(id) => {
+                let p = self.principals.get_mut(id).ok_or(KvError::Missing)?;
+                p.revoked.get_or_insert(e.pos);
+                self.shred_grants.remove(id);
+            }
+            Body::ShredGrant(id) => {
+                self.active(id, &[Role::Admin])
+                    .ok_or(KvError::Unauthorized)?;
+                self.shred_grants.insert(*id);
+            }
+            Body::Partition {
+                keyspace,
+                partition,
+                mode,
+                page_size,
+            } => {
+                if self.partitions.contains_key(partition) {
+                    return Err(KvError::Exists);
+                }
+                self.partitions.insert(
+                    *partition,
+                    PartitionConfig {
+                        keyspace: *keyspace,
+                        mode: *mode,
+                        page_size: *page_size,
+                        epoch: Epoch::ZERO,
+                    },
+                );
+            }
+            Body::Rotate(p, epoch) => {
+                let c = self.partitions.get_mut(p).ok_or(KvError::Missing)?;
+                if *epoch <= c.epoch {
+                    return Err(KvError::Corrupt);
+                }
+                c.epoch = *epoch;
+            }
+            Body::Heartbeat | Body::ShredComplete { .. } => {}
+        }
+        self.head = e.chain()?;
+        self.log_time = e.log_time;
+        self.next = self.next.next()?;
+        Ok(())
+    }
+}

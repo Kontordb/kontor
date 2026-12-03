@@ -9,7 +9,9 @@ use kontor_crypto::{CipherSuite, EntryKey, commitment, merkle, sig};
 use kontor_types::{AuthorId, Epoch, PageIndex, RecordIndex, Seq, Version};
 
 use crate::FormatError;
-use crate::entry::{Limits, Record, RecordInput, SubjectRef, record_ct_len, seal_record};
+use crate::entry::{
+    Ciphertext, Limits, Record, RecordInput, SubjectRef, record_ct_len, seal_record,
+};
 use crate::header::{Header, Location, LogPageId, PageKind};
 use crate::log::{BlindId, SignedStatement, Statement, TxKind, pack, plan};
 use crate::manifest::{LogManifest, SignedLogManifest};
@@ -173,6 +175,50 @@ pub fn assemble<S: CipherSuite, E: Entropy>(
         )?);
     }
     let bodies = pack(&env, &entries, limits)?;
+    let header = Header {
+        suite: S::ID,
+        location,
+        epoch,
+        kind: PageKind::Log(LogPageId {
+            author: s.author,
+            seq: s.seq,
+            page_index: PageIndex::ZERO,
+        }),
+    };
+    let pages = build_log_pages::<S>(&header, bodies)?;
+    let manifest = LogManifest {
+        location,
+        author: s.author,
+        seq: s.seq,
+        epoch,
+        pages: pages.iter().map(|(_, h)| *h).collect(),
+    };
+    let manifest = SignedLogManifest::sign(manifest, &envelope, submitter.0, submitter.1, entropy)?;
+    Ok(BuiltTx {
+        envelope,
+        pages,
+        manifest,
+    })
+}
+
+/// Lays out already-sealed entries of a transaction again and has
+/// `submitter` sign the new manifest: used by re-keying (doc 14 §7), whose
+/// re-sealed entries keep their lengths, so every entry keeps its page and
+/// record address.
+pub fn repack<S: CipherSuite, E: Entropy>(
+    envelope: SignedStatement<S>,
+    entries: &[Ciphertext],
+    location: Location,
+    epoch: Epoch,
+    submitter: (AuthorId, &sig::SigningKey<S>),
+    limits: &Limits,
+    entropy: &mut E,
+) -> Result<BuiltTx<S>, FormatError> {
+    let s = envelope.statement();
+    if usize::from(s.record_count) != entries.len() {
+        return Err(FormatError::Provenance);
+    }
+    let bodies = pack(&envelope.encode()?, entries, limits)?;
     let header = Header {
         suite: S::ID,
         location,

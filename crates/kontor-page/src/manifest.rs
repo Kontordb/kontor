@@ -427,6 +427,26 @@ pub struct RebuildSignature<S: CipherSuite> {
 }
 
 impl<S: CipherSuite> RebuildSignature<S> {
+    /// Encoding: rebuilder ID then signature.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.put(&self.rebuilder.to_bytes())
+            .put(&self.signature.to_bytes());
+        w.finish()
+    }
+
+    /// Decodes [`Self::encode`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(bytes);
+        let rebuilder = AuthorId::from_bytes(r.array()?);
+        let signature = sig::Signature::from_bytes(&r.array()?)?;
+        r.finish()?;
+        Ok(Self {
+            rebuilder,
+            signature,
+        })
+    }
+
     /// Signs a manifest.
     pub fn sign<E: Entropy>(
         manifest: &RebuildManifest<S::Digest>,
@@ -516,6 +536,30 @@ impl<D: DigestBytes> Recert<D> {
         }
         Ok(w.finish())
     }
+
+    /// Decodes [`Self::encode`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(bytes);
+        let location = read_location(&mut r)?;
+        let reason = r.u8()?;
+        let n = r.len32()?;
+        let mut roots = bounded(&r, n, 2)?;
+        for _ in 0..n {
+            roots.push((r.digest()?, r.digest()?));
+        }
+        let n = r.len32()?;
+        let mut log = bounded(&r, n, 10)?;
+        for _ in 0..n {
+            log.push((Version::from_be_bytes(r.array()?), r.digest()?, r.digest()?));
+        }
+        r.finish()?;
+        Ok(Self {
+            location,
+            reason,
+            roots,
+            log,
+        })
+    }
 }
 
 /// A re-certification record signed by a threshold of admins.
@@ -527,6 +571,31 @@ pub struct SignedRecert<S: CipherSuite> {
 }
 
 impl<S: CipherSuite> SignedRecert<S> {
+    /// Encoding: the record, then each admin and signature.
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        let mut w = Writer::new();
+        w.bytes32(&self.recert.encode()?)?
+            .len16(self.signatures.len())?;
+        for (a, s) in &self.signatures {
+            w.put(&a.to_bytes()).put(&s.to_bytes());
+        }
+        Ok(w.finish())
+    }
+
+    /// Decodes [`Self::encode`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
+        let mut r = Reader::new(bytes);
+        let recert = Recert::decode(r.bytes32()?)?;
+        let n = r.u16()?;
+        let mut signatures = bounded(&r, usize::from(n), 16)?;
+        for _ in 0..n {
+            let a = AuthorId::from_bytes(r.array()?);
+            signatures.push((a, sig::Signature::from_bytes(&r.array()?)?));
+        }
+        r.finish()?;
+        Ok(Self { recert, signatures })
+    }
+
     /// Adds an admin's signature.
     pub fn sign<E: Entropy>(
         &mut self,

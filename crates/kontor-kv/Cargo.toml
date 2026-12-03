@@ -1,0 +1,22 @@
+[package]
+name = "kontor-kv"
+description = "Kontor's single-process engine: committed log, deterministic rebuild, Merkle-ized B-tree, verified reads, and crash recovery (spec docs 03, 04, 14)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-crypto = { path = "../kontor-crypto" }
+kontor-page = { path = "../kontor-page" }
+kontor-types = { path = "../kontor-types" }
+
+[dev-dependencies]
+kontor-exec = { path = "../kontor-exec" }
+kontor-sim = { path = "../kontor-sim" }
+
+[lints]
+workspace = true

@@ -1,0 +1,534 @@
+//! End-to-end behaviour of the engine: commits, verified reads, conflicts,
+//! rebuilds, recovery, counters, subjects and shreds, offline and relayed
+//! writes, write-set verdicts, and re-keying.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "test-only crate: a panic is a test failure (D-76)"
+)]
+
+use core::future::Future;
+
+use kontor_crypto::{V1Chacha, sig};
+use kontor_kv::control::{Mode, Role};
+use kontor_kv::keytree::Custody;
+use kontor_kv::{Engine, KvError, Op, ShredStatus, Signer, Value};
+use kontor_sim::{ClockFaults, DiskFaults, Sim, SimBlockStore, SimDisk, SimEntropy, SimWallClock};
+use kontor_types::{DomainId, KeyspaceId, PageSize, Version};
+
+type S = V1Chacha;
+type Kv = Engine<S, SimBlockStore, SimWallClock, SimEntropy>;
+
+const SIZE: PageSize = PageSize::MIN;
+const DOMAIN: DomainId = DomainId::from_bytes([7; 16]);
+const KS: KeyspaceId = KeyspaceId::from_bytes([9; 16]);
+
+/// Everything a scenario needs, outside the engine.
+struct World {
+    disks: Vec<SimDisk>,
+    wall: SimWallClock,
+    entropy: Vec<SimEntropy>,
+    custody: Custody<S>,
+    alice: Signer<S>,
+    bob: Signer<S>,
+    carol: Signer<S>,
+    dave: Signer<S>,
+}
+
+impl World {
+    fn new(sim: &mut Sim, faults: DiskFaults) -> Self {
+        let disks = (0..2).map(|_| sim.disk(SIZE, 64, faults)).collect();
+        let wall = SimWallClock::new(
+            sim.clock(),
+            1_800_000_000_000,
+            ClockFaults::NONE,
+            kontor_sim::SimRng::from_seed(1),
+        );
+        let mut e = sim.entropy();
+        let mut signer = || Signer::new(sig::generate::<S, _>(&mut e).unwrap());
+        let (alice, bob, carol, dave) = (signer(), signer(), signer(), signer());
+        let entropy = (0..16).map(|_| sim.entropy()).collect();
+        Self {
+            disks,
+            wall,
+            entropy,
+            custody: Custody::new(),
+            alice,
+            bob,
+            carol,
+            dave,
+        }
+    }
+
+    fn stores(&self) -> Vec<SimBlockStore> {
+        self.disks.iter().map(SimDisk::store).collect()
+    }
+
+    fn clocks(&self) -> Vec<SimWallClock> {
+        use kontor_caps::Share as _;
+        vec![self.wall.share()]
+    }
+
+    fn take_entropy(&mut self) -> SimEntropy {
+        self.entropy.pop().unwrap()
+    }
+
+    /// A domain with admins alice, bob, carol (2 of 3) and member dave.
+    async fn create(&mut self) -> Kv {
+        use kontor_caps::Share as _;
+        let e = self.take_entropy();
+        let mut kv = Kv::create(
+            self.stores(),
+            SIZE,
+            self.clocks(),
+            e,
+            self.custody.share(),
+            DOMAIN,
+            &[&self.alice, &self.bob, &self.carol],
+            2,
+        )
+        .await
+        .unwrap();
+        kv.add_principal(&self.alice, self.dave.verifying_key(), Role::Member)
+            .await
+            .unwrap();
+        kv
+    }
+
+    async fn reopen(&mut self, kv: Kv) -> Result<Kv, KvError> {
+        use kontor_caps::Share as _;
+        let cp = kv.checkpoint();
+        drop(kv);
+        let e = self.take_entropy();
+        Kv::open(
+            self.stores(),
+            SIZE,
+            self.clocks(),
+            e,
+            self.custody.share(),
+            Some(&cp),
+        )
+        .await
+        .map(|(kv, _)| kv)
+    }
+}
+
+fn run<T: 'static, Fut: Future<Output = T> + 'static>(
+    seed: u64,
+    f: impl FnOnce(World) -> Fut,
+) -> T {
+    let mut sim = Sim::new(seed);
+    let world = World::new(&mut sim, DiskFaults::NONE);
+    sim.run(f(world)).unwrap().completed().unwrap()
+}
+
+fn bytes(v: &[u8]) -> Option<Value> {
+    Some(Value::Bytes(v.to_vec()))
+}
+
+async fn rebuild(kv: &mut Kv, w: &World, p: kontor_types::PartitionId) {
+    let a = kv.rebuild(p, &w.alice).await.unwrap();
+    let b = kv.rebuild(p, &w.bob).await.unwrap();
+    kv.accept(p, a, b).await.unwrap();
+}
+
+#[test]
+fn commit_read_rebuild_recover() {
+    run(1, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        for i in 0u8..40 {
+            let mut t = kv.begin(p).unwrap();
+            t.put(&[b'k', i], &[i; 100]);
+            kv.commit(t, &w.dave).await.unwrap();
+        }
+        let mut t = kv.begin(p).unwrap();
+        t.delete(&[b'k', 3]);
+        kv.commit(t, &w.dave).await.unwrap();
+        assert_eq!(kv.get(p, b"k\x05", None).await.unwrap(), bytes(&[5; 100]));
+        assert_eq!(kv.get(p, b"k\x03", None).await.unwrap(), None);
+        // A historical read sees the row before its delete.
+        assert_eq!(
+            kv.get(p, b"k\x03", Some(Version::from_u64(40)))
+                .await
+                .unwrap(),
+            bytes(&[3; 100])
+        );
+        rebuild(&mut kv, &w, p).await;
+        assert_eq!(kv.get(p, b"k\x05", None).await.unwrap(), bytes(&[5; 100]));
+        assert_eq!(kv.get(p, b"k\x03", None).await.unwrap(), None);
+        let rows = kv.scan(p, b"k\x10", Some(b"k\x14"), None).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|(k, _)| k[1]).collect::<Vec<_>>(),
+            vec![16, 17, 18, 19]
+        );
+        // Tail on top of a rebuilt tree; then a second rebuild splits leaves.
+        for i in 40u8..120 {
+            let mut t = kv.begin(p).unwrap();
+            t.put(&[b'k', i], &[i; 100]);
+            kv.commit(t, &w.dave).await.unwrap();
+        }
+        assert_eq!(kv.scan(p, b"", None, None).await.unwrap().len(), 119);
+        rebuild(&mut kv, &w, p).await;
+        assert_eq!(kv.scan(p, b"", None, None).await.unwrap().len(), 119);
+        assert_eq!(
+            kv.get(p, b"k\x70", None).await.unwrap(),
+            bytes(&[0x70; 100])
+        );
+        let head = kv.head(p).unwrap();
+        let mut kv = w.reopen(kv).await.unwrap();
+        assert_eq!(kv.head(p).unwrap(), head);
+        assert_eq!(kv.scan(p, b"", None, None).await.unwrap().len(), 119);
+        assert_eq!(
+            kv.get(p, b"k\x70", None).await.unwrap(),
+            bytes(&[0x70; 100])
+        );
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"after", b"reopen");
+        kv.commit(t, &w.dave).await.unwrap();
+        assert_eq!(kv.get(p, b"after", None).await.unwrap(), bytes(b"reopen"));
+    });
+}
+
+#[test]
+fn conflicts_and_duplicates() {
+    run(2, |w| async move {
+        let mut w = w;
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"a", b"1");
+        t.put(b"m", b"1");
+        kv.commit(t, &w.dave).await.unwrap();
+        rebuild(&mut kv, &w, p).await;
+
+        // Read-write conflict on a row.
+        let mut t1 = kv.begin(p).unwrap();
+        assert_eq!(kv.txn_get(&mut t1, b"a").await.unwrap(), bytes(b"1"));
+        t1.put(b"b", b"x");
+        let mut t2 = kv.begin(p).unwrap();
+        t2.put(b"a", b"2");
+        kv.commit(t2, &w.alice).await.unwrap();
+        assert_eq!(kv.commit(t1, &w.dave).await.unwrap_err(), KvError::Conflict);
+
+        // A scan conflicts with an insert into its range (phantom).
+        let mut t3 = kv.begin(p).unwrap();
+        kv.txn_scan(&mut t3, b"c", Some(b"z")).await.unwrap();
+        t3.put(b"zz", b"x");
+        let mut t4 = kv.begin(p).unwrap();
+        t4.put(b"q", b"new");
+        kv.commit(t4, &w.alice).await.unwrap();
+        assert_eq!(kv.commit(t3, &w.dave).await.unwrap_err(), KvError::Conflict);
+
+        // Blind writes do not conflict.
+        let mut t5 = kv.begin(p).unwrap();
+        t5.put(b"a", b"3");
+        let mut t6 = kv.begin(p).unwrap();
+        t6.put(b"a", b"4");
+        kv.commit(t5, &w.alice).await.unwrap();
+        kv.commit(t6, &w.dave).await.unwrap();
+        assert_eq!(kv.get(p, b"a", None).await.unwrap(), bytes(b"4"));
+
+        // Resubmitting a transaction is rejected.
+        let mut t7 = kv.begin(p).unwrap();
+        t7.put(b"d", b"1");
+        let prepared = kv.prepare(&w.dave, &t7).await.unwrap();
+        kv.submit(&prepared, &w.dave).await.unwrap();
+        assert_eq!(
+            kv.submit(&prepared, &w.dave).await.unwrap_err(),
+            KvError::Duplicate
+        );
+
+        // A revoked member cannot write.
+        let dave = w.dave.id();
+        kv.revoke(&w.alice, dave).await.unwrap();
+        let mut t8 = kv.begin(p).unwrap();
+        t8.put(b"e", b"1");
+        assert_eq!(
+            kv.commit(t8, &w.dave).await.unwrap_err(),
+            KvError::Unauthorized
+        );
+    });
+}
+
+#[test]
+fn counters_merge_through_rebuilds() {
+    run(3, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Mergeable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut want = 0i64;
+        for i in 0..30i64 {
+            let mut t = kv.begin(p).unwrap();
+            let d = if i % 3 == 0 { -i } else { i };
+            t.write(Op::Add {
+                key: b"hits".to_vec(),
+                delta: d,
+                subject: None,
+            });
+            want += d;
+            kv.commit(t, &w.dave).await.unwrap();
+            if i % 10 == 9 {
+                rebuild(&mut kv, &w, p).await;
+            }
+        }
+        let mut t = kv.begin(p).unwrap();
+        t.write(Op::Add {
+            key: b"hits".to_vec(),
+            delta: 5,
+            subject: None,
+        });
+        kv.commit(t, &w.dave).await.unwrap();
+        want += 5;
+        assert_eq!(
+            kv.get(p, b"hits", None).await.unwrap(),
+            Some(Value::Counter(want))
+        );
+        // Serializable writes are refused in a mergeable keyspace.
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"x", b"y");
+        assert_eq!(kv.commit(t, &w.dave).await.unwrap_err(), KvError::Config);
+        // A member relays an offline author's mergeable write.
+        let mut t = kv.begin(p).unwrap();
+        t.write(Op::Add {
+            key: b"hits".to_vec(),
+            delta: 100,
+            subject: None,
+        });
+        let prepared = kv.prepare(&w.dave, &t).await.unwrap();
+        kv.submit(&prepared, &w.carol).await.unwrap();
+        want += 100;
+        let mut kv = w.reopen(kv).await.unwrap();
+        assert_eq!(
+            kv.get(p, b"hits", None).await.unwrap(),
+            Some(Value::Counter(want))
+        );
+        rebuild(&mut kv, &w, p).await;
+        assert_eq!(
+            kv.get(p, b"hits", None).await.unwrap(),
+            Some(Value::Counter(want))
+        );
+    });
+}
+
+#[test]
+fn offline_writes_and_epochs() {
+    run(4, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"offline", b"1");
+        let prepared = kv.prepare(&w.dave, &t).await.unwrap();
+        // Built under epoch 0, but the epoch rotates before it is ordered.
+        let built = kv.assemble(&prepared, &w.dave).unwrap();
+        kv.rotate_epoch(&w.alice, p).await.unwrap();
+        assert_eq!(kv.order(built).await.unwrap_err(), KvError::RetiredEpoch);
+        // Re-encrypted under the current epoch at submission, it commits.
+        kv.submit(&prepared, &w.dave).await.unwrap();
+        assert_eq!(kv.get(p, b"offline", None).await.unwrap(), bytes(b"1"));
+        // Only mergeable writes may be relayed.
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"relay", b"1");
+        let prepared = kv.prepare(&w.dave, &t).await.unwrap();
+        assert_eq!(
+            kv.submit(&prepared, &w.alice).await.unwrap_err(),
+            KvError::Unauthorized
+        );
+        rebuild(&mut kv, &w, p).await;
+        let mut kv = w.reopen(kv).await.unwrap();
+        assert_eq!(kv.get(p, b"offline", None).await.unwrap(), bytes(b"1"));
+    });
+}
+
+#[test]
+fn mismatched_write_set_is_a_flagged_no_op() {
+    run(5, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"honest", b"1");
+        kv.commit(t, &w.dave).await.unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"sneaky", b"1");
+        let forged = kv
+            .prepare_with_write_set(&w.dave, &t, vec![[0x55; 32]])
+            .unwrap();
+        let ack = kv.submit(&forged, &w.dave).await.unwrap();
+        // Readers and rebuilders reach the same verdict.
+        assert_eq!(kv.get(p, b"sneaky", None).await.unwrap(), None);
+        rebuild(&mut kv, &w, p).await;
+        assert_eq!(kv.get(p, b"sneaky", None).await.unwrap(), None);
+        assert_eq!(kv.get(p, b"honest", None).await.unwrap(), bytes(b"1"));
+        let flags = kv.flags(p).unwrap();
+        assert_eq!(flags.len(), 1);
+        assert_eq!(
+            (flags[0].position, flags[0].author),
+            (ack.position, w.dave.id())
+        );
+        let kv = w.reopen(kv).await.unwrap();
+        assert_eq!(kv.flags(p).unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn shred_deletes_a_subject_for_good() {
+    run(6, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let alice = w.alice.id();
+        kv.grant_shred(&w.alice, alice).await.unwrap();
+        for (k, s) in [(b"r1", b"sam"), (b"r2", b"sam"), (b"r3", b"ann")] {
+            let mut t = kv.begin(p).unwrap();
+            t.write(Op::Put {
+                key: k.to_vec(),
+                value: b"pii".to_vec(),
+                subject: Some(s.to_vec()),
+            });
+            kv.commit(t, &w.dave).await.unwrap();
+        }
+        rebuild(&mut kv, &w, p).await;
+        let mut t = kv.begin(p).unwrap();
+        t.write(Op::Put {
+            key: b"r4".to_vec(),
+            value: b"pii".to_vec(),
+            subject: Some(b"sam".to_vec()),
+        });
+        kv.commit(t, &w.dave).await.unwrap();
+        // Only a granted admin may shred.
+        assert_eq!(
+            kv.shred(&w.bob, p, b"sam").await.unwrap_err(),
+            KvError::Unauthorized
+        );
+        kv.shred(&w.alice, p, b"sam").await.unwrap();
+        for k in [b"r1", b"r2", b"r4"] {
+            assert_eq!(kv.get(p, k, None).await.unwrap(), None);
+        }
+        assert_eq!(kv.get(p, b"r3", None).await.unwrap(), bytes(b"pii"));
+        // Later writes for the subject use its next key generation.
+        let mut t = kv.begin(p).unwrap();
+        t.write(Op::Put {
+            key: b"r5".to_vec(),
+            value: b"new".to_vec(),
+            subject: Some(b"sam".to_vec()),
+        });
+        kv.commit(t, &w.dave).await.unwrap();
+        // Not complete until the accepted tree is past the shred.
+        assert_eq!(kv.complete_shreds(&w.alice, p).await.unwrap(), 0);
+        rebuild(&mut kv, &w, p).await;
+        assert_eq!(kv.complete_shreds(&w.alice, p).await.unwrap(), 1);
+        assert_eq!(kv.shreds(p).unwrap()[0].1, ShredStatus::Complete);
+        assert_eq!(kv.get(p, b"r1", None).await.unwrap(), None);
+        assert_eq!(kv.get(p, b"r5", None).await.unwrap(), bytes(b"new"));
+        let mut kv = w.reopen(kv).await.unwrap();
+        assert_eq!(kv.shreds(p).unwrap()[0].1, ShredStatus::Complete);
+        assert_eq!(kv.get(p, b"r5", None).await.unwrap(), bytes(b"new"));
+        assert_eq!(kv.get(p, b"r3", None).await.unwrap(), bytes(b"pii"));
+        // History before the shred is unreadable now.
+        assert_eq!(
+            kv.get(p, b"r1", Some(Version::from_u64(1))).await.unwrap(),
+            None
+        );
+    });
+}
+
+#[test]
+fn rekey_after_member_removal() {
+    run(7, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        for i in 0u8..20 {
+            let mut t = kv.begin(p).unwrap();
+            let subject = (i % 4 == 0).then(|| b"sam".to_vec());
+            t.write(Op::Put {
+                key: vec![b'k', i],
+                value: vec![i; 50],
+                subject,
+            });
+            kv.commit(t, &w.dave).await.unwrap();
+        }
+        rebuild(&mut kv, &w, p).await;
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"tail", b"1");
+        kv.commit(t, &w.dave).await.unwrap();
+        let before = kv.scan(p, b"", None, None).await.unwrap();
+        let dave = w.dave.id();
+        kv.revoke(&w.alice, dave).await.unwrap();
+        kv.rotate_epoch(&w.alice, p).await.unwrap();
+        // One admin signature is below the threshold of two.
+        assert!(
+            kv.rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice])
+                .await
+                .is_err()
+        );
+        let mut kv = w.reopen(kv).await.unwrap();
+        kv.rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice, &w.carol])
+            .await
+            .unwrap();
+        assert_eq!(kv.scan(p, b"", None, None).await.unwrap(), before);
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"after", b"rekey");
+        kv.commit(t, &w.bob).await.unwrap();
+        let mut kv = w.reopen(kv).await.unwrap();
+        assert_eq!(kv.get(p, b"after", None).await.unwrap(), bytes(b"rekey"));
+        assert_eq!(kv.get(p, b"k\x04", None).await.unwrap(), bytes(&[4; 50]));
+        rebuild(&mut kv, &w, p).await;
+        let mut after = before.clone();
+        after.insert(0, (b"after".to_vec(), Value::Bytes(b"rekey".to_vec())));
+        assert_eq!(kv.scan(p, b"", None, None).await.unwrap(), after);
+    });
+}
+
+#[test]
+fn rollback_is_detected() {
+    run(8, |mut w| async move {
+        use kontor_caps::Share as _;
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"a", b"1");
+        kv.commit(t, &w.dave).await.unwrap();
+        let mut cp = kv.checkpoint();
+        drop(kv);
+        // A client that saw one more commit than storage holds.
+        cp.logs[0].1 = Version::from_u64(2);
+        let e = w.take_entropy();
+        let r = Kv::open(
+            w.stores(),
+            SIZE,
+            w.clocks(),
+            e,
+            w.custody.share(),
+            Some(&cp),
+        )
+        .await;
+        assert_eq!(r.err(), Some(KvError::Rollback));
+        // Without custody of the key tree root, nothing opens.
+        let e = w.take_entropy();
+        let r = Kv::open(w.stores(), SIZE, w.clocks(), e, Custody::new(), None).await;
+        assert_eq!(r.err(), Some(KvError::KeyCustody));
+    });
+}

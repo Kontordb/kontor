@@ -45,6 +45,12 @@ std_instead_of_alloc = "deny"
 # Strongly intentional code: every lint exception states why.
 allow_attributes_without_reason = "deny"
 
+# Third-party code (mostly cryptography) is optimized even in debug
+# builds, so tests and simulations run in reasonable time; workspace crates
+# keep full debug info and overflow checks.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.release]
 # A bug must not unwind into a half-updated state (D-70).
 panic = "abort"

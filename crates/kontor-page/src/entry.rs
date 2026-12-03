@@ -476,6 +476,55 @@ impl<S: CipherSuite> Entry<Sealed<S>> {
         }
     }
 
+    /// Re-encrypts a record entry for re-keying (doc 14 §7): opens the
+    /// outer layer with `old`, re-seals a subject payload from `subject.0`
+    /// to `subject.1` if given (otherwise a subject payload is carried over
+    /// unchanged, as for a shredded generation), and seals the outer layer
+    /// under `new`. Associated data, padding, Merkle path, and blind are
+    /// unchanged, so commitments and the author statement still verify and
+    /// the ciphertext length stays the same.
+    pub fn reseal(
+        &self,
+        old: &EntryKey<S>,
+        new: &EntryKey<S>,
+        subject: Option<(&EntryKey<S>, &EntryKey<S>)>,
+    ) -> Result<Ciphertext, FormatError> {
+        let addr = match &self.st.origin {
+            Origin::Log(a) | Origin::LeafRecord { addr: a, .. } => *a,
+            Origin::LeafMerged { .. } => return Err(FormatError::BadKind),
+        };
+        let ad = record_ad(self.st.partition, &addr);
+        let mut outer = siv::open(old, &ad, &self.st.ct.to_siv::<S>())?;
+        let mut r = Reader::new(&outer);
+        let has_subject = SubjectRef::read_opt(&mut r)?.is_some();
+        let _count = r.u16()?;
+        let path_len = r.u8()?;
+        for _ in 0..path_len {
+            r.digest::<S::Digest>()?;
+        }
+        let before = sub(outer.len(), r.remaining())?;
+        let payload = r.bytes32()?.to_vec();
+        if let (true, Some((old_s, new_s))) = (has_subject, subject) {
+            let mut p = Reader::new(&payload);
+            let siv_bytes = p.array()?;
+            let n = p.remaining();
+            let inner = siv::SivCiphertext::<S>::from_parts(siv_bytes, p.take(n)?.to_vec());
+            let plain = siv::open(old_s, &ad, &inner)?;
+            let resealed = siv::seal(new_s, &ad, &plain)?;
+            let mut w = Writer::new();
+            w.put(resealed.siv()).put(resealed.ciphertext());
+            let new_payload = w.finish();
+            if new_payload.len() != payload.len() {
+                return Err(FormatError::NonCanonical);
+            }
+            let start = add(before, 4)?;
+            let end = add(start, payload.len())?;
+            let dst = outer.get_mut(start..end).ok_or(FormatError::Truncated)?;
+            dst.copy_from_slice(&new_payload);
+        }
+        Ok(Ciphertext::from_siv(&siv::seal(new, &ad, &outer)?))
+    }
+
     /// Decrypts the entry with `N_e` for its epoch. A merged value of a
     /// subject row needs `N_e,s` instead.
     pub fn open(self, key: &EntryKey<S>) -> Result<Entry<Opened<S>>, FormatError> {

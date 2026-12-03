@@ -1,0 +1,409 @@
+//! The key-deletion tree (D-53, D-118, D-186): every retained key is a leaf,
+//! each node's key wraps its children, and the root key lives only in
+//! [`Custody`], never on disk. Deleting a leaf replaces every key on its
+//! path to the root, so wrapped copies of the old tree in history or
+//! backups become undecryptable once the old root is gone.
+
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::Cell;
+
+use kontor_caps::{Entropy, Share};
+use kontor_crypto::{
+    BlindingKey, CipherSuite, EntryKey, EpochKey, StructureKey, SubjectSecret, WrapKey, Wrappable,
+    siv,
+};
+use kontor_types::{Epoch, PartitionId};
+
+use crate::KvError;
+use crate::codec::{Reader, Writer};
+
+/// Depth of the tree: up to 2^20 leaves.
+const DEPTH: u32 = 20;
+
+/// What a leaf holds.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum LeafLabel {
+    /// A partition's blinding key.
+    Blinding(PartitionId),
+    /// A partition's epoch key.
+    Epoch(PartitionId, Epoch),
+    /// A re-keyed entry key `N'_e` (doc 14 §7), from the partition's
+    /// `n`-th re-key.
+    RekeyedEntry(PartitionId, Epoch, u32),
+    /// A re-keyed structure key `S'_e`, likewise.
+    RekeyedStructure(PartitionId, Epoch, u32),
+    /// A subject key generation (D-192).
+    Subject(PartitionId, [u8; 16], u32),
+}
+
+impl LeafLabel {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Self::Blinding(p) => {
+                w.u8(1).put(&p.to_bytes());
+            }
+            Self::Epoch(p, e) => {
+                w.u8(2).put(&p.to_bytes()).put(&e.to_be_bytes());
+            }
+            Self::RekeyedEntry(p, e, n) => {
+                w.u8(3).put(&p.to_bytes()).put(&e.to_be_bytes()).u32(*n);
+            }
+            Self::RekeyedStructure(p, e, n) => {
+                w.u8(4).put(&p.to_bytes()).put(&e.to_be_bytes()).u32(*n);
+            }
+            Self::Subject(p, tag, g) => {
+                w.u8(5).put(&p.to_bytes()).put(tag).u32(*g);
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, KvError> {
+        let p = |r: &mut Reader<'_>| r.array().map(PartitionId::from_bytes);
+        let e = |r: &mut Reader<'_>| r.array().map(Epoch::from_be_bytes);
+        Ok(match r.u8()? {
+            1 => Self::Blinding(p(r)?),
+            2 => Self::Epoch(p(r)?, e(r)?),
+            3 => Self::RekeyedEntry(p(r)?, e(r)?, r.u32()?),
+            4 => Self::RekeyedStructure(p(r)?, e(r)?, r.u32()?),
+            5 => Self::Subject(p(r)?, r.array()?, r.u32()?),
+            _ => return Err(KvError::Corrupt),
+        })
+    }
+}
+
+/// A key held in a leaf.
+pub enum LeafKey<S: CipherSuite> {
+    /// Blinding key.
+    Blinding(BlindingKey<S>),
+    /// Epoch key.
+    Epoch(EpochKey<S>),
+    /// Re-keyed entry key.
+    Entry(EntryKey<S>),
+    /// Re-keyed structure key.
+    Structure(StructureKey<S>),
+    /// Subject secret.
+    Subject(SubjectSecret<S>),
+}
+
+/// Roots of the key-deletion tree by version: device memory, which
+/// survives a restart but is never written to storage (D-118). Old roots
+/// are dropped as soon as the newer tree is durable.
+pub struct Custody<S: CipherSuite> {
+    roots: Rc<Cell<Option<Roots<S>>>>,
+}
+
+/// Roots by key-tree version.
+type Roots<S> = BTreeMap<u64, WrapKey<S>>;
+
+impl<S: CipherSuite> Share for Custody<S> {
+    fn share(&self) -> Self {
+        Self {
+            roots: Rc::clone(&self.roots),
+        }
+    }
+}
+
+impl<S: CipherSuite> Default for Custody<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: CipherSuite> Custody<S> {
+    /// Empty custody, for a new domain.
+    pub fn new() -> Self {
+        Self {
+            roots: Rc::new(Cell::new(Some(BTreeMap::new()))),
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut BTreeMap<u64, WrapKey<S>>) -> R) -> Option<R> {
+        let mut m = self.roots.take()?;
+        let out = f(&mut m);
+        self.roots.set(Some(m));
+        Some(out)
+    }
+
+    /// Versions held.
+    pub fn versions(&self) -> Vec<u64> {
+        self.with(|m| m.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn insert(&self, version: u64, root: WrapKey<S>) {
+        self.with(|m| m.insert(version, root));
+    }
+
+    /// Keeps only `version`, destroying older roots.
+    pub(crate) fn keep_only(&self, version: u64) {
+        self.with(|m| m.retain(|v, _| *v == version));
+    }
+
+    pub(crate) fn take(&self, version: u64) -> Option<WrapKey<S>> {
+        self.with(|m| m.remove(&version)).flatten()
+    }
+}
+
+/// The tree with every key unwrapped, in memory.
+pub struct KeyTree<S: CipherSuite> {
+    version: u64,
+    root: WrapKey<S>,
+    nodes: BTreeMap<u32, WrapKey<S>>,
+    leaves: BTreeMap<u32, (LeafLabel, LeafKey<S>)>,
+}
+
+const fn leaf_node(slot: u32) -> u32 {
+    (1u32 << DEPTH) | slot
+}
+
+fn wrap_leaf<S: CipherSuite>(
+    k: &WrapKey<S>,
+    ad: &[u8],
+    key: &LeafKey<S>,
+) -> Result<siv::SivCiphertext<S>, KvError> {
+    Ok(match key {
+        LeafKey::Blinding(x) => k.wrap(ad, x)?,
+        LeafKey::Epoch(x) => k.wrap(ad, x)?,
+        LeafKey::Entry(x) => k.wrap(ad, x)?,
+        LeafKey::Structure(x) => k.wrap(ad, x)?,
+        LeafKey::Subject(x) => k.wrap(ad, x)?,
+    })
+}
+
+fn unwrap_leaf<S: CipherSuite>(
+    k: &WrapKey<S>,
+    ad: &[u8],
+    label: &LeafLabel,
+    c: &siv::SivCiphertext<S>,
+) -> Result<LeafKey<S>, KvError> {
+    fn u<S: CipherSuite, K: Wrappable<S>>(
+        k: &WrapKey<S>,
+        ad: &[u8],
+        c: &siv::SivCiphertext<S>,
+    ) -> Result<K, KvError> {
+        k.unwrap(ad, c).map_err(|_| KvError::KeyCustody)
+    }
+    Ok(match label {
+        LeafLabel::Blinding(_) => LeafKey::Blinding(u(k, ad, c)?),
+        LeafLabel::Epoch(..) => LeafKey::Epoch(u(k, ad, c)?),
+        LeafLabel::RekeyedEntry(..) => LeafKey::Entry(u(k, ad, c)?),
+        LeafLabel::RekeyedStructure(..) => LeafKey::Structure(u(k, ad, c)?),
+        LeafLabel::Subject(..) => LeafKey::Subject(u(k, ad, c)?),
+    })
+}
+
+fn node_ad(index: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.put(b"node").u32(index);
+    w.finish()
+}
+
+fn leaf_ad(slot: u32, label: &LeafLabel) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.put(b"leaf").u32(slot);
+    label.write(&mut w);
+    w.finish()
+}
+
+fn write_ct<S: CipherSuite>(w: &mut Writer, c: &siv::SivCiphertext<S>) -> Result<(), KvError> {
+    w.put(c.siv()).bytes32(c.ciphertext())?;
+    Ok(())
+}
+
+fn read_ct<S: CipherSuite>(r: &mut Reader<'_>) -> Result<siv::SivCiphertext<S>, KvError> {
+    let siv = r.array()?;
+    Ok(siv::SivCiphertext::from_parts(siv, r.bytes32()?.to_vec()))
+}
+
+impl<S: CipherSuite> KeyTree<S> {
+    /// An empty tree with a fresh root, version 0.
+    pub fn new<E: Entropy>(entropy: &mut E) -> Result<Self, KvError> {
+        Ok(Self {
+            version: 0,
+            root: WrapKey::generate(entropy)?,
+            nodes: BTreeMap::new(),
+            leaves: BTreeMap::new(),
+        })
+    }
+
+    /// The current version.
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn bump(&mut self) -> Result<(), KvError> {
+        self.version = self.version.checked_add(1).ok_or(KvError::TooLarge)?;
+        Ok(())
+    }
+
+    /// Hands the current root to `custody`, for the version about to be
+    /// written. The root itself stays in memory too.
+    pub fn deposit(&self, custody: &Custody<S>, entropy: &mut impl Entropy) -> Result<(), KvError> {
+        // Custody gets its own copy by wrapping and unwrapping under a
+        // throwaway key, since keys are never cloned.
+        let t = WrapKey::<S>::generate(entropy)?;
+        let w = t.wrap(b"custody", &self.root)?;
+        custody.insert(self.version, t.unwrap(b"custody", &w)?);
+        Ok(())
+    }
+
+    /// The leaf with this label.
+    pub fn get(&self, label: &LeafLabel) -> Option<&LeafKey<S>> {
+        self.leaves
+            .values()
+            .find(|(l, _)| l == label)
+            .map(|(_, k)| k)
+    }
+
+    /// Every label held.
+    pub fn labels(&self) -> Vec<LeafLabel> {
+        self.leaves.values().map(|(l, _)| *l).collect()
+    }
+
+    /// Every leaf.
+    pub fn iter(&self) -> impl Iterator<Item = (&LeafLabel, &LeafKey<S>)> {
+        self.leaves.values().map(|(l, k)| (l, k))
+    }
+
+    /// Adds a leaf. Adding never needs a new root.
+    pub fn insert<E: Entropy>(
+        &mut self,
+        label: LeafLabel,
+        key: LeafKey<S>,
+        entropy: &mut E,
+    ) -> Result<(), KvError> {
+        if self.get(&label).is_some() {
+            return Err(KvError::Exists);
+        }
+        let mut slot = 0u32;
+        while self.leaves.contains_key(&slot) {
+            slot = slot
+                .checked_add(1)
+                .filter(|s| *s < (1u32 << DEPTH))
+                .ok_or(KvError::TooLarge)?;
+        }
+        let mut n = leaf_node(slot) >> 1;
+        while n > 1 {
+            if let alloc::collections::btree_map::Entry::Vacant(e) = self.nodes.entry(n) {
+                e.insert(WrapKey::generate(entropy)?);
+            }
+            n >>= 1;
+        }
+        self.leaves.insert(slot, (label, key));
+        self.bump()
+    }
+
+    /// Deletes a leaf: every key on its path to the root is replaced, and
+    /// interior nodes left without descendants are dropped (D-53).
+    pub fn delete<E: Entropy>(
+        &mut self,
+        label: &LeafLabel,
+        entropy: &mut E,
+    ) -> Result<(), KvError> {
+        let slot = self
+            .leaves
+            .iter()
+            .find(|(_, (l, _))| l == label)
+            .map(|(s, _)| *s)
+            .ok_or(KvError::Missing)?;
+        self.leaves.remove(&slot);
+        let mut n = leaf_node(slot) >> 1;
+        while n > 1 {
+            let has_children = self.has_descendant(n);
+            if has_children {
+                self.nodes.insert(n, WrapKey::generate(entropy)?);
+            } else {
+                self.nodes.remove(&n);
+            }
+            n >>= 1;
+        }
+        self.root = WrapKey::generate(entropy)?;
+        self.bump()
+    }
+
+    fn has_descendant(&self, node: u32) -> bool {
+        let depth = 31u32.saturating_sub(node.leading_zeros());
+        let shift = DEPTH.saturating_sub(depth);
+        let lo = node.checked_shl(shift).unwrap_or(0) & !(1u32 << DEPTH);
+        let hi = lo.saturating_add(1u32.checked_shl(shift).unwrap_or(0));
+        self.leaves.range(lo..hi).next().is_some()
+    }
+
+    /// Replaces only the root key (D-187: before inserting leaves after a
+    /// member removal).
+    pub fn rotate_root<E: Entropy>(&mut self, entropy: &mut E) -> Result<(), KvError> {
+        self.root = WrapKey::generate(entropy)?;
+        self.bump()
+    }
+
+    fn parent_key(&self, node: u32) -> Option<&WrapKey<S>> {
+        let p = node >> 1;
+        if p == 1 {
+            Some(&self.root)
+        } else {
+            self.nodes.get(&p)
+        }
+    }
+
+    /// The wrapped tree, as stored.
+    pub fn snapshot(&self) -> Result<Vec<u8>, KvError> {
+        let mut w = Writer::new();
+        w.put(&self.version.to_be_bytes()).len32(self.nodes.len())?;
+        for (i, k) in &self.nodes {
+            let parent = self.parent_key(*i).ok_or(KvError::Corrupt)?;
+            w.u32(*i);
+            write_ct(&mut w, &parent.wrap(&node_ad(*i), k)?)?;
+        }
+        w.len32(self.leaves.len())?;
+        for (slot, (label, key)) in &self.leaves {
+            let parent = self.parent_key(leaf_node(*slot)).ok_or(KvError::Corrupt)?;
+            w.u32(*slot);
+            label.write(&mut w);
+            write_ct(&mut w, &wrap_leaf(parent, &leaf_ad(*slot, label), key)?)?;
+        }
+        Ok(w.finish())
+    }
+
+    /// Unwraps a stored tree with its root from custody.
+    pub fn open(snapshot: &[u8], root: WrapKey<S>) -> Result<Self, KvError> {
+        let mut r = Reader::new(snapshot);
+        let version = u64::from_be_bytes(r.array()?);
+        let mut wrapped_nodes = BTreeMap::new();
+        for _ in 0..r.len32()? {
+            let i = r.u32()?;
+            wrapped_nodes.insert(i, read_ct::<S>(&mut r)?);
+        }
+        let mut wrapped_leaves = Vec::new();
+        for _ in 0..r.len32()? {
+            let slot = r.u32()?;
+            let label = LeafLabel::read(&mut r)?;
+            wrapped_leaves.push((slot, label, read_ct::<S>(&mut r)?));
+        }
+        r.finish()?;
+        let mut t = Self {
+            version,
+            root,
+            nodes: BTreeMap::new(),
+            leaves: BTreeMap::new(),
+        };
+        // Parents have smaller indices, so ascending order unwraps
+        // top-down.
+        for (i, c) in wrapped_nodes {
+            let k: WrapKey<S> = {
+                let parent = t.parent_key(i).ok_or(KvError::Corrupt)?;
+                parent
+                    .unwrap(&node_ad(i), &c)
+                    .map_err(|_| KvError::KeyCustody)?
+            };
+            t.nodes.insert(i, k);
+        }
+        for (slot, label, c) in wrapped_leaves {
+            let parent = t.parent_key(leaf_node(slot)).ok_or(KvError::Corrupt)?;
+            let k = unwrap_leaf(parent, &leaf_ad(slot, &label), &label, &c)?;
+            t.leaves.insert(slot, (label, k));
+        }
+        Ok(t)
+    }
+}
