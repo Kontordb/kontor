@@ -12,6 +12,17 @@ Status: milestone **M0** (foundations, internal), following
 [spec doc 13](https://github.com/Kontordb/spec/blob/master/docs/13-m0-plan.md).
 Nothing here is usable yet.
 
+## Crates
+
+| Crate | `std`? | Purpose |
+|-------|--------|---------|
+| `kontor-types` | `no_std` | Newtypes for identifiers, positions, and units (D-71) |
+| `xtask` | `std` | CI helpers: Defended Rust checks |
+
+Core crates are `#![no_std]`; `cargo xtask no-std` builds them for
+`thumbv7em-none-eabi` and `wasm32-unknown-unknown`, where `std` does not
+exist.
+
 ## Defended Rust
 
 All code follows the Defended Rust discipline
@@ -29,6 +40,7 @@ cargo clippy --workspace --all-targets
 cargo test --workspace
 cargo xtask lints-check
 cargo xtask unsafe-check
+cargo xtask no-std
 cargo deny check
 cargo vet
 cargo audit

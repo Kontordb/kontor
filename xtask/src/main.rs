@@ -2,6 +2,7 @@
 
 mod host;
 mod lints_check;
+mod no_std;
 mod unsafe_check;
 
 use std::process::ExitCode;
@@ -10,7 +11,8 @@ const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
   lints-check   every package inherits the workspace lint baseline
-  unsafe-check  every unsafe_code exception is registered in UNSAFE.md";
+  unsafe-check  every unsafe_code exception is registered in UNSAFE.md
+  no-std        every #![no_std] crate builds for the no_std targets";
 
 /// Result of a check: violations found, or a failure to run it.
 type Outcome = Result<Vec<String>, host::HostError>;
@@ -21,6 +23,7 @@ fn main() -> ExitCode {
     let outcome = match args.first().map(String::as_str) {
         Some("lints-check") => lints_check(&repo),
         Some("unsafe-check") => unsafe_check(&repo),
+        Some("no-std") => no_std(&repo),
         _ => {
             host::report(USAGE);
             return ExitCode::FAILURE;
@@ -40,6 +43,26 @@ fn unsafe_check(repo: &host::Repo) -> Outcome {
     };
     let sources = repo.files_ending_with(".rs")?;
     Ok(unsafe_check::check(&register, &sources))
+}
+
+fn no_std(repo: &host::Repo) -> Outcome {
+    let libs = repo.files_ending_with("lib.rs")?;
+    let manifests = repo.files_ending_with("Cargo.toml")?;
+    let packages = no_std::packages(&libs, &manifests);
+    if packages.is_empty() {
+        return Ok(vec!["no #![no_std] crates found".into()]);
+    }
+    let mut violations = Vec::new();
+    for target in no_std::TARGETS {
+        let mut args = vec!["build", "--locked", "--target", target];
+        for package in &packages {
+            args.extend(["--package", package.as_str()]);
+        }
+        if !repo.cargo(&args)? {
+            violations.push(format!("no_std build failed for {target}"));
+        }
+    }
+    Ok(violations)
 }
 
 fn finish(outcome: Outcome) -> ExitCode {

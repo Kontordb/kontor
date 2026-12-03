@@ -99,6 +99,23 @@ impl Repo {
         }
     }
 
+    /// Runs `cargo` in the repository root with inherited output; returns
+    /// whether it succeeded.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "xtask composition root: runs cargo, found through the CARGO variable cargo sets"
+    )]
+    pub fn cargo(&self, args: &[&str]) -> Result<bool, HostError> {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let status = std::process::Command::new(cargo)
+            .args(args)
+            .current_dir(&self.root)
+            .status()
+            .map_err(err(format!("running cargo {}", args.join(" "))))?;
+        Ok(status.success())
+    }
+
     fn relative(&self, path: &Path) -> String {
         let rel = path.strip_prefix(&self.root).unwrap_or(path);
         rel.components()

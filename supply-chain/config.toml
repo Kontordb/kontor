@@ -3,3 +3,6 @@
 
 [cargo-vet]
 version = "0.10"
+
+[policy.kontor-types]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
