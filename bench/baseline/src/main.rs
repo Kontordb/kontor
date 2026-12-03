@@ -198,7 +198,11 @@ fn main() -> Res<()> {
         writeln!(
             out,
             "\n### {n} rows, {} mode\n",
-            if mode == Mode::Durable { "durable" } else { "memory" }
+            if mode == Mode::Durable {
+                "durable"
+            } else {
+                "memory"
+            }
         )?;
         writeln!(
             out,
@@ -215,8 +219,14 @@ fn main() -> Res<()> {
             runs.push(("PostgreSQL 17, 1 node", Box::new(|| servers::postgres(&w))));
             runs.push(("etcd 3.6, 3 nodes", Box::new(|| servers::etcd(&w))));
         }
-        runs.push(("Kontor engine, 1 mirror", Box::new(|| kontor::run(&dir, mode, &w, 1))));
-        runs.push(("Kontor engine, 2 mirrors", Box::new(|| kontor::run(&dir, mode, &w, 2))));
+        runs.push((
+            "Kontor engine, 1 mirror",
+            Box::new(|| kontor::run(&dir, mode, &w, 1)),
+        ));
+        runs.push((
+            "Kontor engine, 2 mirrors",
+            Box::new(|| kontor::run(&dir, mode, &w, 2)),
+        ));
         for (name, run) in runs {
             eprintln!("{name}, {n} rows");
             let mut m = run()?;

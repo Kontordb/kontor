@@ -16,7 +16,9 @@ pub fn postgres(w: &Workload) -> Res<Measured> {
     c.batch_execute(
         "DROP TABLE IF EXISTS kv; CREATE TABLE kv (k bytea PRIMARY KEY, v bytea NOT NULL)",
     )?;
-    let ins = c.prepare("INSERT INTO kv (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v")?;
+    let ins = c.prepare(
+        "INSERT INTO kv (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+    )?;
     let mut m = Measured::default();
     for batch in w.rows.chunks(TXN) {
         let start = Instant::now();

@@ -19,10 +19,7 @@ use crate::{Measured, Mode, Res, SCAN, TXN, Workload, du, fresh};
 type S = V1Chacha;
 const PAGE: PageSize = PageSize::DEFAULT;
 
-async fn scenario<B: BlockStore>(
-    stores: Vec<B>,
-    w: &Workload,
-) -> Result<Measured, String> {
+async fn scenario<B: BlockStore>(stores: Vec<B>, w: &Workload) -> Result<Measured, String> {
     let e = |e: kontor_kv::KvError| format!("{e:?}");
     let mut ent = OsEntropy::open().map_err(|e| format!("{e:?}"))?;
     let mut signer = || -> Result<Signer<S>, String> {
