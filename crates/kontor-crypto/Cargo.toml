@@ -1,0 +1,35 @@
+[package]
+name = "kontor-crypto"
+description = "Kontor cipher suites: KEM, hybrid signatures, synthetic-IV AEAD, hashing, and key derivation (spec docs 09 and 14)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-types = { path = "../kontor-types" }
+
+# Post-quantum: libcrux, portable backend, explicit randomness (D-99).
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+# Classical and symmetric primitives: audited, no_std.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
+blake3 = { version = "=1.8.9", default-features = false, features = ["pure", "zeroize"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+aes-gcm-siv = { version = "=0.12.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+sha2 = { version = "=0.11.3", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+hkdf = { version = "=0.13.0", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false }
+subtle = { version = "=2.6.1", default-features = false }
+
+[dev-dependencies]
+kontor-sim = { path = "../kontor-sim" }
+serde_json = "=1.0.154"
+
+[lints]
+workspace = true

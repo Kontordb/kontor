@@ -19,6 +19,7 @@ Nothing here is usable yet.
 | `kontor-types` | `no_std` | Newtypes for identifiers, positions, and units (D-71) |
 | `kontor-caps` | `no_std` | Capability traits: the only source of authority (D-66, D-109 to D-114) |
 | `kontor-exec` | `no_std` | Deterministic single-threaded executor, one per core (D-38, D-114) |
+| `kontor-crypto` | `no_std` | Cipher suites: ML-KEM-1024, hybrid Ed25519 + ML-DSA-65 signatures, synthetic-IV AEAD, hashing, key derivation (spec docs 09, 14) |
 | `kontor-sim` | `std` | Deterministic simulator: seeded schedule, virtual time, fault-injecting disk (D-36) |
 | `xtask` | `std` | CI helpers: Defended Rust checks |
 

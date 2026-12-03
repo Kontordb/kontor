@@ -2,6 +2,20 @@
 
 [graph]
 all-features = true
+# First-release platforms (D-62) plus the no_std check targets. Listing them
+# excludes dependencies behind cfgs no Kontor build sets, such as libcrux's
+# `cfg(hax)` verification and `cfg(valgrind_ct_test)` tooling crates.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-ios",
+    "aarch64-linux-android",
+    "wasm32-unknown-unknown",
+    "thumbv7em-none-eabi",
+]
 
 [advisories]
 version = 2
@@ -10,7 +24,14 @@ yanked = "deny"
 [licenses]
 version = 2
 # Extend only with a reviewed reason; Kontor itself is Apache-2.0 OR MIT.
-allow = ["Apache-2.0", "MIT"]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    # curve25519-dalek, ed25519-dalek, subtle.
+    "BSD-3-Clause",
+    # unicode-ident, a build-time dependency of proc-macro crates.
+    "Unicode-3.0",
+]
 confidence-threshold = 0.93
 
 [bans]
@@ -18,6 +39,8 @@ multiple-versions = "deny"
 wildcards = "deny"
 # Workspace path dependencies are unpublished and versionless.
 allow-wildcard-paths = true
+# Build-time only: curve25519-dalek-derive uses syn 2, libcrux-macros syn 3.
+skip = [{ crate = "syn@2", reason = "proc-macro build dependency; two majors in use upstream" }]
 
 [sources]
 unknown-registry = "deny"
