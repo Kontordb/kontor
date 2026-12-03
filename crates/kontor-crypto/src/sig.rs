@@ -48,7 +48,6 @@ pub struct VerifyingKey<S> {
 }
 
 /// A hybrid signature under suite `S`.
-#[derive(Clone, PartialEq, Eq)]
 pub struct Signature<S> {
     bytes: [u8; SIGNATURE_LEN],
     suite: PhantomData<fn() -> S>,
@@ -71,6 +70,23 @@ impl<S> core::fmt::Debug for VerifyingKey<S> {
             .finish_non_exhaustive()
     }
 }
+
+impl<S> Clone for Signature<S> {
+    fn clone(&self) -> Self {
+        Self {
+            bytes: self.bytes,
+            suite: PhantomData,
+        }
+    }
+}
+
+impl<S> PartialEq for Signature<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl<S> Eq for Signature<S> {}
 
 impl<S> core::fmt::Debug for Signature<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

@@ -7,7 +7,7 @@ use crate::host::SourceFile;
 pub fn check(manifests: &[SourceFile]) -> Vec<String> {
     let mut violations = Vec::new();
     for manifest in manifests {
-        if !is_package(&manifest.contents) {
+        if !is_package(&manifest.contents) || is_fuzz_root(manifest) {
             continue;
         }
         let mut in_lints = false;
@@ -36,6 +36,17 @@ pub fn check(manifests: &[SourceFile]) -> Vec<String> {
     violations
 }
 
+/// `fuzz/` is its own workspace (cargo-fuzz needs nightly and libFuzzer),
+/// so it cannot inherit the root lints. Its code is test harness only and
+/// never ships.
+fn is_fuzz_root(manifest: &SourceFile) -> bool {
+    manifest.path.starts_with("fuzz/")
+        && manifest
+            .contents
+            .lines()
+            .any(|line| line.trim() == "[workspace]")
+}
+
 fn is_package(manifest: &str) -> bool {
     manifest.lines().any(|line| line.trim() == "[package]")
 }
@@ -48,6 +59,20 @@ fn is_workspace_true(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_fuzz_workspace_is_exempt() {
+        let m = SourceFile {
+            path: "fuzz/Cargo.toml".into(),
+            contents: "[package]\nname = \"f\"\n[workspace]\n".into(),
+        };
+        assert!(check(&[m]).is_empty());
+        let m = SourceFile {
+            path: "fuzz/Cargo.toml".into(),
+            contents: "[package]\nname = \"f\"\n".into(),
+        };
+        assert_eq!(check(&[m]).len(), 1);
+    }
 
     fn manifest(contents: &str) -> SourceFile {
         SourceFile {

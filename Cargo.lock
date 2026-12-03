@@ -572,6 +572,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kontor-page"
+version = "0.0.0"
+dependencies = [
+ "kontor-caps",
+ "kontor-crypto",
+ "kontor-sim",
+ "kontor-types",
+]
+
+[[package]]
 name = "kontor-sim"
 version = "0.0.0"
 dependencies = [

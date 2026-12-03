@@ -1,0 +1,26 @@
+# Coverage-guided fuzzing of the page decoders with cargo-fuzz (nightly).
+# Not a workspace member: it needs a nightly toolchain and libFuzzer, and
+# its dependencies never ship. CI runs it in the nightly workflow.
+[package]
+name = "kontor-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kontor-crypto = { path = "../crates/kontor-crypto" }
+kontor-page = { path = "../crates/kontor-page" }
+kontor-types = { path = "../crates/kontor-types" }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

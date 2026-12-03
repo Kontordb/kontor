@@ -1,0 +1,20 @@
+[package]
+name = "kontor-page"
+description = "Kontor page format: header, tree and log page codecs, entries, manifests, and the verification typestate (spec docs 10 and 14)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-crypto = { path = "../kontor-crypto" }
+kontor-types = { path = "../kontor-types" }
+
+[dev-dependencies]
+kontor-sim = { path = "../kontor-sim" }
+
+[lints]
+workspace = true

@@ -69,9 +69,30 @@ impl SuiteId {
 }
 
 /// Hash output: 32 bytes (BLAKE3) or 48 bytes (SHA-384).
-pub trait DigestBytes: Copy + Eq + fmt::Debug + AsRef<[u8]> + sealed::Sealed {}
-impl DigestBytes for [u8; 32] {}
-impl DigestBytes for [u8; 48] {}
+pub trait DigestBytes: Copy + Eq + Ord + fmt::Debug + AsRef<[u8]> + sealed::Sealed {
+    /// Length in bytes.
+    const LEN: usize;
+    /// The all-zero value, used where a format needs "none".
+    const ZERO: Self;
+    /// Reads a digest of exactly [`Self::LEN`] bytes.
+    fn from_slice(bytes: &[u8]) -> Option<Self>;
+}
+
+impl DigestBytes for [u8; 32] {
+    const LEN: usize = 32;
+    const ZERO: Self = [0; 32];
+    fn from_slice(bytes: &[u8]) -> Option<Self> {
+        Self::try_from(bytes).ok()
+    }
+}
+
+impl DigestBytes for [u8; 48] {
+    const LEN: usize = 48;
+    const ZERO: Self = [0; 48];
+    fn from_slice(bytes: &[u8]) -> Option<Self> {
+        Self::try_from(bytes).ok()
+    }
+}
 
 /// A whole cipher suite (D-33): every algorithm is fixed by the suite and
 /// never mixed with another's. Keys and ciphertexts are typed by their

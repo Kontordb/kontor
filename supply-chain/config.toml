@@ -28,6 +28,9 @@ criteria = ["safe-to-deploy", "no-ambient-authority"]
 [policy.kontor-exec]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
+[policy.kontor-page]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+
 [policy.kontor-types]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
