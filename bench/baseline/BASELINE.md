@@ -65,108 +65,93 @@ the disk-bound rows are noisy.
 
 ## Results
 
-Measured on one machine, after the engine gained its cache of opened tree
-pages (the first run, without it, is summarised under "Before the page
-cache"). Durable figures vary by tens of percent between runs, because
-the sync dominates them; memory-mode figures are steadier.
+Measured on a Claude cloud machine (4 cores of an Intel Xeon, 15 GiB, no
+swap), at commit `8fe7258`, rather than a shared workstation: earlier
+runs on the workstation swung by tens of percent between runs. The
+durable tables below are from one run; the memory-mode runs of the same
+session agree with the summary under "What it shows".
 
 ### 10000 rows, durable mode
 
 | store | load, rows/s | commit mean us | p50 | p99 | point read us | scan of 1000 rows us | disk MiB | rebuild s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| SQLite (WAL) | 9674 | 1653.9 | 886 | 6153 | 0.8 | 81.0 | 2.1 | - |
-| RocksDB | 11895 | 1345.1 | 739 | 4463 | 0.6 | 152.2 | 1.7 | - |
-| LMDB | 2842 | 5630.0 | 4693 | 16381 | 0.3 | 20.8 | 2.9 | - |
-| redb | 4350 | 3678.2 | 1264 | 6968 | 0.3 | 51.9 | 4.2 | - |
-| PostgreSQL 17, 1 node | 13858 | 1154.5 | 1084 | 2313 | 21.5 | 928.6 | 3.0 | - |
-| etcd 3.6, 3 nodes | 6134 | 2608.3 | 1728 | 6421 | 161.8 | 2080.0 | 7.5 | - |
-| Kontor engine, 1 mirror | 5945 | 2691.3 | 1997 | 7224 | 9.9 | 5344.5 | 28.5 | 0.27 |
-| Kontor engine, 2 mirrors | 4213 | 3797.8 | 2315 | 17648 | 10.4 | 5332.6 | 57.0 | 0.26 |
+| SQLite (WAL) | 42776 | 374.0 | 293 | 2832 | 1.2 | 145.2 | 2.1 | - |
+| RocksDB | 102390 | 156.3 | 161 | 222 | 0.5 | 146.6 | 1.7 | - |
+| LMDB | 35668 | 448.6 | 453 | 696 | 0.3 | 24.2 | 2.9 | - |
+| redb | 30686 | 521.4 | 516 | 893 | 0.4 | 97.2 | 4.2 | - |
+| PostgreSQL 17, 1 node | 8975 | 1782.8 | 1720 | 2829 | 83.6 | 1085.1 | 3.0 | - |
+| etcd 3.6, 3 nodes | 12818 | 1248.2 | 1187 | 2885 | 607.2 | 2193.1 | 7.5 | - |
+| Kontor engine, 1 mirror | 21687 | 737.8 | 695 | 1408 | 9.8 | 5570.4 | 18.7 | 0.21 |
+| Kontor engine, 2 mirrors | 15350 | 1042.4 | 982 | 1757 | 9.8 | 5521.2 | 37.4 | 0.20 |
 
 ### 100000 rows, durable mode
 
 | store | load, rows/s | commit mean us | p50 | p99 | point read us | scan of 1000 rows us | disk MiB | rebuild s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| SQLite (WAL) | 6356 | 2517.1 | 1047 | 17066 | 2.1 | 131.7 | 20.3 | - |
-| RocksDB | 10852 | 1474.4 | 1217 | 6637 | 3.0 | 730.8 | 16.5 | - |
-| LMDB | 5049 | 3168.9 | 2257 | 11475 | 0.9 | 79.8 | 26.8 | - |
-| redb | 2468 | 6483.4 | 4726 | 33639 | 1.5 | 109.1 | 34.0 | - |
-| PostgreSQL 17, 1 node | 6226 | 2569.8 | 1428 | 8707 | 20.5 | 889.7 | 29.1 | - |
-| etcd 3.6, 3 nodes | 3795 | 4216.3 | 1987 | 26891 | 190.9 | 2407.3 | 84.1 | - |
-| Kontor engine, 1 mirror | 6437 | 2485.8 | 1549 | 7129 | 53.4 | 8292.8 | 283.4 | 3.67 |
-| Kontor engine, 2 mirrors | 3625 | 4414.3 | 2530 | 22525 | 73.0 | 10654.3 | 566.8 | 9.35 |
-
-### 10000 rows, memory mode
-
-| store | load, rows/s | commit mean us | p50 | p99 | point read us | scan of 1000 rows us | disk MiB | rebuild s |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| SQLite (WAL) | 125807 | 127.2 | 106 | 654 | 1.3 | 332.1 | 2.1 | - |
-| RocksDB | 706869 | 22.6 | 18 | 52 | 0.8 | 280.4 | 1.7 | - |
-| LMDB | 395824 | 40.4 | 40 | 76 | 0.3 | 25.7 | 2.9 | - |
-| redb | 269683 | 59.3 | 47 | 578 | 0.3 | 54.3 | 4.3 | - |
-| PostgreSQL 17, 1 node | 18324 | 873.2 | 656 | 2989 | 49.5 | 2546.1 | 3.0 | - |
-| etcd 3.6, 3 nodes | 20767 | 770.4 | 608 | 2629 | 415.3 | 2279.0 | 7.5 | - |
-| Kontor engine, 1 mirror | 17854 | 896.1 | 857 | 1595 | 12.4 | 6774.0 | 28.5 | 0.29 |
-| Kontor engine, 2 mirrors | 17660 | 906.0 | 860 | 1647 | 15.9 | 7011.4 | 57.0 | 0.29 |
-
-### 100000 rows, memory mode
-
-| store | load, rows/s | commit mean us | p50 | p99 | point read us | scan of 1000 rows us | disk MiB | rebuild s |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| SQLite (WAL) | 67497 | 237.0 | 150 | 2631 | 2.8 | 182.1 | 20.3 | - |
-| RocksDB | 588260 | 27.2 | 27 | 49 | 2.0 | 413.4 | 16.5 | - |
-| LMDB | 219744 | 72.8 | 69 | 159 | 0.7 | 78.8 | 26.8 | - |
-| redb | 216794 | 73.8 | 68 | 146 | 0.8 | 67.7 | 34.0 | - |
-| PostgreSQL 17, 1 node | 18036 | 887.1 | 679 | 3263 | 40.6 | 1434.9 | 29.1 | - |
-| etcd 3.6, 3 nodes | 11426 | 1400.3 | 595 | 2836 | 406.5 | 1964.7 | 84.1 | - |
-| Kontor engine, 1 mirror | 22790 | 702.1 | 675 | 1123 | 51.8 | 8596.8 | 283.4 | 3.62 |
-| Kontor engine, 2 mirrors | 25368 | 630.7 | 608 | 944 | 51.9 | 8705.2 | 566.8 | 3.67 |
+| SQLite (WAL) | 30010 | 533.2 | 326 | 8382 | 2.4 | 152.0 | 20.3 | - |
+| RocksDB | 98327 | 162.7 | 157 | 269 | 1.6 | 340.8 | 16.5 | - |
+| LMDB | 26283 | 608.8 | 594 | 980 | 0.6 | 44.3 | 26.8 | - |
+| redb | 22665 | 705.9 | 699 | 1260 | 1.0 | 95.4 | 34.0 | - |
+| PostgreSQL 17, 1 node | 8610 | 1858.2 | 1791 | 2865 | 87.6 | 1488.7 | 29.1 | - |
+| etcd 3.6, 3 nodes | 14363 | 1114.0 | 1059 | 2818 | 600.1 | 2631.8 | 84.1 | - |
+| Kontor engine, 1 mirror | 21087 | 758.8 | 710 | 1299 | 34.3 | 7099.2 | 185.8 | 3.12 |
+| Kontor engine, 2 mirrors | 16087 | 994.6 | 951 | 1626 | 35.6 | 7565.7 | 371.5 | 3.21 |
 
 ## What it shows
 
-**Commits are in the servers' range; the CPU goes to signatures.**
-Durable commits take 2.5 to 4.4 ms, against 1.2 to 4.2 ms for the
-servers: the sync dominates everyone. Without syncing, a Kontor commit
-costs about 630 to 900 us of CPU. That is 30 to 50 times RocksDB, and
-close to PostgreSQL and etcd, whose memory-mode commits varied from 450
-to 1,400 us across runs (network included). Most of Kontor's is the
-hybrid signature and its verification, which the design requires: every
-author signs every transaction (D-167).
+Kontor's rows have no network hop and the servers' do (until M1), so
+against PostgreSQL and etcd the fair reading is "same order or not".
 
-**Point reads are 10 to 75 us: between PostgreSQL and etcd.** That is
-10 to 70 times the embedded engines (0.2 to 2 us), against PostgreSQL's
-20 to 50 us and etcd's 160 to 420 us. The engine keeps up to 1,024
-verified, decrypted tree pages, so a read fetches, hashes and decrypts
-only the pages it misses. At 10,000 rows the whole tree fits and a read
-costs 10 to 15 us; at 100,000 rows (about 5,600 tree pages) the internal
-pages stay cached and most leaves do not, so a read costs 50 to 75 us.
-What remains is the leaf (when missed), decrypting the entry, and
-checking it against its author's signed statement through the
-commitment tree.
+**Commits beat both servers.** A durable commit takes 0.74 to 1.04 ms,
+against 1.8 ms for PostgreSQL and 1.1 to 1.2 ms for etcd, and 0.16 to
+0.7 ms for the embedded engines. Without syncing, a commit costs about
+400 us of CPU, most of it the author's hybrid signature and its
+verification (D-167). An author submitting its own transaction signs
+once (P-39), which took about 30% off.
 
-**Scans cost 5 to 11 us per row**, 3 to 10 times PostgreSQL. Each row of
-a scan is checked against its own transaction's signed statement, and
-with random keys almost every row comes from a different transaction:
-one not read before costs a log-page read and a hybrid signature
-verification. The engine keeps what 65,536 verified statements per
-partition vouch for (about 100 bytes each), so a warm scan skips that;
-what remains is decrypting and checking each entry.
+**Point reads are 10 to 36 us**, against PostgreSQL's 84 to 88 us and
+etcd's 600 us, and 0.3 to 2.4 us for the embedded engines. The engine
+keeps up to 4,096 verified, decrypted tree pages (64 MiB of 16 KiB
+pages; `Engine::set_page_cache` changes it). At 10,000 rows the whole
+tree fits; at 100,000 rows (about 5,600 tree pages) most do, and a read
+costs about 35 us. What remains is decrypting the entry and checking it
+against its author's signed statement through the commitment tree.
 
-**Space is about 10 times the others.** 100,000 rows (17 MB of keys and
-values) take 283 MiB on each mirror. Of that:
+**Scans cost 5.5 to 7.6 us per row**, 4 to 5 times PostgreSQL and 2.5 to
+3 times etcd. Nearly all of it is the check doc 14 §5 requires of every
+row: the entry's synthetic-IV decryption under `N_e` (about 31,000
+instructions: the AEAD, the PRF and two key derivations) and its
+commitment's Merkle path against the transaction's root (about 11,000).
+Byte-identical speedups of the primitives were tried and gained nothing;
+closing this gap would take a spec change, such as trusting the
+cross-checked tree for record rows as for merged values, which would
+weaken provenance to "two rebuilders agree".
 
-- 98 MiB are commit frames. Each holds 3.65 KB (mostly the submitter's
-  hybrid signature) but takes a whole 16 KiB slot.
-- 98 MiB are log pages: one 16 KiB page per transaction, 13.1 KB used
-  (the author's signed statement, then 16 entries of about 600 bytes).
-- 87 MiB are tree pages. The tree overhead is
-covered in `crates/kontor-bench/BENCHMARKS.md`.
+**Space is 6 to 11 times the others.** 100,000 rows (17 MB of keys and
+values) take 186 MiB on each mirror:
 
-**Rebuilds:** 2.7 to 4.4 s for 100,000 rows, two members plus acceptance.
+- 98 MiB are commit frames, one 16 KiB slot per transaction of 16 rows.
+  Each carries the manifest (3.65 KB, mostly the submitter's hybrid
+  signature) and the transaction's log page, trailing padding trimmed
+  (about 9.7 KB: the statement, then 16 entries of about 600 bytes).
+- 87 MiB are tree pages. The tree overhead is covered in
+  `crates/kontor-bench/BENCHMARKS.md`.
+
+**Rebuilds:** about 3.1 to 3.2 s for 100,000 rows, two members plus
+acceptance.
+
+### Earlier runs
+
+On the workstation, before these changes, Kontor measured: durable
+commits of 2.5 to 4.4 ms (the workstation's sync is slower than the
+cloud machine's), point reads of 50 to 75 us at 100,000 rows with a
+1,024-page cache, scans of 8 to 11 us per row, 283 MiB per mirror (log
+pages in their own slots, and two signatures per transaction), and
+rebuilds of 3.7 to 4.4 s.
 
 ### Before the page cache
 
 The first run, without the cache, measured point reads of 160 to 200 us
 (level with etcd) and scans of about 9 us per row: every read fetched,
 hashed and decrypted every page from the root to the leaf. Commits and
-space were as above.
+space were as in the earlier runs above.
