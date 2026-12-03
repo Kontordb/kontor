@@ -1,0 +1,17 @@
+[package]
+name = "kontor-sim"
+description = "Kontor's deterministic simulator: seeded, fault-injecting capabilities (D-36)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-exec = { path = "../kontor-exec" }
+kontor-types = { path = "../kontor-types" }
+
+[lints]
+workspace = true

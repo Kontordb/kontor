@@ -19,6 +19,7 @@ Nothing here is usable yet.
 | `kontor-types` | `no_std` | Newtypes for identifiers, positions, and units (D-71) |
 | `kontor-caps` | `no_std` | Capability traits: the only source of authority (D-66, D-109 to D-114) |
 | `kontor-exec` | `no_std` | Deterministic single-threaded executor, one per core (D-38, D-114) |
+| `kontor-sim` | `std` | Deterministic simulator: seeded schedule, virtual time, fault-injecting disk (D-36) |
 | `xtask` | `std` | CI helpers: Defended Rust checks |
 
 Core crates are `#![no_std]`; `cargo xtask no-std` builds them for
@@ -47,6 +48,9 @@ cargo deny check
 cargo vet
 cargo audit
 ```
+
+Simulation failures print their seed; `Sim::new(seed)` replays the run
+exactly.
 
 `unsafe` is denied everywhere except files registered in
 [`UNSAFE.md`](UNSAFE.md). Dependencies are vetted with `cargo-vet`

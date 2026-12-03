@@ -17,6 +17,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kontor-sim"
+version = "0.0.0"
+dependencies = [
+ "kontor-caps",
+ "kontor-exec",
+ "kontor-types",
+]
+
+[[package]]
 name = "kontor-types"
 version = "0.0.0"
 
