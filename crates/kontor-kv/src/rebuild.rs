@@ -16,7 +16,9 @@ use kontor_types::{AuthorId, Epoch, PageNo, PartitionId, Version};
 
 use crate::KvError;
 use crate::codec::{Reader, Writer};
-use crate::engine::{Engine, F_ACCEPT, Flag, Row, ShredStatus, Signer, TxView, Value};
+use crate::engine::{
+    Client, Engine, F_ACCEPT, Flag, Node, Row, ShredStatus, Signer, TxView, Value,
+};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
 use crate::replay::RecordContent;
@@ -123,7 +125,7 @@ where
         rebuilder: &Signer<S>,
     ) -> Result<Rebuilt<S>, KvError> {
         self.live()?;
-        self.control.rebuilder(&rebuilder.id())?;
+        self.node.control.rebuilder(&rebuilder.id())?;
         let part = self.part(&p)?;
         let head = part.head();
         let chain = part.chain_at(head);
@@ -172,9 +174,8 @@ where
     }
 
     async fn open_base(&mut self, p: PartitionId, base: Option<usize>) -> Result<Tree<S>, KvError> {
-        let Self {
-            store, keys, parts, ..
-        } = self;
+        let Node { store, parts, .. } = &mut self.node;
+        let Client { keys, .. } = &mut self.client;
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         match base {
             None => Ok(Tree::empty()),
@@ -186,7 +187,8 @@ where
     }
 
     async fn leaf_of(&mut self, tree: &mut Tree<S>, key: &[u8]) -> Result<Option<PageNo>, KvError> {
-        let Self { store, keys, .. } = self;
+        let Node { store, .. } = &mut self.node;
+        let Client { keys, .. } = &mut self.client;
         tree.leaf_for(store, &Keys::new(keys), key).await
     }
 
@@ -219,7 +221,7 @@ where
                 _ => keys_list.push(record.key.clone()),
             }
         }
-        let b = Keys::new(&self.keys)
+        let b = Keys::new(&self.client.keys)
             .blinding(p)
             .ok_or(KvError::KeyCustody)?;
         if s.kind == TxKind::Shred {
@@ -244,7 +246,7 @@ where
         let mut base_leaves = BTreeSet::new();
         for k in &keys_list {
             if let Some(l) = self.leaf_of(tree, k).await? {
-                let b = Keys::new(&self.keys)
+                let b = Keys::new(&self.client.keys)
                     .blinding(p)
                     .ok_or(KvError::KeyCustody)?;
                 base_leaves.insert(leaf_id(b, l));
@@ -294,7 +296,8 @@ where
         p: PartitionId,
         tree: &mut Tree<S>,
     ) -> Result<BTreeMap<Vec<u8>, Option<SubjectRef>>, KvError> {
-        let Self { store, keys, .. } = self;
+        let Node { store, .. } = &mut self.node;
+        let Client { keys, .. } = &mut self.client;
         let k = Keys::new(keys);
         let mut out = BTreeMap::new();
         for (_, entries) in tree.leaves(store, &k, &[], None).await? {
@@ -322,7 +325,8 @@ where
         key: &[u8],
     ) -> Result<i64, KvError> {
         let entry = {
-            let Self { store, keys, .. } = self;
+            let Node { store, .. } = &mut self.node;
+            let Client { keys, .. } = &mut self.client;
             tree.get(store, &Keys::new(keys), key).await?
         };
         let Some(entry) = entry else { return Ok(0) };
@@ -353,7 +357,7 @@ where
         end: Version,
         total: i64,
     ) -> Result<Ciphertext, KvError> {
-        let k = Keys::new(&self.keys);
+        let k = Keys::new(&self.client.keys);
         let n: KeyRef<'_, EntryKey<S>> = match src {
             KeySrc::Current => k.entry(p, e).ok_or(KvError::KeyCustody)?,
             KeySrc::Fresh(f) => KeyRef::Held(
@@ -492,7 +496,7 @@ where
                         0
                     };
                     let total = base.wrapping_add(sum);
-                    let b = Keys::new(&self.keys)
+                    let b = Keys::new(&self.client.keys)
                         .blinding(p)
                         .ok_or(KvError::KeyCustody)?;
                     let row_id = b.blind(Blind::Row, &key);
@@ -513,7 +517,7 @@ where
             self.leaf_of(&mut tree, k).await?;
         }
         let folded = {
-            let keys = Keys::new(&self.keys);
+            let keys = Keys::new(&self.client.keys);
             let blinding = keys.blinding(p).ok_or(KvError::KeyCustody)?;
             let skey: KeyRef<'_, StructureKey<S>> = match &plan.src {
                 KeySrc::Current => keys.structure(p, epoch).ok_or(KvError::KeyCustody)?,
@@ -558,7 +562,7 @@ where
             &manifest,
             rebuilder.id(),
             rebuilder.key(),
-            &mut self.entropy,
+            &mut self.client.entropy,
         )?;
         Ok(Rebuilt {
             manifest,
@@ -593,10 +597,10 @@ where
         let frame = w.finish();
         let r = async {
             for (_, bytes, _) in &a.pages {
-                self.store.put_page(bytes).await?;
+                self.node.store.put_page(bytes).await?;
             }
-            self.store.put_frame(F_ACCEPT, &frame).await?;
-            self.store.sync().await
+            self.node.store.put_frame(F_ACCEPT, &frame).await?;
+            self.node.store.sync().await
         }
         .await;
         self.poison(r)?;
@@ -610,8 +614,8 @@ where
         a: &RebuildSignature<S>,
         b: &RebuildSignature<S>,
     ) -> Result<AcceptedRoot<S>, KvError> {
-        let ka = self.control.rebuilder(&a.rebuilder)?;
-        let kb = self.control.rebuilder(&b.rebuilder)?;
+        let ka = self.node.control.rebuilder(&a.rebuilder)?;
+        let kb = self.node.control.rebuilder(&b.rebuilder)?;
         let acc = AcceptedRoot::accept(manifest, [(a, ka), (b, kb)])?;
         let part = self.part(&p)?;
         let m = acc.manifest();
@@ -680,7 +684,11 @@ where
         let a = RebuildSignature::decode(r.bytes32()?)?;
         let b = RebuildSignature::decode(r.bytes32()?)?;
         r.finish()?;
-        if !manifest.pages.iter().all(|(_, h)| self.store.has_page(h)) {
+        if !manifest
+            .pages
+            .iter()
+            .all(|(_, h)| self.node.store.has_page(h))
+        {
             return Err(KvError::DataLoss);
         }
         let acc = self.verify_accept(p, manifest, &a, &b)?;
@@ -703,7 +711,7 @@ where
         let target = SubjectRef { tag, generation };
         let location = part.location;
         let head = part.head();
-        let b = Keys::new(&self.keys)
+        let b = Keys::new(&self.client.keys)
             .blinding(p)
             .ok_or(KvError::KeyCustody)?;
         let write_set = alloc::vec![tombstone_id(b, target)];
@@ -760,7 +768,8 @@ where
                 part.progress
                     .iter()
                     .filter(|(id, _)| {
-                        self.control
+                        self.node
+                            .control
                             .principal(id)
                             .is_some_and(|x| x.revoked.is_none())
                     })
@@ -770,22 +779,22 @@ where
             .collect();
         for (position, t) in &ready {
             let label = LeafLabel::Subject(p, t.tag, t.generation);
-            if self.keys.get(&label).is_some() {
-                self.keys.delete(&label, &mut self.entropy)?;
+            if self.client.keys.get(&label).is_some() {
+                self.client.keys.delete(&label, &mut self.client.entropy)?;
                 self.persist_keys().await?;
                 self.part_mut(&p)?.views.clear();
                 self.part_mut(&p)?.statements.clear();
-                self.store.opened.clear();
+                self.node.store.opened.clear();
             }
             let t = self.log_time();
-            let entry = self.control.sign(
+            let entry = self.node.control.sign(
                 crate::control::Body::ShredComplete {
                     partition: p,
                     position: *position,
                 },
                 t,
                 admin.key(),
-                &mut self.entropy,
+                &mut self.client.entropy,
             )?;
             self.append_control(entry).await?;
         }

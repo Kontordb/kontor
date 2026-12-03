@@ -26,7 +26,7 @@ use kontor_types::{Epoch, PartitionId, Version};
 
 use crate::KvError;
 use crate::codec::{Reader, Writer};
-use crate::engine::{Commit, Engine, F_RECERT, F_REWRITE, F_TOMBSTONE, Signer};
+use crate::engine::{Client, Commit, Engine, F_RECERT, F_REWRITE, F_TOMBSTONE, Node, Signer};
 use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel};
 use crate::rebuild::{KeySrc, Plan};
@@ -54,7 +54,7 @@ where
         admins: &[&Signer<S>],
     ) -> Result<(), KvError> {
         self.live()?;
-        self.control.writer(&rekeyer.id())?;
+        self.node.control.writer(&rekeyer.id())?;
         let [r1, r2] = rebuilders;
         // Every verdict must be recorded, so the rebuild from scratch can
         // trust them (D-195).
@@ -93,9 +93,8 @@ where
             .collect();
         let base = part.accepted.len().checked_sub(1);
         let old_leaves = {
-            let Self {
-                store, keys, parts, ..
-            } = self;
+            let Node { store, parts, .. } = &mut self.node;
+            let Client { keys, .. } = &mut self.client;
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let k = Keys::new(keys);
             let mut tree = match base.and_then(|i| part.accepted.get(i)) {
@@ -109,7 +108,7 @@ where
                 .map(|(l, _)| leaf_id(b, l))
                 .collect::<Vec<_>>()
         };
-        let fresh = RekeySecret::<S>::generate(&mut self.entropy)?.derive(p, &epochs);
+        let fresh = RekeySecret::<S>::generate(&mut self.client.entropy)?.derive(p, &epochs);
 
         // Re-seal every transaction and chain the new manifests.
         let mut new_views = Vec::new();
@@ -122,12 +121,12 @@ where
             v = v.next()?;
             let view = self.view(p, v).await?;
             let (checked, old_link, old_hash, m_epoch, prior) = {
-                let Self {
+                let Node {
                     store,
                     parts,
                     control,
                     ..
-                } = self;
+                } = &mut self.node;
                 let part = parts.get(&p).ok_or(KvError::Missing)?;
                 let c = part.commit(v).ok_or(KvError::Corrupt)?;
                 old_pages.extend(c.manifest.manifest().pages.iter().copied());
@@ -141,7 +140,7 @@ where
                 )
             };
             let mut cts = Vec::with_capacity(checked.entries.len());
-            let k = Keys::new(&self.keys);
+            let k = Keys::new(&self.client.keys);
             for (entry, rec) in checked.entries.iter().zip(&view.records) {
                 let Origin::Log(addr) = *entry.origin() else {
                     return Err(KvError::Corrupt);
@@ -171,7 +170,7 @@ where
                 (rekeyer.id(), rekeyer.key()),
                 prior,
                 &limits,
-                &mut self.entropy,
+                &mut self.client.entropy,
             )?;
             let encoded = built.manifest.encode()?;
             let vm = built.manifest.verify(&rekeyer.verifying_key())?;
@@ -226,11 +225,11 @@ where
             signatures: Vec::new(),
         };
         for admin in admins {
-            signed.sign(admin.id(), admin.key(), &mut self.entropy)?;
+            signed.sign(admin.id(), admin.key(), &mut self.client.entropy)?;
         }
         signed.verify(
-            &self.control.admins(),
-            usize::from(self.control.threshold()),
+            &self.node.control.admins(),
+            usize::from(self.node.control.threshold()),
         )?;
 
         // Durable: new pages and rewrite frames.
@@ -243,16 +242,16 @@ where
         let r = async {
             for (_, _, pages) in &rewrites {
                 for (bytes, _) in pages {
-                    self.store.put_page(bytes).await?;
+                    self.node.store.put_page(bytes).await?;
                 }
             }
             for (_, bytes, _) in &a.pages {
-                self.store.put_page(bytes).await?;
+                self.node.store.put_page(bytes).await?;
             }
             for f in &frames {
-                self.store.put_frame(F_REWRITE, f).await?;
+                self.node.store.put_frame(F_REWRITE, f).await?;
             }
-            self.store.sync().await
+            self.node.store.sync().await
         }
         .await;
         self.poison(r)?;
@@ -261,17 +260,17 @@ where
         }
 
         // Stage the new keys under a fresh root (D-187).
-        self.keys.rotate_root(&mut self.entropy)?;
+        self.client.keys.rotate_root(&mut self.client.entropy)?;
         for (e, nk, sk) in fresh {
-            self.keys.insert(
+            self.client.keys.insert(
                 LeafLabel::RekeyedEntry(p, e, n),
                 LeafKey::Entry(nk),
-                &mut self.entropy,
+                &mut self.client.entropy,
             )?;
-            self.keys.insert(
+            self.client.keys.insert(
                 LeafLabel::RekeyedStructure(p, e, n),
                 LeafKey::Structure(sk),
-                &mut self.entropy,
+                &mut self.client.entropy,
             )?;
         }
         self.persist_keys().await?;
@@ -308,7 +307,10 @@ where
         let m = r.bytes32()?.to_vec();
         r.finish()?;
         self.part(&p)?;
-        self.pending.rewrites.push((p, link.position, link, m));
+        self.client
+            .pending
+            .rewrites
+            .push((p, link.position, link, m));
         Ok(())
     }
 
@@ -319,7 +321,7 @@ where
         }
         for c in payload.chunks(len) {
             let h = S::Digest::from_slice(c).ok_or(KvError::Corrupt)?;
-            self.store.forget(&h);
+            self.node.store.forget(&h);
         }
         Ok(())
     }
@@ -336,20 +338,20 @@ where
         let sb = RebuildSignature::<S>::decode(r.bytes32()?)?;
         r.finish()?;
         signed.verify(
-            &self.control.admins(),
-            usize::from(self.control.threshold()),
+            &self.node.control.admins(),
+            usize::from(self.node.control.threshold()),
         )?;
         let rec = &signed.recert;
         let mut rewrites: BTreeMap<Version, (LogLink<S::Digest>, Vec<u8>)> = BTreeMap::new();
         let mut rest = Vec::new();
-        for (q, v, link, m) in core::mem::take(&mut self.pending.rewrites) {
+        for (q, v, link, m) in core::mem::take(&mut self.client.pending.rewrites) {
             if q == p {
                 rewrites.insert(v, (link, m));
             } else {
                 rest.push((q, v, link, m));
             }
         }
-        self.pending.rewrites = rest;
+        self.client.pending.rewrites = rest;
         let part = self.part(&p)?;
         let head = part.head();
         let limits = part.limits;
@@ -364,14 +366,14 @@ where
         let mut commits = Vec::with_capacity(rewrites.len());
         for ((v, (link, m)), mapped) in rewrites.into_iter().zip(&rec.log) {
             let signed_m = SignedLogManifest::<S>::decode(&m)?;
-            let key = self.control.writer(&signed_m.submitter())?;
+            let key = self.node.control.writer(&signed_m.submitter())?;
             let vm = signed_m.verify(key)?;
-            let Self {
+            let Node {
                 store,
                 parts,
                 control,
                 ..
-            } = self;
+            } = &mut self.node;
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let old = part.commit(v).ok_or(KvError::Corrupt)?;
             let (om, nm) = (old.manifest.manifest(), vm.manifest());
@@ -391,8 +393,8 @@ where
             prev = link.chain::<S>();
             commits.push(Commit { link, manifest: vm });
         }
-        let ka = self.control.rebuilder(&sa.rebuilder)?;
-        let kb = self.control.rebuilder(&sb.rebuilder)?;
+        let ka = self.node.control.rebuilder(&sa.rebuilder)?;
+        let kb = self.node.control.rebuilder(&sb.rebuilder)?;
         let acc = AcceptedRoot::accept(manifest, [(&sa, ka), (&sb, kb)])?;
         let part = self.part(&p)?;
         let m = acc.manifest();
@@ -412,7 +414,7 @@ where
             || m.root.is_none()
             || positions != want
             || rec.roots != [(old_root, *acc.hash())]
-            || !m.pages.iter().all(|(_, h)| self.store.has_page(h))
+            || !m.pages.iter().all(|(_, h)| self.node.store.has_page(h))
         {
             return Err(KvError::Corrupt);
         }
@@ -427,7 +429,7 @@ where
         part.verdict_cache.clear();
         part.rekeys = part.rekeys.checked_add(1).ok_or(KvError::TooLarge)?;
         // Pages opened under the old keys go with them.
-        self.store.opened.clear();
+        self.node.store.opened.clear();
         Ok(())
     }
 
@@ -435,9 +437,9 @@ where
     /// uncommitted or superseded re-key, and epoch keys replaced by a
     /// committed one.
     pub(crate) async fn clean_keys(&mut self) -> Result<(), KvError> {
-        let rekeys = |p: &PartitionId| self.parts.get(p).map_or(0, |x| x.rekeys);
+        let rekeys = |p: &PartitionId| self.node.parts.get(p).map_or(0, |x| x.rekeys);
         let mut doomed = Vec::new();
-        for (l, _) in self.keys.iter() {
+        for (l, _) in self.client.keys.iter() {
             match l {
                 LeafLabel::RekeyedEntry(p, _, m) | LeafLabel::RekeyedStructure(p, _, m)
                     if *m != rekeys(p) =>
@@ -446,7 +448,13 @@ where
                 }
                 LeafLabel::Epoch(p, e) => {
                     let n = rekeys(p);
-                    if n > 0 && self.keys.get(&LeafLabel::RekeyedEntry(*p, *e, n)).is_some() {
+                    if n > 0
+                        && self
+                            .client
+                            .keys
+                            .get(&LeafLabel::RekeyedEntry(*p, *e, n))
+                            .is_some()
+                    {
                         doomed.push(*l);
                     }
                 }
@@ -457,7 +465,7 @@ where
             return Ok(());
         }
         for l in &doomed {
-            self.keys.delete(l, &mut self.entropy)?;
+            self.client.keys.delete(l, &mut self.client.entropy)?;
         }
         self.persist_keys().await
     }

@@ -325,21 +325,62 @@ impl<S: CipherSuite> Part<S> {
     }
 }
 
-/// The engine for one domain.
+/// The engine for one domain: a storage node and a client in one process
+/// (spec doc 15 §9). The node holds no keys; the client holds the keys and
+/// everything that needs them.
 pub struct Engine<S: CipherSuite, B, W, E> {
+    pub(crate) node: Node<S, B, W>,
+    pub(crate) client: Client<S, E>,
+}
+
+/// The storage node's state: the mirrors, the control log, each
+/// partition's log, resolver and accepted roots, and log time.
+pub(crate) struct Node<S: CipherSuite, B, W> {
     pub(crate) store: Store<S, B>,
-    pub(crate) entropy: E,
     pub(crate) clocks: Vec<W>,
-    pub(crate) custody: Custody<S>,
-    pub(crate) keys: KeyTree<S>,
     pub(crate) control: Control<S>,
     pub(crate) control_heads: Vec<S::Digest>,
     pub(crate) parts: BTreeMap<PartitionId, Part<S>>,
-    pub(crate) next_seq: BTreeMap<AuthorId, Seq>,
     pub(crate) last_time: LogTime,
     pub(crate) clock_disagreements: u64,
     pub(crate) poisoned: bool,
+}
+
+/// The client's state: key custody, the key tree, entropy, sequence
+/// numbers and the offline queue.
+pub(crate) struct Client<S: CipherSuite, E> {
+    pub(crate) entropy: E,
+    pub(crate) custody: Custody<S>,
+    pub(crate) keys: KeyTree<S>,
+    pub(crate) next_seq: BTreeMap<AuthorId, Seq>,
     pub(crate) pending: Pending<S>,
+}
+
+impl<S: CipherSuite, B, W> Node<S, B, W> {
+    fn new(store: Store<S, B>, clocks: Vec<W>) -> Self {
+        Self {
+            store,
+            clocks,
+            control: Control::new(),
+            control_heads: Vec::new(),
+            parts: BTreeMap::new(),
+            last_time: LogTime::ZERO,
+            clock_disagreements: 0,
+            poisoned: false,
+        }
+    }
+}
+
+impl<S: CipherSuite, E> Client<S, E> {
+    fn new(entropy: E, custody: Custody<S>, keys: KeyTree<S>) -> Self {
+        Self {
+            entropy,
+            custody,
+            keys,
+            next_seq: BTreeMap::new(),
+            pending: Pending::default(),
+        }
+    }
 }
 
 /// A rewritten log link and its encoded manifest, by partition and
@@ -396,7 +437,7 @@ where
     E: Entropy,
 {
     pub(crate) fn live(&self) -> Result<(), KvError> {
-        if self.poisoned {
+        if self.node.poisoned {
             Err(KvError::Poisoned)
         } else {
             Ok(())
@@ -408,7 +449,7 @@ where
     /// §3).
     pub(crate) fn poison<T>(&mut self, r: Result<T, KvError>) -> Result<T, KvError> {
         if let Err(KvError::Io(_)) = &r {
-            self.poisoned = true;
+            self.node.poisoned = true;
         }
         r
     }
@@ -417,6 +458,7 @@ where
     /// any witnesses), never below the last log time (D-131).
     pub(crate) fn log_time(&mut self) -> LogTime {
         let readings: Vec<u64> = self
+            .node
             .clocks
             .iter()
             .filter_map(|c| c.now().ok())
@@ -425,40 +467,40 @@ where
         if let (Some(lo), Some(hi)) = (readings.iter().min(), readings.iter().max())
             && hi.saturating_sub(*lo) > CLOCK_BOUND_MS
         {
-            self.clock_disagreements = self.clock_disagreements.saturating_add(1);
+            self.node.clock_disagreements = self.node.clock_disagreements.saturating_add(1);
         }
-        let floor = self.last_time.max(self.control.log_time());
+        let floor = self.node.last_time.max(self.node.control.log_time());
         let t = median(readings).map_or(floor, |m| LogTime::from_u64(m).max(floor));
-        self.last_time = t;
+        self.node.last_time = t;
         t
     }
 
     /// Whether a storage error poisoned the engine; it must be reopened.
     pub const fn poisoned(&self) -> bool {
-        self.poisoned
+        self.node.poisoned
     }
 
     /// Times the clocks disagreed by more than the bound.
     pub const fn clock_disagreements(&self) -> u64 {
-        self.clock_disagreements
+        self.node.clock_disagreements
     }
 
     /// Pages repaired from a mirror so far.
     pub const fn repairs(&self) -> u64 {
-        self.store.repairs()
+        self.node.store.repairs()
     }
 
     /// The control log.
     pub const fn control(&self) -> &Control<S> {
-        &self.control
+        &self.node.control
     }
 
     pub(crate) fn part(&self, p: &PartitionId) -> Result<&Part<S>, KvError> {
-        self.parts.get(p).ok_or(KvError::Missing)
+        self.node.parts.get(p).ok_or(KvError::Missing)
     }
 
     pub(crate) fn part_mut(&mut self, p: &PartitionId) -> Result<&mut Part<S>, KvError> {
-        self.parts.get_mut(p).ok_or(KvError::Missing)
+        self.node.parts.get_mut(p).ok_or(KvError::Missing)
     }
 
     // ----- persistence -----
@@ -466,22 +508,24 @@ where
     /// Writes the key tree: custody first gets the new root, then the
     /// wrapped tree is made durable, then older roots are destroyed.
     pub(crate) async fn persist_keys(&mut self) -> Result<(), KvError> {
-        self.keys.deposit(&self.custody, &mut self.entropy)?;
-        let snap = self.keys.snapshot()?;
+        self.client
+            .keys
+            .deposit(&self.client.custody, &mut self.client.entropy)?;
+        let snap = self.client.keys.snapshot()?;
         let r = async {
-            self.store.put_frame(F_KEYTREE, &snap).await?;
-            self.store.sync().await
+            self.node.store.put_frame(F_KEYTREE, &snap).await?;
+            self.node.store.sync().await
         }
         .await;
         self.poison(r)?;
-        self.custody.keep_only(self.keys.version());
+        self.client.custody.keep_only(self.client.keys.version());
         Ok(())
     }
 
     pub(crate) async fn write_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
         let r = async {
-            self.store.put_frame(kind, payload).await?;
-            self.store.sync().await
+            self.node.store.put_frame(kind, payload).await?;
+            self.node.store.sync().await
         }
         .await;
         self.poison(r)
@@ -494,8 +538,8 @@ where
     }
 
     pub(crate) fn apply_control(&mut self, e: &ControlEntry<S>) -> Result<(), KvError> {
-        self.control.apply(e)?;
-        self.control_heads.push(*self.control.head());
+        self.node.control.apply(e)?;
+        self.node.control_heads.push(*self.node.control.head());
         match &e.body {
             Body::Partition {
                 keyspace,
@@ -503,13 +547,13 @@ where
                 mode,
                 page_size,
             } => {
-                let domain = self.control.domain().ok_or(KvError::Corrupt)?;
+                let domain = self.node.control.domain().ok_or(KvError::Corrupt)?;
                 let location = Location {
                     domain,
                     keyspace: *keyspace,
                     partition: *partition,
                 };
-                self.parts.insert(
+                self.node.parts.insert(
                     *partition,
                     Part {
                         location,
@@ -549,7 +593,10 @@ where
     async fn sign_control(&mut self, admin: &Signer<S>, body: Body<S>) -> Result<(), KvError> {
         self.live()?;
         let t = self.log_time();
-        let entry = self.control.sign(body, t, admin.key(), &mut self.entropy)?;
+        let entry = self
+            .node
+            .control
+            .sign(body, t, admin.key(), &mut self.client.entropy)?;
         self.append_control(entry).await
     }
 
@@ -573,19 +620,8 @@ where
     ) -> Result<Self, KvError> {
         let keys = KeyTree::new(&mut entropy)?;
         let mut e = Self {
-            store: Store::new(mirrors, page_size)?,
-            entropy,
-            clocks,
-            custody,
-            keys,
-            control: Control::new(),
-            control_heads: Vec::new(),
-            parts: BTreeMap::new(),
-            next_seq: BTreeMap::new(),
-            last_time: LogTime::ZERO,
-            clock_disagreements: 0,
-            poisoned: false,
-            pending: Pending::default(),
+            node: Node::new(Store::new(mirrors, page_size)?, clocks),
+            client: Client::new(entropy, custody, keys),
         };
         e.persist_keys().await?;
         let first = admins.first().ok_or(KvError::Config)?;
@@ -644,24 +680,25 @@ where
     ) -> Result<PartitionId, KvError> {
         self.live()?;
         let mut id = [0u8; 16];
-        self.entropy
+        self.client
+            .entropy
             .fill(&mut id)
             .map_err(kontor_crypto::CryptoError::Entropy)?;
         let partition = PartitionId::from_bytes(id);
-        let b = BlindingKey::generate(&mut self.entropy)?;
-        self.keys.insert(
+        let b = BlindingKey::generate(&mut self.client.entropy)?;
+        self.client.keys.insert(
             LeafLabel::Blinding(partition),
             LeafKey::Blinding(b),
-            &mut self.entropy,
+            &mut self.client.entropy,
         )?;
-        let ek = EpochKey::generate(&mut self.entropy)?;
-        self.keys.insert(
+        let ek = EpochKey::generate(&mut self.client.entropy)?;
+        self.client.keys.insert(
             LeafLabel::Epoch(partition, Epoch::ZERO),
             LeafKey::Epoch(ek),
-            &mut self.entropy,
+            &mut self.client.entropy,
         )?;
         self.persist_keys().await?;
-        let page_size = self.store.page_size();
+        let page_size = self.node.store.page_size();
         self.sign_control(
             admin,
             Body::Partition {
@@ -688,17 +725,23 @@ where
     ) -> Result<Epoch, KvError> {
         self.live()?;
         let cur = self
+            .node
             .control
             .partition(&partition)
             .ok_or(KvError::Missing)?
             .epoch;
         let next = cur.next()?;
-        if self.keys.get(&LeafLabel::Epoch(partition, next)).is_none() {
-            let ek = EpochKey::generate(&mut self.entropy)?;
-            self.keys.insert(
+        if self
+            .client
+            .keys
+            .get(&LeafLabel::Epoch(partition, next))
+            .is_none()
+        {
+            let ek = EpochKey::generate(&mut self.client.entropy)?;
+            self.client.keys.insert(
                 LeafLabel::Epoch(partition, next),
                 LeafKey::Epoch(ek),
-                &mut self.entropy,
+                &mut self.client.entropy,
             )?;
             self.persist_keys().await?;
         }
@@ -710,6 +753,7 @@ where
     /// The partition's current epoch.
     pub fn epoch(&self, partition: PartitionId) -> Result<Epoch, KvError> {
         Ok(self
+            .node
             .control
             .partition(&partition)
             .ok_or(KvError::Missing)?
@@ -729,8 +773,9 @@ where
     /// What a client should remember (D-125).
     pub fn checkpoint(&self) -> Checkpoint<S::Digest> {
         Checkpoint {
-            control: (self.control.next(), *self.control.head()),
+            control: (self.node.control.next(), *self.node.control.head()),
             logs: self
+                .node
                 .parts
                 .iter()
                 .map(|(p, part)| (*p, part.head(), part.chain_at(part.head())))
@@ -741,7 +786,9 @@ where
     // ----- writing -----
 
     fn blinding(&self, p: PartitionId) -> Result<&BlindingKey<S>, KvError> {
-        Keys::new(&self.keys).blinding(p).ok_or(KvError::KeyCustody)
+        Keys::new(&self.client.keys)
+            .blinding(p)
+            .ok_or(KvError::KeyCustody)
     }
 
     pub(crate) fn subject_tag(&self, p: PartitionId, subject: &[u8]) -> Result<[u8; 16], KvError> {
@@ -758,10 +805,11 @@ where
         let tag = self.subject_tag(p, subject)?;
         let generation = self.part(&p)?.generations.get(&tag).copied().unwrap_or(0);
         let label = LeafLabel::Subject(p, tag, generation);
-        if self.keys.get(&label).is_none() {
-            let s = kontor_crypto::SubjectSecret::generate(&mut self.entropy)?;
-            self.keys
-                .insert(label, LeafKey::Subject(s), &mut self.entropy)?;
+        if self.client.keys.get(&label).is_none() {
+            let s = kontor_crypto::SubjectSecret::generate(&mut self.client.entropy)?;
+            self.client
+                .keys
+                .insert(label, LeafKey::Subject(s), &mut self.client.entropy)?;
             self.persist_keys().await?;
         }
         Ok(SubjectRef { tag, generation })
@@ -815,9 +863,8 @@ where
         lo: &[u8],
         hi: Option<&[u8]>,
     ) -> Result<Vec<kontor_types::PageNo>, KvError> {
-        let Self {
-            store, keys, parts, ..
-        } = self;
+        let Node { store, parts, .. } = &mut self.node;
+        let Client { keys, .. } = &mut self.client;
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let Some(acc) = part.accepted_at(at).or_else(|| part.accepted.first()) else {
             return Ok(Vec::new());
@@ -998,6 +1045,7 @@ where
 
     pub(crate) fn next_seq(&mut self, author: AuthorId, p: PartitionId) -> Seq {
         let used = self
+            .node
             .parts
             .get(&p)
             .and_then(|part| {
@@ -1006,9 +1054,16 @@ where
                     .next_back()
             })
             .map_or(Seq::ZERO, |((_, s), _)| *s);
-        let mine = self.next_seq.get(&author).copied().unwrap_or(Seq::ZERO);
+        let mine = self
+            .client
+            .next_seq
+            .get(&author)
+            .copied()
+            .unwrap_or(Seq::ZERO);
         let next = used.next().unwrap_or(used).max(mine);
-        self.next_seq.insert(author, next.next().unwrap_or(next));
+        self.client
+            .next_seq
+            .insert(author, next.next().unwrap_or(next));
         next
     }
 
@@ -1027,9 +1082,9 @@ where
             })
             .collect();
         let (envelope, committed) = if own {
-            commit_own(&meta, specs, &mut self.entropy)?
+            commit_own(&meta, specs, &mut self.client.entropy)?
         } else {
-            commit_and_sign(&meta, specs, author.key(), &mut self.entropy)?
+            commit_and_sign(&meta, specs, author.key(), &mut self.client.entropy)?
         };
         let records = committed
             .into_iter()
@@ -1051,9 +1106,8 @@ where
         at: Version,
         keys_iter: impl Iterator<Item = &'k [u8]>,
     ) -> Result<Vec<BlindId>, KvError> {
-        let Self {
-            store, keys, parts, ..
-        } = self;
+        let Node { store, parts, .. } = &mut self.node;
+        let Client { keys, .. } = &mut self.client;
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let k = Keys::new(keys);
         let b = k.blinding(p).ok_or(KvError::KeyCustody)?;
@@ -1098,7 +1152,7 @@ where
         let location = part.location;
         let limits = part.limits;
         let epoch = self.epoch(p)?;
-        let k = Keys::new(&self.keys);
+        let k = Keys::new(&self.client.keys);
         let n = k.entry(p, epoch).ok_or(KvError::KeyCustody)?;
         let mut subject_keys = Vec::with_capacity(prepared.records.len());
         for (_, s, _) in &prepared.records {
@@ -1130,7 +1184,7 @@ where
             n.get(),
             (submitter.id(), submitter.key()),
             &limits,
-            &mut self.entropy,
+            &mut self.client.entropy,
         )?)
     }
 
@@ -1139,7 +1193,7 @@ where
     pub async fn order(&mut self, built: BuiltTx<S>) -> Result<Ack<S::Digest>, KvError> {
         self.live()?;
         let submitter = built.manifest.submitter();
-        let key = self.control.writer(&submitter)?;
+        let key = self.node.control.writer(&submitter)?;
         let manifest = built.manifest.verify(key)?;
         let p = manifest.manifest().location.partition;
         let pages: Vec<Vec<u8>> = built.pages.into_iter().map(|(b, _)| b).collect();
@@ -1148,8 +1202,8 @@ where
             check_tx(
                 &manifest,
                 pages.clone(),
-                self.store.page_size(),
-                &self.control,
+                self.node.store.page_size(),
+                &self.node.control,
                 &part.limits,
             )?
         };
@@ -1158,7 +1212,7 @@ where
         let link = LogLink {
             position,
             log_time: self.log_time(),
-            control: self.control.next(),
+            control: self.node.control.next(),
             manifest: *manifest.hash(),
             prev: self.part(&p)?.chain_at(self.part(&p)?.head()),
         };
@@ -1181,10 +1235,11 @@ where
             .map(|(h, (offset, len))| (h, offset, len))
             .collect();
         let r = async {
-            self.store
+            self.node
+                .store
                 .put_frame_with_pages(F_COMMIT, &frame, &embedded)
                 .await?;
-            self.store.sync().await
+            self.node.store.sync().await
         }
         .await;
         self.poison(r)?;
@@ -1209,7 +1264,7 @@ where
         fresh: bool,
     ) -> Result<(), KvError> {
         let part = self.part(&p)?;
-        let config = self.control.partition(&p).ok_or(KvError::Missing)?;
+        let config = self.node.control.partition(&p).ok_or(KvError::Missing)?;
         let m = manifest.manifest();
         let s = statement.statement();
         if m.location != part.location {
@@ -1218,13 +1273,13 @@ where
         if fresh && m.epoch != config.epoch {
             return Err(KvError::RetiredEpoch);
         }
-        self.control.writer(&manifest.signed().submitter())?;
+        self.node.control.writer(&manifest.signed().submitter())?;
         match s.kind {
             TxKind::Shred => {
-                self.control.shredder(&s.author)?;
+                self.node.control.shredder(&s.author)?;
             }
             _ => {
-                self.control.writer(&s.author)?;
+                self.node.control.writer(&s.author)?;
             }
         }
         if manifest.signed().submitter() != s.author && s.kind != TxKind::Mergeable {
@@ -1319,13 +1374,13 @@ where
         if let Some(v) = self.part_mut(&p)?.views.get(&position) {
             return Ok(v);
         }
-        let Self {
+        let Node {
             store,
-            keys,
             parts,
             control,
             ..
-        } = self;
+        } = &mut self.node;
+        let Client { keys, .. } = &mut self.client;
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let commit = part.commit(position).ok_or(KvError::Missing)?;
         let checked =
@@ -1347,7 +1402,7 @@ where
     /// many pages of memory; a miss costs a page read, its hash check, and
     /// its decryption. 0 keeps none.
     pub fn set_page_cache(&mut self, pages: usize) {
-        self.store.opened.resize(pages);
+        self.node.store.opened.resize(pages);
     }
 
     /// Reads `key` as of `at` (default: the head): the latest accepted tree
@@ -1420,9 +1475,8 @@ where
     ) -> Result<(BTreeMap<Vec<u8>, Row>, Version), KvError> {
         let mut rows = BTreeMap::new();
         let (entries, end) = {
-            let Self {
-                store, keys, parts, ..
-            } = self;
+            let Node { store, parts, .. } = &mut self.node;
+            let Client { keys, .. } = &mut self.client;
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let Some(acc) = part.accepted_at(at) else {
                 return Ok((rows, Version::ZERO));
@@ -1484,7 +1538,7 @@ where
                     Some(s) => s,
                     None => self.view(p, pos).await?.statement.records(),
                 };
-                let k = Keys::new(&self.keys);
+                let k = Keys::new(&self.client.keys);
                 let n = k.entry(p, addr.epoch).ok_or(KvError::KeyCustody)?;
                 let opened = entry.open(n.get())?;
                 let subject = opened.subject();
@@ -1515,7 +1569,7 @@ where
                 subject,
                 ..
             } => {
-                let k = Keys::new(&self.keys);
+                let k = Keys::new(&self.client.keys);
                 let opened = match subject {
                     None => entry.open(k.entry(p, epoch).ok_or(KvError::KeyCustody)?.get())?,
                     Some(s) => match k.subject_entry(p, epoch, s) {
@@ -1573,22 +1627,13 @@ where
         }
         let keys = keys.ok_or(KvError::KeyCustody)?;
         let mut e = Self {
-            store,
-            entropy,
-            clocks,
-            custody,
-            keys,
-            control: Control::new(),
-            control_heads: Vec::new(),
-            parts: BTreeMap::new(),
-            next_seq: BTreeMap::new(),
-            last_time: LogTime::ZERO,
-            clock_disagreements: 0,
-            poisoned: false,
-            pending: Pending::default(),
+            node: Node::new(store, clocks),
+            client: Client::new(entropy, custody, keys),
         };
-        e.keys.deposit(&e.custody, &mut e.entropy)?;
-        e.custody.keep_only(e.keys.version());
+        e.client
+            .keys
+            .deposit(&e.client.custody, &mut e.client.entropy)?;
+        e.client.custody.keep_only(e.client.keys.version());
         let total = scan.frames.len();
         let mut applied = 0usize;
         let mut first = scan.end;
@@ -1604,7 +1649,7 @@ where
             }
             applied = applied.saturating_add(1);
         }
-        e.store.keep_embedding_frames();
+        e.node.store.keep_embedding_frames();
         let discarded = total.saturating_sub(applied).saturating_add(scan.discarded);
         // The checkpoint is checked before anything is written: a recovery
         // that falls short of it must not void the frames it could not
@@ -1618,12 +1663,13 @@ where
             // the range so a later scan skips it.
             let mut w = Writer::new();
             w.put(&first.to_be_bytes()).put(&max.to_be_bytes());
-            e.store.set_next_frame(max.saturating_add(1));
+            e.node.store.set_next_frame(max.saturating_add(1));
             e.write_frame(F_VOID, &w.finish()).await?;
         }
         // Scrub: every page the recovered state references gets a copy on
         // each mirror.
         let referenced: BTreeSet<S::Digest> = e
+            .node
             .parts
             .values()
             .flat_map(|part| {
@@ -1639,20 +1685,21 @@ where
             })
             .collect();
         for h in &referenced {
-            match e.store.replicate(h).await {
+            match e.node.store.replicate(h).await {
                 Ok(()) | Err(KvError::DataLoss | KvError::Missing) => {}
                 Err(err) => return Err(err),
             }
         }
         // Scrub copies count only once durable.
-        let r = e.store.sync_repairs().await;
+        let r = e.node.store.sync_repairs().await;
         e.poison(r)?;
-        let ids: Vec<PartitionId> = e.parts.keys().copied().collect();
+        let ids: Vec<PartitionId> = e.node.parts.keys().copied().collect();
         for p in &ids {
             e.resolve_shreds(*p).await?;
         }
         e.clean_keys().await?;
-        e.last_time = e
+        e.node.last_time = e
+            .node
             .parts
             .values()
             .filter_map(|p| p.commits.last())
@@ -1669,12 +1716,12 @@ where
                 .map_err(|_| KvError::Rollback)?
                 .checked_sub(1)
                 .ok_or(KvError::Rollback)?;
-            if self.control_heads.get(i) != Some(&head) {
+            if self.node.control_heads.get(i) != Some(&head) {
                 return Err(KvError::Rollback);
             }
         }
         for (p, v, chain) in &cp.logs {
-            let part = self.parts.get(p).ok_or(KvError::Rollback)?;
+            let part = self.node.parts.get(p).ok_or(KvError::Rollback)?;
             if *v > part.head() || part.chain_at(*v) != *chain {
                 return Err(KvError::Rollback);
             }
@@ -1707,6 +1754,7 @@ where
             pages,
         } = CommitFrame::<S>::decode(payload)?;
         let key = &self
+            .node
             .control
             .principal(&signed.submitter())
             .ok_or(KvError::Unauthorized)?
@@ -1716,12 +1764,12 @@ where
             return Err(KvError::Corrupt);
         }
         let checked = {
-            let Self {
+            let Node {
                 store,
                 parts,
                 control,
                 ..
-            } = self;
+            } = &mut self.node;
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             if pages.is_empty() {
                 crate::replay::check_pages(store, &manifest, control, &part.limits).await?
@@ -1745,13 +1793,13 @@ where
             }
         };
         self.admit(p, &manifest, &checked.statement, link.position, false)?;
-        if link.control > self.control.next() {
+        if link.control > self.node.control.next() {
             return Err(KvError::Corrupt);
         }
         let hashes = manifest.manifest().pages.clone();
         self.apply_commit(p, link, manifest, checked)?;
         for (h, (offset, n)) in hashes.into_iter().zip(pages) {
-            self.store.embed(h, id, offset, n);
+            self.node.store.embed(h, id, offset, n);
         }
         Ok(())
     }
