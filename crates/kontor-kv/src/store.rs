@@ -53,6 +53,12 @@ pub(crate) struct Store<S: CipherSuite, B> {
     page_size: PageSize,
     page_len: usize,
     pages: BTreeMap<S::Digest, Vec<(usize, SegmentPos)>>,
+    /// Pages stored inside a frame's payload rather than in slots of their
+    /// own: a commit's log pages, in its commit frame.
+    embedded: BTreeMap<S::Digest, Embedded>,
+    /// The slot copies of each frame, part by part: kept for frames that
+    /// hold embedded pages.
+    frame_slots: BTreeMap<u64, FrameSlots>,
     next_frame: u64,
     last: Vec<Option<SegmentPos>>,
     repairs: u64,
@@ -85,6 +91,8 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             page_size,
             page_len,
             pages: BTreeMap::new(),
+            embedded: BTreeMap::new(),
+            frame_slots: BTreeMap::new(),
             next_frame: 0,
             last: alloc::vec![None; n],
             repairs: 0,
@@ -137,12 +145,31 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
     /// Whether a page with this hash is stored.
     pub(crate) fn has_page(&self, h: &S::Digest) -> bool {
-        self.pages.contains_key(h)
+        self.pages.contains_key(h) || self.embedded.contains_key(h)
+    }
+
+    /// Records that the page with hash `h` is bytes `offset..offset + len`
+    /// of frame `frame`'s payload, its trailing zero padding trimmed.
+    pub(crate) fn embed(&mut self, h: S::Digest, frame: u64, offset: usize, len: usize) {
+        self.embedded.insert(h, Embedded { frame, offset, len });
+    }
+
+    /// Drops the slot positions of frames that hold no embedded page: after
+    /// recovery has replayed every frame.
+    pub(crate) fn keep_embedding_frames(&mut self) {
+        let keep: alloc::collections::BTreeSet<u64> =
+            self.embedded.values().map(|e| e.frame).collect();
+        self.frame_slots.retain(|id, _| keep.contains(id));
     }
 
     /// Reads the page with this hash, checking it. A copy that fails is
     /// replaced by appending a good one to that mirror (self-healing).
     pub(crate) async fn get_page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
+        if !self.pages.contains_key(h)
+            && let Some(e) = self.embedded.get(h).copied()
+        {
+            return self.get_embedded(h, e).await;
+        }
         let copies = self.pages.get(h).cloned().ok_or(KvError::Missing)?;
         let mut good: Option<Vec<u8>> = None;
         let mut bad = Vec::new();
@@ -228,6 +255,176 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         Ok(bytes)
     }
 
+    /// Reads an embedded page from its frame: only the frame parts the
+    /// page spans, each from the first mirror with a valid slot, then pads
+    /// the trimmed bytes back to a page and checks the hash. Slot copies
+    /// that fail, and mirrors with none, get a good copy appended, as for
+    /// a page of its own.
+    async fn get_embedded(&mut self, h: &S::Digest, e: Embedded) -> Result<Vec<u8>, KvError> {
+        let room = chunk_room::<S::Digest>(self.page_len)?;
+        let end = e.offset.checked_add(e.len).ok_or(KvError::Corrupt)?;
+        let first = e.offset.checked_div(room).ok_or(KvError::Config)?;
+        let last = end
+            .saturating_sub(1)
+            .checked_div(room)
+            .ok_or(KvError::Config)?
+            .max(first);
+        let mut bytes = Vec::with_capacity(self.page_len);
+        for part in first..=last {
+            let chunk = self.frame_part(e.frame, part, room).await?;
+            let base = part.checked_mul(room).ok_or(KvError::TooLarge)?;
+            let lo = e.offset.saturating_sub(base);
+            let hi = end.saturating_sub(base).min(chunk.len());
+            bytes.extend_from_slice(chunk.get(lo..hi).ok_or(KvError::Corrupt)?);
+        }
+        if bytes.len() != e.len || bytes.len() > self.page_len {
+            return Err(KvError::Corrupt);
+        }
+        bytes.resize(self.page_len, 0);
+        if page_hash::<S>(&bytes) != *h {
+            return Err(KvError::Corrupt);
+        }
+        let _ = self.sync_repairs().await;
+        Ok(bytes)
+    }
+
+    /// Part `part` of frame `id`'s payload, read and checked, repairing
+    /// copies that fail and mirrors that hold none.
+    async fn frame_part(&mut self, id: u64, part: usize, room: usize) -> Result<Vec<u8>, KvError> {
+        let copies = self
+            .frame_slots
+            .get(&id)
+            .and_then(|s| s.get(part))
+            .cloned()
+            .ok_or(KvError::Missing)?;
+        let want = u16::try_from(part).map_err(|_| KvError::TooLarge)?;
+        let mut good: Option<(Vec<u8>, Vec<u8>)> = None;
+        let mut bad = Vec::new();
+        let mut io = None;
+        for _ in 0..READ_ATTEMPTS {
+            for (m, pos) in &copies {
+                let Some(store) = self.mirrors.get(*m) else {
+                    continue;
+                };
+                let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
+                match store.read(*pos, &mut buf).await {
+                    Ok(()) => match parse_slot::<S>(buf.as_bytes(), room) {
+                        Some((i, _, p, _, chunk)) if i == id && p == want => {
+                            if good.is_none() {
+                                good = Some((buf.as_bytes().to_vec(), chunk));
+                            }
+                        }
+                        _ => {
+                            if !bad.contains(&(*m, *pos)) {
+                                bad.push((*m, *pos));
+                            }
+                        }
+                    },
+                    Err(IoError::OutOfRange) => {
+                        if !bad.contains(&(*m, *pos)) {
+                            bad.push((*m, *pos));
+                        }
+                    }
+                    Err(e) => io = Some(e),
+                }
+                if good.is_some() && bad.is_empty() {
+                    break;
+                }
+            }
+            if good.is_some() {
+                break;
+            }
+        }
+        if good.is_none()
+            && io.is_none()
+            && let Some((at, slot, chunk)) = self.search_slot(id, want, room).await?
+        {
+            if let Some(c) = self.frame_slots.get_mut(&id).and_then(|s| s.get_mut(part))
+                && !c.contains(&at)
+            {
+                c.push(at);
+            }
+            good = Some((slot, chunk));
+        }
+        let Some((slot, chunk)) = good else {
+            return Err(io.map_or(KvError::DataLoss, KvError::Io));
+        };
+        let held: Vec<usize> = self
+            .frame_slots
+            .get(&id)
+            .and_then(|s| s.get(part))
+            .map(|c| c.iter().map(|(m, _)| *m).collect())
+            .unwrap_or_default();
+        let absent = (0..self.mirrors.len())
+            .filter(|m| !held.contains(m))
+            .map(|m| (m, None));
+        let repairs: Vec<(usize, Option<SegmentPos>)> = bad
+            .into_iter()
+            .map(|(m, pos)| (m, Some(pos)))
+            .chain(absent)
+            .collect();
+        for (m, old) in repairs {
+            let buf = self.buf(&slot)?;
+            let Some(store) = self.mirrors.get(m) else {
+                continue;
+            };
+            let Ok(new) = store.append(&buf).await else {
+                continue;
+            };
+            if let Some(c) = self.frame_slots.get_mut(&id).and_then(|s| s.get_mut(part)) {
+                if let Some(pos) = old {
+                    c.retain(|x| *x != (m, pos));
+                }
+                c.push((m, new));
+            }
+            if let Some(l) = self.last.get_mut(m) {
+                *l = Some(new);
+            }
+            self.repairs = self.repairs.saturating_add(1);
+            self.unsynced_repairs = true;
+        }
+        Ok(chunk)
+    }
+
+    /// [`Store::search`] for a frame slot: the first valid slot of frame
+    /// `id`, part `part`, on any mirror, with where it is. A stale read
+    /// during the recovery scan can record a frame slot at the position
+    /// read rather than where it lives (found by the simulation).
+    async fn search_slot(
+        &self,
+        id: u64,
+        part: u16,
+        room: usize,
+    ) -> Result<Option<((usize, SegmentPos), Vec<u8>, Vec<u8>)>, KvError> {
+        for (m, store) in self.mirrors.iter().enumerate() {
+            let mut segment = 0u64;
+            loop {
+                let mut slot = 0u64;
+                loop {
+                    let pos = SegmentPos::new(segment, slot);
+                    let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
+                    match store.read(pos, &mut buf).await {
+                        Ok(()) => {}
+                        Err(IoError::OutOfRange) => break,
+                        Err(e) => return Err(KvError::Io(e)),
+                    }
+                    if let Some((i, _, p, _, chunk)) = parse_slot::<S>(buf.as_bytes(), room)
+                        && i == id
+                        && p == part
+                    {
+                        return Ok(Some(((m, pos), buf.as_bytes().to_vec(), chunk)));
+                    }
+                    slot = slot.checked_add(1).ok_or(KvError::TooLarge)?;
+                }
+                if slot == 0 {
+                    break;
+                }
+                segment = segment.checked_add(1).ok_or(KvError::TooLarge)?;
+            }
+        }
+        Ok(None)
+    }
+
     /// Makes repair and scrub copies durable, if any are pending.
     pub(crate) async fn sync_repairs(&mut self) -> Result<(), KvError> {
         if self.unsynced_repairs {
@@ -275,6 +472,10 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
     /// Scrub: copies a page to every mirror without a valid copy of it.
     pub(crate) async fn replicate(&mut self, h: &S::Digest) -> Result<(), KvError> {
+        // An embedded page is scrubbed with its frame.
+        if !self.pages.contains_key(h) && self.embedded.contains_key(h) {
+            return Ok(());
+        }
         let have: Vec<usize> = self
             .pages
             .get(h)
@@ -311,10 +512,36 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     /// again.
     pub(crate) fn forget(&mut self, h: &S::Digest) {
         self.pages.remove(h);
+        self.embedded.remove(h);
     }
 
     /// Appends a frame: the next id, split over slots.
     pub(crate) async fn put_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
+        self.append_frame(kind, payload).await.map(|_| ())
+    }
+
+    /// Appends a frame whose payload holds pages: each `(hash, offset,
+    /// len)` is a page's bytes, trailing zeros trimmed. The pages are then
+    /// read from the frame (P-39: a commit's log pages share its slot).
+    pub(crate) async fn put_frame_with_pages(
+        &mut self,
+        kind: u8,
+        payload: &[u8],
+        pages: &[(S::Digest, usize, usize)],
+    ) -> Result<(), KvError> {
+        let (id, slots) = self.append_frame(kind, payload).await?;
+        self.frame_slots.insert(id, slots);
+        for (h, offset, len) in pages {
+            self.embed(*h, id, *offset, *len);
+        }
+        Ok(())
+    }
+
+    async fn append_frame(
+        &mut self,
+        kind: u8,
+        payload: &[u8],
+    ) -> Result<(u64, FrameSlots), KvError> {
         let room = chunk_room::<S::Digest>(self.page_len)?;
         let chunks: Vec<&[u8]> = if payload.is_empty() {
             alloc::vec![&[][..]]
@@ -323,6 +550,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         };
         let parts = u16::try_from(chunks.len()).map_err(|_| KvError::TooLarge)?;
         let id = self.next_frame;
+        let mut slots = Vec::with_capacity(chunks.len());
         for (part, chunk) in chunks.iter().enumerate() {
             let part = u16::try_from(part).map_err(|_| KvError::TooLarge)?;
             let len = u32::try_from(chunk.len()).map_err(|_| KvError::TooLarge)?;
@@ -342,10 +570,10 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             slot.resize(body, 0);
             let sum = hash::<S>(Label::Frame, &[&slot]);
             slot.extend_from_slice(sum.as_ref());
-            self.append_all(&slot).await?;
+            slots.push(self.append_all(&slot).await?);
         }
         self.next_frame = self.next_frame.checked_add(1).ok_or(KvError::TooLarge)?;
-        Ok(())
+        Ok((id, slots))
     }
 
     /// Numbers later frames from `id`.
@@ -416,21 +644,30 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         self.pages = found.pages;
         // Scrub: every frame slot recovery relies on gets a copy on each
         // mirror that lost or rotted its own.
-        for (slot, have) in found.holders.range(..(expect, 0)).map(|(_, v)| v) {
+        let mut frame_slots: BTreeMap<u64, FrameSlots> = BTreeMap::new();
+        for ((id, part), (slot, have)) in found.holders.range(..(expect, 0)) {
+            let mut copies = have.clone();
             for m in 0..self.mirrors.len() {
-                if !have.contains(&m) {
+                if !have.iter().any(|(h, _)| *h == m) {
                     let buf = self.buf(slot)?;
                     if let Some(store) = self.mirrors.get(m) {
                         let pos = store.append(&buf).await.map_err(KvError::Io)?;
                         if let Some(l) = self.last.get_mut(m) {
                             *l = Some(pos);
                         }
+                        copies.push((m, pos));
                         self.repairs = self.repairs.saturating_add(1);
                         self.unsynced_repairs = true;
                     }
                 }
             }
+            let parts = frame_slots.entry(*id).or_default();
+            if usize::from(*part) == parts.len() {
+                parts.push(copies);
+            }
         }
+        self.frame_slots = frame_slots;
+        self.embedded.clear();
         self.next_frame = expect;
         Ok(Scan {
             frames,
@@ -468,8 +705,8 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                             .holders
                             .entry((id, part))
                             .or_insert_with(|| (b.to_vec(), Vec::new()));
-                        if h.0 == b && !h.1.contains(&m) {
-                            h.1.push(m);
+                        if h.0 == b && !h.1.iter().any(|(x, _)| *x == m) {
+                            h.1.push((m, pos));
                         }
                         let e = found
                             .parts
@@ -504,8 +741,8 @@ const SCAN_PASSES: u32 = 3;
 struct Found<D> {
     pages: BTreeMap<D, Vec<(usize, SegmentPos)>>,
     parts: BTreeMap<u64, Parts>,
-    /// Each frame slot's bytes and the mirrors holding a valid copy.
-    holders: BTreeMap<(u64, u16), (Vec<u8>, Vec<usize>)>,
+    /// Each frame slot's bytes and the valid copies: mirror and position.
+    holders: BTreeMap<(u64, u16), (Vec<u8>, FrameCopies)>,
 }
 
 impl<D> Found<D> {
@@ -573,6 +810,21 @@ fn void_markers(complete: &BTreeMap<u64, (u8, Vec<u8>)>) -> BTreeMap<u64, u64> {
 }
 
 type Slot = (u64, u8, u16, u16, Vec<u8>);
+
+/// The copies of one frame slot: mirror and position.
+type FrameCopies = Vec<(usize, SegmentPos)>;
+
+/// The copies of each part of a frame, in part order.
+type FrameSlots = Vec<FrameCopies>;
+
+/// Where an embedded page is: bytes `offset..offset + len` of a frame's
+/// payload.
+#[derive(Clone, Copy)]
+struct Embedded {
+    frame: u64,
+    offset: usize,
+    len: usize,
+}
 
 /// A frame's kind, part count, and the parts found so far.
 type Parts = (u8, u16, BTreeMap<u16, Vec<u8>>);

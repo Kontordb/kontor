@@ -17,6 +17,7 @@ use kontor_types::{AuthorId, PageIndex, PartitionId, RecordIndex, Seq, Version};
 use crate::FormatError;
 use crate::codec::{Reader, Writer, add, sub};
 use crate::entry::{Ciphertext, Limits, TAG_LEN};
+use crate::manifest::VerifiedLogManifest;
 
 /// Kinds of transaction (doc 04 §4, D-182).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,10 +145,14 @@ impl<D: DigestBytes> Statement<D> {
     }
 }
 
-/// A statement with its author's signature: the transaction envelope.
+/// The transaction envelope: a statement with its author's signature, or,
+/// for a transaction its author submits itself, the statement alone (P-39):
+/// the author's submitter statement over the manifest then covers it, and
+/// one signature serves as both.
 pub struct SignedStatement<S: CipherSuite> {
     statement: Statement<S::Digest>,
-    signature: sig::Signature<S>,
+    /// `None`: self-submitted.
+    signature: Option<sig::Signature<S>>,
 }
 
 /// A statement whose author signature verified.
@@ -155,7 +160,9 @@ pub struct VerifiedStatement<S: CipherSuite> {
     signed: SignedStatement<S>,
 }
 
-const ENVELOPE_VERSION: u8 = 1;
+/// Envelope versions: 1 signed by the author, 2 self-submitted.
+const ENVELOPE_SIGNED: u8 = 1;
+const ENVELOPE_SELF: u8 = 2;
 
 impl<S: CipherSuite> SignedStatement<S> {
     /// Signs `statement` as its author.
@@ -167,8 +174,23 @@ impl<S: CipherSuite> SignedStatement<S> {
         let signature = key.sign(entropy, SigContext::Txn, &statement.message()?)?;
         Ok(Self {
             statement,
-            signature,
+            signature: Some(signature),
         })
+    }
+
+    /// A statement its author will submit itself, so that the author's
+    /// submitter statement is its only signature (P-39). Only that author
+    /// can submit it: [`crate::txn::assemble`] refuses anyone else.
+    pub const fn self_submitted(statement: Statement<S::Digest>) -> Self {
+        Self {
+            statement,
+            signature: None,
+        }
+    }
+
+    /// Whether this envelope has no signature of its own.
+    pub const fn is_self_submitted(&self) -> bool {
+        self.signature.is_none()
     }
 
     /// The unverified statement.
@@ -176,32 +198,73 @@ impl<S: CipherSuite> SignedStatement<S> {
         &self.statement
     }
 
-    /// Checks the author's signature.
+    /// Checks the author's signature, for an envelope that carries one.
+    /// A self-submitted envelope needs its manifest:
+    /// [`SignedStatement::verify_with`].
     pub fn verify(
         self,
         author: &sig::VerifyingKey<S>,
     ) -> Result<VerifiedStatement<S>, FormatError> {
-        author.verify(SigContext::Txn, &self.statement.message()?, &self.signature)?;
+        let Some(signature) = &self.signature else {
+            return Err(FormatError::Provenance);
+        };
+        author.verify(SigContext::Txn, &self.statement.message()?, signature)?;
+        Ok(VerifiedStatement { signed: self })
+    }
+
+    /// Checks that the author made this statement, given the verified
+    /// manifest it arrived with and the author's key. A signed envelope is
+    /// checked as [`SignedStatement::verify`] does. A self-submitted one
+    /// must be covered by `manifest`, and then either `manifest` was
+    /// submitted by the author (its verified signature is the author's), or
+    /// it carries the author's original submitter statement from before a
+    /// re-encryption ([`AuthorProof`]), which is checked here.
+    pub fn verify_with(
+        self,
+        author: &sig::VerifyingKey<S>,
+        manifest: &VerifiedLogManifest<S>,
+    ) -> Result<VerifiedStatement<S>, FormatError> {
+        if self.signature.is_some() {
+            return self.verify(author);
+        }
+        if !manifest.covers(&self)? {
+            return Err(FormatError::Provenance);
+        }
+        match manifest.signed().author_proof() {
+            None if manifest.signed().submitter() == self.statement.author => {}
+            None => return Err(FormatError::Provenance),
+            Some(proof) => proof.check(author, &self.hash()?)?,
+        }
         Ok(VerifiedStatement { signed: self })
     }
 
     /// The envelope encoding stored at the start of the log pages.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         let mut w = Writer::new();
-        w.u8(ENVELOPE_VERSION);
-        self.statement.write(&mut w)?;
-        w.put(&self.signature.to_bytes());
+        match &self.signature {
+            Some(s) => {
+                w.u8(ENVELOPE_SIGNED);
+                self.statement.write(&mut w)?;
+                w.put(&s.to_bytes());
+            }
+            None => {
+                w.u8(ENVELOPE_SELF);
+                self.statement.write(&mut w)?;
+            }
+        }
         Ok(w.finish())
     }
 
     /// Decodes an envelope.
     pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
         let mut r = Reader::new(bytes);
-        if r.u8()? != ENVELOPE_VERSION {
-            return Err(FormatError::BadVersion);
-        }
+        let version = r.u8()?;
         let statement = Statement::read(&mut r)?;
-        let signature = sig::Signature::from_bytes(&r.array()?)?;
+        let signature = match version {
+            ENVELOPE_SIGNED => Some(sig::Signature::from_bytes(&r.array()?)?),
+            ENVELOPE_SELF => None,
+            _ => return Err(FormatError::BadVersion),
+        };
         r.finish()?;
         Ok(Self {
             statement,
@@ -209,13 +272,16 @@ impl<S: CipherSuite> SignedStatement<S> {
         })
     }
 
-    /// `H("kontor/v1/statement" || message || signature)`: what the
-    /// submitter statement covers (doc 14 §5).
+    /// `H("kontor/v1/statement" || message || signature)`, or
+    /// `H("kontor/v1/statement" || message)` when self-submitted: what the
+    /// submitter statement covers (doc 14 §5). Parts are length-framed, so
+    /// the two forms cannot collide.
     pub fn hash(&self) -> Result<S::Digest, FormatError> {
-        Ok(hash::<S>(
-            Label::Statement,
-            &[&self.statement.message()?, &self.signature.to_bytes()],
-        ))
+        let message = self.statement.message()?;
+        Ok(match &self.signature {
+            Some(s) => hash::<S>(Label::Statement, &[&message, &s.to_bytes()]),
+            None => hash::<S>(Label::Statement, &[&message]),
+        })
     }
 }
 

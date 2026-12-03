@@ -14,7 +14,7 @@ use crate::entry::{
 };
 use crate::header::{Header, Location, LogPageId, PageKind};
 use crate::log::{BlindId, SignedStatement, Statement, TxKind, pack, plan};
-use crate::manifest::{LogManifest, SignedLogManifest};
+use crate::manifest::{AuthorProof, LogManifest, SignedLogManifest};
 use crate::page::{HashedPage, build_log_pages};
 use crate::tree::RecordAddr;
 
@@ -65,13 +65,42 @@ pub struct BuiltTx<S: CipherSuite> {
 }
 
 /// Commits to records with fresh blinds and signs the author content
-/// statement.
+/// statement, so anyone with the right capability can submit it (a relay,
+/// or the author after reconnecting).
 pub fn commit_and_sign<'a, S: CipherSuite, E: Entropy>(
     meta: &TxMeta,
     records: Vec<RecordSpec<'a, S>>,
     author_key: &sig::SigningKey<S>,
     entropy: &mut E,
 ) -> Result<(SignedStatement<S>, Vec<Committed<'a, S>>), FormatError> {
+    let (statement, committed) = commit(meta, records, entropy)?;
+    Ok((
+        SignedStatement::sign(statement, author_key, entropy)?,
+        committed,
+    ))
+}
+
+/// Commits to records with fresh blinds for a transaction its author will
+/// submit itself: the statement is not signed on its own, since the
+/// author's submitter statement will cover it (P-39). Saves a signature
+/// and its verification per transaction.
+pub fn commit_own<'a, S: CipherSuite, E: Entropy>(
+    meta: &TxMeta,
+    records: Vec<RecordSpec<'a, S>>,
+    entropy: &mut E,
+) -> Result<(SignedStatement<S>, Vec<Committed<'a, S>>), FormatError> {
+    let (statement, committed) = commit(meta, records, entropy)?;
+    Ok((SignedStatement::self_submitted(statement), committed))
+}
+
+/// A statement before any signature, and the committed records.
+type Committing<'a, S, D> = (Statement<D>, Vec<Committed<'a, S>>);
+
+fn commit<'a, S: CipherSuite, E: Entropy>(
+    meta: &TxMeta,
+    records: Vec<RecordSpec<'a, S>>,
+    entropy: &mut E,
+) -> Result<Committing<'a, S, S::Digest>, FormatError> {
     let mut committed = Vec::with_capacity(records.len());
     for spec in records {
         let mut blind = [0u8; 32];
@@ -93,10 +122,7 @@ pub fn commit_and_sign<'a, S: CipherSuite, E: Entropy>(
         read_set: meta.read_set.clone(),
         write_set: meta.write_set.clone(),
     };
-    Ok((
-        SignedStatement::sign(statement, author_key, entropy)?,
-        committed,
-    ))
+    Ok((statement, committed))
 }
 
 fn commitments<S: CipherSuite>(
@@ -193,7 +219,8 @@ pub fn assemble<S: CipherSuite, E: Entropy>(
         epoch,
         pages: pages.iter().map(|(_, h)| *h).collect(),
     };
-    let manifest = SignedLogManifest::sign(manifest, &envelope, submitter.0, submitter.1, entropy)?;
+    let manifest =
+        SignedLogManifest::sign(manifest, &envelope, submitter.0, submitter.1, None, entropy)?;
     Ok(BuiltTx {
         envelope,
         pages,
@@ -204,13 +231,20 @@ pub fn assemble<S: CipherSuite, E: Entropy>(
 /// Lays out already-sealed entries of a transaction again and has
 /// `submitter` sign the new manifest: used by re-keying (doc 14 §7), whose
 /// re-sealed entries keep their lengths, so every entry keeps its page and
-/// record address.
+/// record address. `carried` is what the replaced manifest carries for
+/// its envelope ([`SignedLogManifest::carry`]): a self-submitted envelope
+/// keeps its author's submitter statement (P-39).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "every input is a distinct part of the transaction"
+)]
 pub fn repack<S: CipherSuite, E: Entropy>(
     envelope: SignedStatement<S>,
     entries: &[Ciphertext],
     location: Location,
     epoch: Epoch,
     submitter: (AuthorId, &sig::SigningKey<S>),
+    carried: Option<AuthorProof<S>>,
     limits: &Limits,
     entropy: &mut E,
 ) -> Result<BuiltTx<S>, FormatError> {
@@ -237,7 +271,19 @@ pub fn repack<S: CipherSuite, E: Entropy>(
         epoch,
         pages: pages.iter().map(|(_, h)| *h).collect(),
     };
-    let manifest = SignedLogManifest::sign(manifest, &envelope, submitter.0, submitter.1, entropy)?;
+    let proof = if envelope.is_self_submitted() {
+        Some(carried.ok_or(FormatError::Provenance)?)
+    } else {
+        None
+    };
+    let manifest = SignedLogManifest::sign(
+        manifest,
+        &envelope,
+        submitter.0,
+        submitter.1,
+        proof,
+        entropy,
+    )?;
     Ok(BuiltTx {
         envelope,
         pages,

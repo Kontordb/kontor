@@ -722,7 +722,7 @@ where
             read_set: Vec::new(),
             write_set,
         };
-        let prepared = self.prepare_records(admin, meta, alloc::vec![(record, None)])?;
+        let prepared = self.prepare_records(admin, meta, alloc::vec![(record, None)], true)?;
         self.submit(&prepared, admin).await
     }
 

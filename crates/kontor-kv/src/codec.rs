@@ -14,6 +14,11 @@ impl<'a> Reader<'a> {
         Self { buf }
     }
 
+    /// Bytes not yet read.
+    pub(crate) const fn remaining(&self) -> usize {
+        self.buf.len()
+    }
+
     pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
         let (head, rest) = self.buf.split_at_checked(n).ok_or(FormatError::Corrupt)?;
         self.buf = rest;

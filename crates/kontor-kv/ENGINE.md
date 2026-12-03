@@ -60,7 +60,7 @@ to every mirror, and reads try each mirror in turn.
 | Kind | Payload |
 |------|---------|
 | 1 control | A signed control-log entry |
-| 2 commit | Partition, log link, signed log manifest |
+| 2 commit | Partition, log link, signed log manifest, then the log pages (count, then each page with its trailing zeros trimmed) |
 | 3 accept | Partition, rebuild manifest, two rebuild signatures |
 | 4 key tree | The wrapped key-deletion tree, by version |
 | 5 rewrite | Partition, new log link, new signed manifest (re-key) |
@@ -73,6 +73,17 @@ to every mirror, and reads try each mirror in turn.
 Normal operation is event-sourced. The engine checks an operation, writes
 its pages and frame, syncs every mirror, and only then applies the change
 in memory.
+
+A commit writes one frame and nothing else: its log pages travel inside
+the commit frame, each with its trailing zero padding trimmed, so a
+16-row transaction (a 9.7 KB log page and a 3.65 KB manifest) takes one
+16 KiB slot instead of two. The store indexes those pages as embedded:
+a read fetches only the frame slots a page spans, pads the bytes back to
+a page, and checks the page hash as for any page. A slot copy that fails,
+or a mirror with none, gets a good copy appended; when every indexed copy
+fails, the mirrors are searched for the slot, as for pages (a stale read
+during the recovery scan can index a slot where it does not live). The
+frame scrub at recovery covers embedded pages with their frame.
 
 A sync succeeds only if each mirror's barrier covers everything appended
 to that mirror.
@@ -88,7 +99,12 @@ keys:
 2. The manifest signature.
 3. Every page hash.
 4. The author's statement signature, and the author's capability (a
-   shred grant for shreds).
+   shred grant for shreds). A self-submitted statement (P-39) has no
+   signature of its own: the verified manifest covers it, and either its
+   submitter is the author, or it carries the author's original
+   submitter statement from before a re-encryption. `Engine::commit`
+   and the engine's own admin writes are self-submitted; `prepare` signs
+   the statement, for relays and offline queues.
 5. The current epoch only (D-126).
 6. `(author, seq)` not used before (D-191).
 7. Conflicts.

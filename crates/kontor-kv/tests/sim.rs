@@ -731,6 +731,12 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 kv = ctx.crash(Some(kv), &mut last).await?;
                 recovered(&ctx, &kv, p, q);
             }
+            Err(KvError::DataLoss) if ctx.double_fault(&ctx.whole) => {
+                return Ok(format!(
+                    "{} crashes, then data loss reported in the final check after damage to both mirrors",
+                    ctx.crashes
+                ));
+            }
             Err(e) => return Err(format!("final check: {e:?}\n{log}")),
         }
     }
@@ -779,9 +785,15 @@ fn model_under_faults() {
 /// 586: a stale read during the recovery scan hid a page's good copy.
 /// 2895: an unacknowledged commit recovered from one mirror lost its only
 /// page copy to rot before the scrub copied it.
+/// 1931, 1000673: with log pages embedded in commit frames, a stale read
+/// during the recovery scan indexed a frame slot where it does not live,
+/// and the other mirror's copy then rotted. 2616: a double fault found by
+/// the final check, which now accepts it as the run loop does.
 #[test]
 fn seeds_that_found_bugs() {
-    for seed in [25, 27, 42, 586, 663, 2260, 2895, 1_002_716, 2_001_752] {
+    for seed in [
+        25, 27, 42, 586, 663, 1931, 2260, 2616, 2895, 1_000_673, 1_002_716, 2_001_752,
+    ] {
         assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
     }
 }

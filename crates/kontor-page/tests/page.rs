@@ -23,7 +23,7 @@ use kontor_page::manifest::{
 };
 use kontor_page::page::{RawPage, read_transaction, seal_tree_page};
 use kontor_page::tree::{ChildRef, LeafEntry, LeafValue, Node};
-use kontor_page::txn::{RecordSpec, TxMeta, assemble, commit_and_sign};
+use kontor_page::txn::{RecordSpec, TxMeta, assemble, commit_and_sign, commit_own, repack};
 use kontor_sim::{SimEntropy, SimRng};
 use kontor_types::{
     AuthorId, ControlPos, DomainId, Epoch, KeyspaceId, LogTime, PageIndex, PageNo, PageSize,
@@ -194,6 +194,114 @@ fn log_round_trip_all_suites() {
     round_trip::<V1Chacha>(PageSize::DEFAULT, 5, 40);
     round_trip::<V1Aes>(PageSize::DEFAULT, 5, 40);
     round_trip::<V1Fips>(PageSize::DEFAULT, 5, 40);
+}
+
+/// P-39: a transaction its author submits itself has one signature, the
+/// author's submitter statement, and keeps proof of authorship when its
+/// pages are re-encrypted and resubmitted by someone else.
+#[test]
+fn self_submitted_transactions() {
+    type S = V1Chacha;
+    let page_size = PageSize::DEFAULT;
+    let mut f = fixture::<S>(page_size);
+    let epoch = Epoch::from_u64(1);
+    let n = f.epoch_key.entry_key(LOC.partition);
+    let meta = TxMeta {
+        location: LOC,
+        author: ALICE,
+        seq: Seq::from_u64(1),
+        kind: TxKind::Serializable,
+        read_version: Version::ZERO,
+        read_set: Vec::new(),
+        write_set: vec![f.blinding.blind(Blind::Row, b"k")],
+    };
+    let specs = || {
+        vec![RecordSpec::<S> {
+            record: put(b"k", b"v"),
+            subject: None,
+        }]
+    };
+    let (own, committed) = commit_own(&meta, specs(), &mut f.e).unwrap();
+    let (signed, _) = commit_and_sign(&meta, specs(), &f.alice, &mut f.e).unwrap();
+    assert!(own.is_self_submitted());
+    // The envelope is smaller by the signature.
+    let saved = signed.encode().unwrap().len() - own.encode().unwrap().len();
+    assert!(saved > 3000, "saved {saved}");
+    // Only the author can submit it.
+    let built = |env: SignedStatement<S>, who: (AuthorId, &sig::SigningKey<S>), e: &mut _| {
+        assemble(env, &committed, LOC, epoch, &n, who, &f.limits, e)
+    };
+    assert!(built(own.clone(), (BOB, &f.bob), &mut f.e).is_err());
+    let tx = built(own.clone(), (ALICE, &f.alice), &mut f.e).unwrap();
+    let read = |tx: &kontor_page::txn::BuiltTx<S>, submitter: &sig::SigningKey<S>| {
+        let m = SignedLogManifest::<S>::decode(&tx.manifest.encode().unwrap())
+            .unwrap()
+            .verify(&submitter.verifying_key())
+            .unwrap();
+        let pages: Vec<_> = tx
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, (bytes, _))| {
+                RawPage::new(bytes.clone(), page_size)
+                    .unwrap()
+                    .verify_log(&m, PageIndex::from_u32(u32::try_from(i).unwrap()))
+                    .unwrap()
+            })
+            .collect();
+        let read = read_transaction(&m, &pages, &f.limits).unwrap();
+        (m, read)
+    };
+    let (m, r) = read(&tx, &f.alice);
+    // No signature of its own: verify alone refuses, the manifest proves it.
+    assert!(r.envelope.clone().verify(&f.alice.verifying_key()).is_err());
+    let statement = r
+        .envelope
+        .clone()
+        .verify_with(&f.alice.verifying_key(), &m)
+        .unwrap();
+    assert_eq!(statement.statement().author, ALICE);
+
+    // Re-encryption by a re-keyer keeps the author's submitter statement.
+    let n2 = EpochKey::<S>::generate(&mut f.e)
+        .unwrap()
+        .entry_key(LOC.partition);
+    let cts: Vec<_> = r
+        .entries
+        .iter()
+        .map(|e| e.reseal(&n, &n2, None).unwrap())
+        .collect();
+    let carried = m.signed().carry().unwrap();
+    assert!(carried.is_some());
+    let repacked = |carried, e: &mut _| {
+        repack(
+            own.clone(),
+            &cts,
+            LOC,
+            Epoch::from_u64(2),
+            (BOB, &f.bob),
+            carried,
+            &f.limits,
+            e,
+        )
+    };
+    assert!(repacked(None, &mut f.e).is_err());
+    let tx2 = repacked(carried, &mut f.e).unwrap();
+    let (m2, r2) = read(&tx2, &f.bob);
+    assert!(m2.signed().author_proof().is_some());
+    r2.envelope
+        .clone()
+        .verify_with(&f.alice.verifying_key(), &m2)
+        .unwrap();
+    // The proof is the author's: another key does not verify it.
+    assert!(
+        r2.envelope
+            .clone()
+            .verify_with(&f.carol.verifying_key(), &m2)
+            .is_err()
+    );
+    // And it is carried on through a second re-encryption.
+    assert!(m2.signed().carry().unwrap().is_some());
 }
 
 #[test]

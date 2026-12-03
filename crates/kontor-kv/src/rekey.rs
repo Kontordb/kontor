@@ -121,7 +121,7 @@ where
         while v < head {
             v = v.next()?;
             let view = self.view(p, v).await?;
-            let (checked, old_link, old_hash, m_epoch) = {
+            let (checked, old_link, old_hash, m_epoch, prior) = {
                 let Self {
                     store,
                     parts,
@@ -137,6 +137,7 @@ where
                     c.link,
                     *c.manifest.hash(),
                     c.manifest.manifest().epoch,
+                    c.manifest.signed().carry()?,
                 )
             };
             let mut cts = Vec::with_capacity(checked.entries.len());
@@ -168,6 +169,7 @@ where
                 location,
                 m_epoch,
                 (rekeyer.id(), rekeyer.key()),
+                prior,
                 &limits,
                 &mut self.entropy,
             )?;

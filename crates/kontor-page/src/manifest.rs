@@ -97,6 +97,44 @@ pub struct SignedLogManifest<S: CipherSuite> {
     submitter: AuthorId,
     statement: S::Digest,
     signature: sig::Signature<S>,
+    /// For a self-submitted statement whose pages were re-encrypted and
+    /// resubmitted by someone else: the author's original submitter
+    /// statement (P-39).
+    author_proof: Option<AuthorProof<S>>,
+}
+
+/// The author's submitter statement for a self-submitted transaction,
+/// kept when its pages are re-encrypted (re-keying, doc 14 §7) and the new
+/// manifest is signed by someone else (P-39). It still proves authorship:
+/// the author signed `H(statement) || m` with `m` the original manifest's
+/// hash, and the statement is unchanged.
+pub struct AuthorProof<S: CipherSuite> {
+    manifest: S::Digest,
+    signature: sig::Signature<S>,
+}
+
+impl<S: CipherSuite> AuthorProof<S> {
+    /// Checks that `author` signed the self-submitted statement with hash
+    /// `statement`.
+    pub(crate) fn check(
+        &self,
+        author: &sig::VerifyingKey<S>,
+        statement: &S::Digest,
+    ) -> Result<(), FormatError> {
+        let mut w = Writer::new();
+        w.put(statement.as_ref()).put(self.manifest.as_ref());
+        author.verify(SigContext::Submit, &w.finish(), &self.signature)?;
+        Ok(())
+    }
+}
+
+impl<S: CipherSuite> Clone for AuthorProof<S> {
+    fn clone(&self) -> Self {
+        Self {
+            manifest: self.manifest,
+            signature: self.signature.clone(),
+        }
+    }
 }
 
 /// A log manifest whose submitter statement verified.
@@ -112,24 +150,40 @@ impl<S: CipherSuite> SignedLogManifest<S> {
         Ok(w.finish())
     }
 
+    fn body_hash(manifest: &LogManifest<S::Digest>) -> Result<S::Digest, FormatError> {
+        Ok(hash::<S>(
+            Label::Manifest,
+            &[b"log", &Self::body(manifest)?],
+        ))
+    }
+
     fn message(
         manifest: &LogManifest<S::Digest>,
         statement: &S::Digest,
     ) -> Result<Vec<u8>, FormatError> {
-        let m = hash::<S>(Label::Manifest, &[b"log", &Self::body(manifest)?]);
+        let m = Self::body_hash(manifest)?;
         let mut w = Writer::new();
         w.put(statement.as_ref()).put(m.as_ref());
         Ok(w.finish())
     }
 
-    /// Signs a manifest for the transaction with this envelope.
+    /// Signs a manifest for the transaction with this envelope. A
+    /// self-submitted envelope needs its author as submitter, or the
+    /// author's original submitter statement in `author_proof`.
     pub fn sign<E: Entropy>(
         manifest: LogManifest<S::Digest>,
         envelope: &SignedStatement<S>,
         submitter: AuthorId,
         key: &sig::SigningKey<S>,
+        author_proof: Option<AuthorProof<S>>,
         entropy: &mut E,
     ) -> Result<Self, FormatError> {
+        let own = submitter == envelope.statement().author;
+        match (envelope.is_self_submitted(), &author_proof) {
+            (true, None) if !own => return Err(FormatError::Provenance),
+            (false, Some(_)) => return Err(FormatError::NonCanonical),
+            _ => {}
+        }
         let statement = envelope.hash()?;
         let signature = key.sign(
             entropy,
@@ -141,7 +195,29 @@ impl<S: CipherSuite> SignedLogManifest<S> {
             submitter,
             statement,
             signature,
+            author_proof,
         })
+    }
+
+    /// What a re-encryption must keep for the self-submitted envelope this
+    /// manifest covers (P-39): the author proof it already carries, or, if
+    /// the author submitted it, the author's own submitter statement.
+    pub fn carry(&self) -> Result<Option<AuthorProof<S>>, FormatError> {
+        if let Some(p) = &self.author_proof {
+            return Ok(Some(p.clone()));
+        }
+        if self.submitter == self.manifest.author {
+            return Ok(Some(AuthorProof {
+                manifest: Self::body_hash(&self.manifest)?,
+                signature: self.signature.clone(),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// The author proof, if this manifest carries one.
+    pub const fn author_proof(&self) -> Option<&AuthorProof<S>> {
+        self.author_proof.as_ref()
     }
 
     /// The unverified manifest.
@@ -180,6 +256,16 @@ impl<S: CipherSuite> SignedLogManifest<S> {
         w.put(&self.submitter.to_bytes())
             .put(self.statement.as_ref())
             .put(&self.signature.to_bytes());
+        match &self.author_proof {
+            None => {
+                w.u8(0);
+            }
+            Some(p) => {
+                w.u8(1)
+                    .put(p.manifest.as_ref())
+                    .put(&p.signature.to_bytes());
+            }
+        }
         Ok(w.finish())
     }
 
@@ -190,12 +276,21 @@ impl<S: CipherSuite> SignedLogManifest<S> {
         let submitter = AuthorId::from_bytes(r.array()?);
         let statement = r.digest()?;
         let signature = sig::Signature::from_bytes(&r.array()?)?;
+        let author_proof = match r.u8()? {
+            0 => None,
+            1 => Some(AuthorProof {
+                manifest: r.digest()?,
+                signature: sig::Signature::from_bytes(&r.array()?)?,
+            }),
+            _ => return Err(FormatError::NonCanonical),
+        };
         r.finish()?;
         Ok(Self {
             manifest,
             submitter,
             statement,
             signature,
+            author_proof,
         })
     }
 }

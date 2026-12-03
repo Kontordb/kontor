@@ -1,0 +1,61 @@
+# The baseline against SQLite, RocksDB, LMDB, redb, PostgreSQL and etcd
+# (bench/baseline/BASELINE.md), on GitHub-hosted runners rather than a
+# shared workstation. Run by hand. Each run uses three fresh machines, so
+# the spread between them shows how much of a difference is noise.
+name: Baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: Row counts to load, space-separated
+        default: "10000 100000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  baseline:
+    name: baseline, machine ${{ matrix.machine }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench/baseline
+      - name: Pull server images
+        run: |
+          docker pull postgres:17
+          docker pull gcr.io/etcd-development/etcd:v3.6.6
+      - name: Machine
+        run: |
+          nproc
+          grep -m1 'model name' /proc/cpuinfo
+          free -g
+          df -h "$RUNNER_TEMP"
+      - name: Run
+        env:
+          ROWS: ${{ inputs.rows }}
+        run: |
+          # shellcheck disable=SC2086 # ROWS is a list of row counts.
+          bench/baseline/run.sh "$RUNNER_TEMP/data" $ROWS | tee "$RUNNER_TEMP/baseline.md"
+          {
+            echo "## Machine ${{ matrix.machine }}"
+            echo
+            echo "$(nproc) CPUs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+            cat "$RUNNER_TEMP/baseline.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baseline-${{ matrix.machine }}
+          path: ${{ runner.temp }}/baseline.md

@@ -14,7 +14,9 @@ use kontor_page::manifest::{
     AcceptedRoot, LogLink, SignedLogManifest, Verdict, VerifiedLogManifest,
 };
 use kontor_page::page::RawPage;
-use kontor_page::txn::{BuiltTx, Committed, RecordSpec, TxMeta, assemble, commit_and_sign};
+use kontor_page::txn::{
+    BuiltTx, Committed, RecordSpec, TxMeta, assemble, commit_and_sign, commit_own,
+};
 use kontor_types::{
     AuthorId, ControlPos, DomainId, Epoch, KeyspaceId, LogTime, PageIndex, PageSize, PartitionId,
     Seq, Version,
@@ -379,7 +381,7 @@ pub(crate) fn check_tx<S: CipherSuite>(
     let tx = kontor_page::page::read_transaction(manifest, &verified, limits)?;
     let author = tx.envelope.statement().author;
     let key = &control.principal(&author).ok_or(KvError::Unauthorized)?.key;
-    let statement = tx.envelope.verify(key)?;
+    let statement = tx.envelope.verify_with(key, manifest)?;
     Ok(Checked {
         statement,
         entries: tx.entries,
@@ -836,13 +838,24 @@ where
         txn: Txn,
         author: &Signer<S>,
     ) -> Result<Ack<S::Digest>, KvError> {
-        let prepared = self.prepare(author, &txn).await?;
+        let prepared = self.prepare_as(author, &txn, true).await?;
         self.submit(&prepared, author).await
     }
 
     /// Signs a transaction without submitting it: the author's content
     /// statement over commitments, blinded sets, and read version.
     pub async fn prepare(&mut self, author: &Signer<S>, txn: &Txn) -> Result<Prepared<S>, KvError> {
+        self.prepare_as(author, txn, false).await
+    }
+
+    /// [`Engine::prepare`]; `own`: the author will submit it itself, so
+    /// the statement is not signed on its own (P-39).
+    async fn prepare_as(
+        &mut self,
+        author: &Signer<S>,
+        txn: &Txn,
+        own: bool,
+    ) -> Result<Prepared<S>, KvError> {
         self.live()?;
         let p = txn.partition;
         let part = self.part(&p)?;
@@ -919,7 +932,7 @@ where
             read_set,
             write_set,
         };
-        self.prepare_records(author, meta, records)
+        self.prepare_records(author, meta, records, own)
     }
 
     /// Like [`Engine::prepare`], with the write set given instead of
@@ -980,7 +993,7 @@ where
             read_set: txn.reads.iter().copied().collect(),
             write_set,
         };
-        self.prepare_records(author, meta, records)
+        self.prepare_records(author, meta, records, false)
     }
 
     pub(crate) fn next_seq(&mut self, author: AuthorId, p: PartitionId) -> Seq {
@@ -1004,6 +1017,7 @@ where
         author: &Signer<S>,
         meta: TxMeta,
         records: Vec<(Record, Option<SubjectRef>)>,
+        own: bool,
     ) -> Result<Prepared<S>, KvError> {
         let specs: Vec<RecordSpec<'_, S>> = records
             .iter()
@@ -1012,7 +1026,11 @@ where
                 subject: None,
             })
             .collect();
-        let (envelope, committed) = commit_and_sign(&meta, specs, author.key(), &mut self.entropy)?;
+        let (envelope, committed) = if own {
+            commit_own(&meta, specs, &mut self.entropy)?
+        } else {
+            commit_and_sign(&meta, specs, author.key(), &mut self.entropy)?
+        };
         let records = committed
             .into_iter()
             .zip(records)
@@ -1148,13 +1166,24 @@ where
         frame
             .put(&p.to_bytes())
             .bytes32(&link.encode())?
-            .bytes32(&manifest.signed().encode()?)?;
+            .bytes32(&manifest.signed().encode()?)?
+            .len16(pages.len())?;
+        for page in &pages {
+            frame.bytes32(trimmed(page))?;
+        }
         let frame = frame.finish();
+        let embedded: Vec<(S::Digest, usize, usize)> = manifest
+            .manifest()
+            .pages
+            .iter()
+            .copied()
+            .zip(CommitFrame::<S>::decode(&frame)?.pages)
+            .map(|(h, (offset, len))| (h, offset, len))
+            .collect();
         let r = async {
-            for page in &pages {
-                self.store.put_page(page).await?;
-            }
-            self.store.put_frame(F_COMMIT, &frame).await?;
+            self.store
+                .put_frame_with_pages(F_COMMIT, &frame, &embedded)
+                .await?;
             self.store.sync().await
         }
         .await;
@@ -1544,7 +1573,7 @@ where
         let mut first = scan.end;
         let mut stopped = None;
         for f in scan.frames {
-            if let Err(err) = e.replay_frame(f.kind, &f.payload).await {
+            if let Err(err) = e.replay_frame(f.id, f.kind, &f.payload).await {
                 if matches!(err, KvError::Io(_)) {
                     return Err(err);
                 }
@@ -1554,6 +1583,7 @@ where
             }
             applied = applied.saturating_add(1);
         }
+        e.store.keep_embedding_frames();
         let discarded = total.saturating_sub(applied).saturating_add(scan.discarded);
         // The checkpoint is checked before anything is written: a recovery
         // that falls short of it must not void the frames it could not
@@ -1631,20 +1661,13 @@ where
         Ok(())
     }
 
-    async fn replay_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
+    async fn replay_frame(&mut self, id: u64, kind: u8, payload: &[u8]) -> Result<(), KvError> {
         match kind {
             F_CONTROL => {
                 let entry = ControlEntry::decode(payload)?;
                 self.apply_control(&entry)
             }
-            F_COMMIT => {
-                let mut r = Reader::new(payload);
-                let p = PartitionId::from_bytes(r.array()?);
-                let link = LogLink::decode(r.bytes32()?)?;
-                let signed = SignedLogManifest::<S>::decode(r.bytes32()?)?;
-                r.finish()?;
-                self.replay_commit(p, link, signed).await
-            }
+            F_COMMIT => self.replay_commit(id, payload).await,
             F_ACCEPT => self.replay_accept(payload),
             F_KEYTREE => Ok(()),
             F_REWRITE => self.replay_rewrite(payload),
@@ -1655,12 +1678,13 @@ where
         }
     }
 
-    async fn replay_commit(
-        &mut self,
-        p: PartitionId,
-        link: LogLink<S::Digest>,
-        signed: SignedLogManifest<S>,
-    ) -> Result<(), KvError> {
+    async fn replay_commit(&mut self, id: u64, payload: &[u8]) -> Result<(), KvError> {
+        let CommitFrame {
+            partition: p,
+            link,
+            signed,
+            pages,
+        } = CommitFrame::<S>::decode(payload)?;
         let key = &self
             .control
             .principal(&signed.submitter())
@@ -1678,13 +1702,37 @@ where
                 ..
             } = self;
             let part = parts.get(&p).ok_or(KvError::Missing)?;
-            crate::replay::check_pages(store, &manifest, control, &part.limits).await?
+            if pages.is_empty() {
+                crate::replay::check_pages(store, &manifest, control, &part.limits).await?
+            } else {
+                let len = store.page_size().to_usize().map_err(|_| KvError::Config)?;
+                let bytes = pages
+                    .iter()
+                    .map(|(offset, n)| {
+                        let mut b = payload
+                            .get(*offset..offset.saturating_add(*n))
+                            .ok_or(KvError::Corrupt)?
+                            .to_vec();
+                        if b.len() > len {
+                            return Err(KvError::Corrupt);
+                        }
+                        b.resize(len, 0);
+                        Ok(b)
+                    })
+                    .collect::<Result<Vec<_>, KvError>>()?;
+                check_tx(&manifest, bytes, store.page_size(), control, &part.limits)?
+            }
         };
         self.admit(p, &manifest, &checked.statement, link.position, false)?;
         if link.control > self.control.next() {
             return Err(KvError::Corrupt);
         }
-        self.apply_commit(p, link, manifest, checked)
+        let hashes = manifest.manifest().pages.clone();
+        self.apply_commit(p, link, manifest, checked)?;
+        for (h, (offset, n)) in hashes.into_iter().zip(pages) {
+            self.store.embed(h, id, offset, n);
+        }
+        Ok(())
     }
 }
 
@@ -1746,5 +1794,57 @@ pub(crate) fn apply_tx<S: CipherSuite>(
             }
             _ => {}
         }
+    }
+}
+
+/// A page with its trailing zero bytes dropped: how a commit frame embeds
+/// its log pages, whose bodies end in zero padding (P-39). Reading pads
+/// them back to the page size, and the page hash is checked as usual.
+fn trimmed(page: &[u8]) -> &[u8] {
+    let n = page
+        .iter()
+        .rposition(|b| *b != 0)
+        .map_or(0, |i| i.saturating_add(1));
+    page.get(..n).unwrap_or(page)
+}
+
+/// A commit frame's payload: partition, log link, signed log manifest,
+/// then the transaction's log pages, trimmed (ENGINE.md).
+struct CommitFrame<S: CipherSuite> {
+    partition: PartitionId,
+    link: LogLink<S::Digest>,
+    signed: SignedLogManifest<S>,
+    /// Each embedded page's offset and length in the payload, in page
+    /// order. Empty: the pages are stored on their own.
+    pages: Vec<(usize, usize)>,
+}
+
+impl<S: CipherSuite> CommitFrame<S> {
+    fn decode(payload: &[u8]) -> Result<Self, KvError> {
+        let mut r = Reader::new(payload);
+        let partition = PartitionId::from_bytes(r.array()?);
+        let link = LogLink::decode(r.bytes32()?)?;
+        let signed = SignedLogManifest::<S>::decode(r.bytes32()?)?;
+        let n = r.u16()?;
+        let mut pages = Vec::with_capacity(usize::from(n));
+        for _ in 0..n {
+            let len = r.len32()?;
+            let offset = payload
+                .len()
+                .checked_sub(r.remaining())
+                .ok_or(KvError::Corrupt)?;
+            r.take(len)?;
+            pages.push((offset, len));
+        }
+        r.finish()?;
+        if !pages.is_empty() && pages.len() != signed.manifest().pages.len() {
+            return Err(KvError::Corrupt);
+        }
+        Ok(Self {
+            partition,
+            link,
+            signed,
+            pages,
+        })
     }
 }

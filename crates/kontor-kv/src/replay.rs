@@ -48,7 +48,7 @@ pub async fn check_pages<S: CipherSuite, B: BlockStore>(
         Some(p) => &p.key,
         None => return Err(KvError::Unauthorized),
     };
-    let statement = tx.envelope.verify(key)?;
+    let statement = tx.envelope.verify_with(key, manifest)?;
     Ok(Checked {
         statement,
         entries: tx.entries,
