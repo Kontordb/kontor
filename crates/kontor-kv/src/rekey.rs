@@ -421,6 +421,7 @@ where
         part.progress.insert(sb.rebuilder, head);
         part.accepted = alloc::vec![acc];
         part.views.clear();
+        part.statements.clear();
         part.verdict_cache.clear();
         part.rekeys = part.rekeys.checked_add(1).ok_or(KvError::TooLarge)?;
         // Pages opened under the old keys go with them.

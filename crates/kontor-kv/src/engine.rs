@@ -9,7 +9,7 @@ use kontor_caps::{BlockStore, Entropy, WallClock};
 use kontor_crypto::{Blind, BlindingKey, CipherSuite, DigestBytes, EpochKey, sig};
 use kontor_page::entry::{Content, Limits, Op as RecOp, Origin, Record, SubjectRef};
 use kontor_page::header::Location;
-use kontor_page::log::{BlindId, SignedStatement, TxKind, VerifiedStatement};
+use kontor_page::log::{BlindId, SignedStatement, StatementRecords, TxKind, VerifiedStatement};
 use kontor_page::manifest::{
     AcceptedRoot, LogLink, SignedLogManifest, Verdict, VerifiedLogManifest,
 };
@@ -46,6 +46,11 @@ const CLOCK_BOUND_MS: u64 = 5_000;
 /// rebuilds: 4,096, a few KiB each (the hybrid signature dominates).
 /// Unbounded, memory grew with the log and kept every record's plaintext.
 const VIEWS: usize = 4096;
+
+/// Verified statements' record facts kept per partition: 65,536, about
+/// 100 bytes each. A read that misses pays a log-page read and a hybrid
+/// signature verification.
+const STATEMENTS: usize = 65_536;
 
 /// A principal's signing key, held on its device.
 pub struct Signer<S: CipherSuite> {
@@ -261,6 +266,10 @@ pub(crate) struct Part<S: CipherSuite> {
     pub(crate) flags: Vec<Flag>,
     /// Transactions read and verified, decrypted, most recently used kept.
     pub(crate) views: crate::lru::Lru<Version, Rc<TxView<S>>>,
+    /// What each verified transaction's statement vouches for, which is
+    /// all a read checks a leaf record against: far smaller than a view,
+    /// so many more are kept.
+    pub(crate) statements: crate::lru::Lru<Version, StatementRecords<S::Digest>>,
     pub(crate) verdict_cache: BTreeMap<Version, Verdict>,
     /// Re-keys applied (doc 14 §7).
     pub(crate) rekeys: u32,
@@ -513,6 +522,7 @@ where
                         progress: BTreeMap::new(),
                         flags: Vec::new(),
                         views: crate::lru::Lru::new(VIEWS),
+                        statements: crate::lru::Lru::new(STATEMENTS),
                         verdict_cache: BTreeMap::new(),
                         rekeys: 0,
                     },
@@ -527,6 +537,7 @@ where
                     s.status = ShredStatus::Complete;
                 }
                 part.views.clear();
+                part.statements.clear();
             }
             _ => {}
         }
@@ -1291,7 +1302,9 @@ where
             statement,
             records,
         });
-        self.part_mut(&p)?.views.put(position, Rc::clone(&view));
+        let part = self.part_mut(&p)?;
+        part.statements.put(position, view.statement.records());
+        part.views.put(position, Rc::clone(&view));
         Ok(view)
     }
 
@@ -1417,7 +1430,10 @@ where
                     .by_tx
                     .get(&(addr.author, addr.seq))
                     .ok_or(KvError::Missing)?;
-                let tx = self.view(p, pos).await?;
+                let statement = match self.part_mut(&p)?.statements.get(&pos) {
+                    Some(s) => s,
+                    None => self.view(p, pos).await?.statement.records(),
+                };
                 let k = Keys::new(&self.keys);
                 let n = k.entry(p, addr.epoch).ok_or(KvError::KeyCustody)?;
                 let opened = entry.open(n.get())?;
@@ -1431,7 +1447,7 @@ where
                     }
                     _ => opened,
                 };
-                let v = opened.verify(&tx.statement)?;
+                let v = opened.verify_records(&statement)?;
                 let Content::Record(r) = v.into_content() else {
                     return Err(KvError::Corrupt);
                 };

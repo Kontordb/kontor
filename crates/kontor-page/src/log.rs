@@ -225,10 +225,37 @@ impl<S: CipherSuite> VerifiedStatement<S> {
         &self.signed.statement
     }
 
+    /// What this statement vouches for about its records, without the
+    /// signature or the read and write sets.
+    pub fn records(&self) -> StatementRecords<S::Digest> {
+        let s = &self.signed.statement;
+        StatementRecords {
+            partition: s.partition,
+            author: s.author,
+            seq: s.seq,
+            record_count: s.record_count,
+            root: s.root,
+        }
+    }
+
     /// The signed envelope.
     pub const fn signed(&self) -> &SignedStatement<S> {
         &self.signed
     }
+}
+
+/// What a verified statement vouches for about its records: enough to
+/// check one against it ([`crate::entry::Entry::verify`]), at a fraction of
+/// the size of the signed statement. Only made from a [`VerifiedStatement`],
+/// so holding one means the signature was checked; a reader can keep many
+/// of them where it cannot keep whole statements.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StatementRecords<D> {
+    pub(crate) partition: PartitionId,
+    pub(crate) author: AuthorId,
+    pub(crate) seq: Seq,
+    pub(crate) record_count: u16,
+    pub(crate) root: D,
 }
 
 impl<S: CipherSuite> Clone for SignedStatement<S> {

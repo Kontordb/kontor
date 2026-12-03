@@ -19,7 +19,7 @@ use kontor_types::{PartitionId, Version};
 use crate::FormatError;
 use crate::codec::{Reader, Writer, add, sub};
 use crate::header::HEADER_LEN;
-use crate::log::VerifiedStatement;
+use crate::log::{StatementRecords, VerifiedStatement};
 use crate::manifest::AcceptedRoot;
 use crate::tree::{MAX_KEY_LEN, NODE_HEADER_LEN, RecordAddr};
 use kontor_types::PageSize;
@@ -646,6 +646,14 @@ impl<S: CipherSuite> Entry<Opened<S>> {
         self,
         statement: &VerifiedStatement<S>,
     ) -> Result<Entry<Verified<S>>, FormatError> {
+        self.verify_records(&statement.records())
+    }
+
+    /// [`Entry::verify`] against what a verified statement vouches for.
+    pub fn verify_records(
+        self,
+        s: &StatementRecords<S::Digest>,
+    ) -> Result<Entry<Verified<S>>, FormatError> {
         let st = self.st;
         let addr = match &st.origin {
             Origin::Log(a) | Origin::LeafRecord { addr: a, .. } => *a,
@@ -654,7 +662,6 @@ impl<S: CipherSuite> Entry<Opened<S>> {
         let Payload::Plain { blind, record } = &st.payload else {
             return Err(FormatError::NeedsSubjectKey);
         };
-        let s = statement.statement();
         if s.partition != st.partition
             || s.author != addr.author
             || s.seq != addr.seq

@@ -32,7 +32,12 @@ to every mirror, and reads try each mirror in turn.
 - **Verified transactions** (the signed statement and the decrypted
   records, which reads check leaf entries against and rebuilds fold) are
   cached too, the 4,096 most recently used per partition, and emptied on
-  the same occasions.
+  the same occasions. A read checks a leaf record only against what the
+  author's statement vouches for (`StatementRecords`: partition, author,
+  sequence number, record count and commitment root, made only from a
+  verified statement), so those are kept separately, 65,536 per
+  partition, and a read that finds one skips the log page and the
+  signature.
 - **Frames** hold engine metadata. A frame is a sequence of page-sized
   slots. Each slot is laid out as follows:
 

@@ -774,6 +774,7 @@ where
                 self.keys.delete(&label, &mut self.entropy)?;
                 self.persist_keys().await?;
                 self.part_mut(&p)?.views.clear();
+                self.part_mut(&p)?.statements.clear();
                 self.store.opened.clear();
             }
             let t = self.log_time();
