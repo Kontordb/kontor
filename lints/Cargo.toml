@@ -1,0 +1,25 @@
+# The D-75 statics lint, as a dylint library. Its own workspace: it builds
+# against compiler internals on a pinned nightly (rust-toolchain.toml here),
+# and never ships. Run it over the workspace with `cargo dylint --all` from
+# the repository root (spec doc 08 §8, doc 13 §3 item 4).
+[package]
+name = "kontor-lints"
+description = "Kontor's custom lints: interior-mutable statics and thread-locals are rejected everywhere (D-75)."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dylint_linting = "=6.4.0"
+
+[dev-dependencies]
+dylint_testing = "=6.4.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[workspace]

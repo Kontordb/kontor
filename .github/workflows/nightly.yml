@@ -1,0 +1,54 @@
+# Nightly checks (spec doc 13 §3): long simulation runs and long fuzzing.
+# Miri runs on crates listed in UNSAFE.md; the only entry today is the
+# dylint library, tooling that is never shipped, so there is no Miri job.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  simulation:
+    name: long simulation run
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Each night explores a fresh seed range. A failure names its seed;
+      # replay it with KONTOR_SIM_FROM=<seed> KONTOR_SIM_SEEDS=1.
+      - name: Engine model under faults, 3000 seeds
+        env:
+          KONTOR_SIM_SEEDS: "3000"
+          KONTOR_SIM_FROM: ${{ github.run_number }}000000
+        run: cargo test --release --locked -p kontor-kv --test sim -- --nocapture
+
+  fuzz:
+    name: long fuzzing run
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the fuzzing toolchain
+        working-directory: fuzz
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/cache-cargo-install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz the page decoders for 30 minutes
+        run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml) fuzz run decode -- -max_total_time=1800
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts

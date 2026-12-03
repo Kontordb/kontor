@@ -22,8 +22,10 @@ Nothing here is usable yet.
 | `kontor-crypto` | `no_std` | Cipher suites: ML-KEM-1024, hybrid Ed25519 + ML-DSA-65 signatures, synthetic-IV AEAD, hashing, key derivation (spec docs 09, 14) |
 | `kontor-page` | `no_std` | Page format: header, tree and log page codecs, entries, manifests, verification typestate (spec docs 10, 14 §9; `FORMAT.md`) |
 | `kontor-kv` | `no_std` | Single-process engine: committed log, conflict resolution over blinded IDs, deterministic cross-checked rebuilds, verified reads, subjects and shreds, offline writes, re-keying, crash recovery (spec docs 03, 04, 14; `ENGINE.md`) |
+| `kontor-host-std` | `std` | Capabilities on a Unix host: file-backed `BlockStore` with `fsync` durability, OS entropy, system clocks; the composition root's building blocks (D-67) |
 | `kontor-sim` | `std` | Deterministic simulator: seeded schedule, virtual time, fault-injecting disk (D-36) |
 | `xtask` | `std` | CI helpers: Defended Rust checks |
+| `lints/` (`kontor-lints`) | nightly | `dylint` lint rejecting interior-mutable statics and `thread_local!` everywhere (D-75); run with `cargo dylint --path lints --all` |
 
 Core crates are `#![no_std]`; `cargo xtask no-std` builds them for
 `thumbv7em-none-eabi` and `wasm32-unknown-unknown`, where `std` does not

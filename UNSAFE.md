@@ -14,3 +14,4 @@ Each entry also needs:
 
 | Crate | File | Reason | Invariants relied upon |
 |-------|------|--------|------------------------|
+| `kontor-lints` | `lints/src/lib.rs` | `#[unsafe(no_mangle)]` on `register_lints`, the entry point dylint looks up by name. No unsafe blocks. | The symbol name is unique within the lint library, which only dylint loads. Tooling only, never shipped; no Miri or fuzzing applies. |

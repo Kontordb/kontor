@@ -1,0 +1,45 @@
+error: a `static` with interior mutability is global mutable state
+  --> $DIR/main.rs:13:1
+   |
+LL | static COUNTER: AtomicU32 = AtomicU32::new(0);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the state to what needs it, as a capability or an owned value (D-75)
+   = note: `#[deny(interior_mutable_statics)]` on by default
+
+error: a `static` with interior mutability is global mutable state
+  --> $DIR/main.rs:14:1
+   |
+LL | static LOCK: Mutex<u32> = Mutex::new(0);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the state to what needs it, as a capability or an owned value (D-75)
+
+error: a `static` with interior mutability is global mutable state
+  --> $DIR/main.rs:15:1
+   |
+LL | static ONCE: OnceLock<u32> = OnceLock::new();
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the state to what needs it, as a capability or an owned value (D-75)
+
+error: `static mut` is global mutable state
+  --> $DIR/main.rs:16:1
+   |
+LL | static mut RAW: u32 = 0;
+   | ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the state to what needs it, as a capability or an owned value (D-75)
+
+error: `thread_local!` is global mutable state
+  --> $DIR/main.rs:18:1
+   |
+LL | / thread_local! {
+LL | |     static LOCAL: Cell<u32> = const { Cell::new(0) };
+LL | | }
+   | |_^
+   |
+   = help: pass the state to what needs it, as a capability or an owned value (D-75)
+
+error: aborting due to 5 previous errors
+

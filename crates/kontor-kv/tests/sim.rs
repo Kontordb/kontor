@@ -291,6 +291,7 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
         };
         let roll = ctx.rng.below(100);
         let key = vec![b'k', u8::try_from(ctx.rng.below(12)).unwrap()];
+        let mut inflight: Option<(Change, PartitionId)> = None;
         let r: Result<Option<Change>, KvError> = async {
             match roll {
                 0..=34 => {
@@ -306,7 +307,7 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                         t.put(&key, &v);
                         Change::Put(key.clone(), v)
                     };
-                    pending_commit(&mut engine, t, &ctx.signers[3], c).await
+                    pending_commit(&mut engine, t, &ctx.signers[3], c, &mut inflight).await
                 }
                 35..=49 => {
                     let mut t = engine.begin(q)?;
@@ -316,8 +317,14 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                         delta: d,
                         subject: None,
                     });
-                    pending_commit(&mut engine, t, &ctx.signers[3], Change::Add(key.clone(), d))
-                        .await
+                    pending_commit(
+                        &mut engine,
+                        t,
+                        &ctx.signers[3],
+                        Change::Add(key.clone(), d),
+                        &mut inflight,
+                    )
+                    .await
                 }
                 50..=59 => {
                     // Read-modify-write: no concurrency, so no conflict.
@@ -333,8 +340,14 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                     };
                     v.push(b'+');
                     t.put(&key, &v);
-                    pending_commit(&mut engine, t, &ctx.signers[3], Change::Put(key.clone(), v))
-                        .await
+                    pending_commit(
+                        &mut engine,
+                        t,
+                        &ctx.signers[3],
+                        Change::Put(key.clone(), v),
+                        &mut inflight,
+                    )
+                    .await
                 }
                 60..=74 => {
                     let got = engine.get(p, &key, None).await?;
@@ -374,7 +387,7 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
             Err(KvError::Io(_) | KvError::Poisoned) => {
                 // Crash. A commit in flight may or may not be durable.
                 let heads = (engine.head(p).unwrap(), engine.head(q).unwrap());
-                let inflight = INFLIGHT.with(|c| c.borrow_mut().take());
+                let inflight = inflight.take();
                 log.push_str(&format!("step {step}: crash (in flight: {inflight:?})\n"));
                 let mut fresh = ctx.crash(Some(engine), &mut last).await?;
                 let after = (fresh.head(p).unwrap(), fresh.head(q).unwrap());
@@ -409,10 +422,6 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
     Err("final check kept failing with I/O errors".into())
 }
 
-std::thread_local! {
-    static INFLIGHT: core::cell::RefCell<Option<(Change, PartitionId)>> = const { core::cell::RefCell::new(None) };
-}
-
 /// Commits, remembering the change while it is in flight so a crash can
 /// resolve it.
 async fn pending_commit(
@@ -420,11 +429,11 @@ async fn pending_commit(
     t: kontor_kv::Txn,
     author: &Signer<S>,
     c: Change,
+    inflight: &mut Option<(Change, PartitionId)>,
 ) -> Result<Option<Change>, KvError> {
-    let part = t.partition();
-    INFLIGHT.with(|x| *x.borrow_mut() = Some((c.clone(), part)));
+    *inflight = Some((c.clone(), t.partition()));
     kv.commit(t, author).await?;
-    INFLIGHT.with(|x| *x.borrow_mut() = None);
+    *inflight = None;
     Ok(Some(c))
 }
 

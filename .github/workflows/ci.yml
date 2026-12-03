@@ -64,3 +64,38 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+
+  statics:
+    name: statics lint (dylint, D-75)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the workspace and lint toolchains
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cd lints && (rustup show active-toolchain || rustup toolchain install)
+      - uses: taiki-e/cache-cargo-install-action@v2
+        with:
+          tool: cargo-dylint
+      - uses: taiki-e/cache-cargo-install-action@v2
+        with:
+          tool: dylint-link
+      - name: Lint UI test
+        working-directory: lints
+        run: cargo test --locked
+      # The lint's nightly predates the workspace rust-version.
+      - run: cargo dylint --path lints --all -- --all-targets --ignore-rust-version
+
+  fuzz-smoke:
+    name: fuzz smoke run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the fuzzing toolchain
+        working-directory: fuzz
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/cache-cargo-install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz the page decoders for 60 s
+        run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml) fuzz run decode -- -max_total_time=60

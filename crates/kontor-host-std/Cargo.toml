@@ -1,0 +1,21 @@
+[package]
+name = "kontor-host-std"
+description = "Kontor's capabilities on a std host: a file-backed BlockStore, OS entropy, and the system clocks (spec doc 11 §2, doc 13 §4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-types = { path = "../kontor-types" }
+
+[dev-dependencies]
+kontor-crypto = { path = "../kontor-crypto" }
+kontor-exec = { path = "../kontor-exec" }
+kontor-kv = { path = "../kontor-kv" }
+
+[lints]
+workspace = true

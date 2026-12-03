@@ -1,0 +1,4 @@
+# cargo-fuzz needs nightly; pinned so runs are reproducible. It must be at
+# least the workspace rust-version (1.100.1).
+[toolchain]
+channel = "nightly-2026-11-11"

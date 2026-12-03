@@ -1,0 +1,23 @@
+//! Kontor's capabilities on a `std` host (spec doc 11 §2, doc 13 §4).
+//!
+//! The composition root creates these and hands them to the engine; no
+//! other crate touches the file system, the OS random source, or the
+//! system clocks (D-66). Each use of an ambient-authority API here carries
+//! a reasoned `#[expect]`.
+//!
+//! - [`FileBlockStore`]: append-only pages in segment files in one
+//!   directory, made durable by `fsync`.
+//! - [`OsEntropy`]: the operating system's random source.
+//! - [`SystemWallClock`] and [`SystemMonotonicClock`]: the system clocks.
+
+#![cfg(unix)]
+
+extern crate alloc;
+
+mod clock;
+mod entropy;
+mod file_store;
+
+pub use clock::{SystemMonotonicClock, SystemWallClock};
+pub use entropy::OsEntropy;
+pub use file_store::FileBlockStore;
