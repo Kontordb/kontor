@@ -1,0 +1,24 @@
+# cargo-deny configuration (spec doc 08 §4, doc 13 §3 item 5).
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+# Extend only with a reviewed reason; Kontor itself is Apache-2.0 OR MIT.
+allow = ["Apache-2.0", "MIT"]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Workspace path dependencies are unpublished and versionless.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

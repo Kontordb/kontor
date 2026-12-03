@@ -1,0 +1,12 @@
+
+# cargo-vet audits file
+
+[criteria.no-ambient-authority]
+description = """
+The crate performs no I/O, spawns no threads or processes, reads no clocks,
+randomness, or environment variables, and keeps no global or thread-local
+mutable state, unless that is its declared purpose. Build scripts and
+procedural macros are held to the same standard at build time.
+"""
+
+[audits]

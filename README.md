@@ -28,7 +28,16 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets
 cargo test --workspace
 cargo xtask lints-check
+cargo xtask unsafe-check
+cargo deny check
+cargo vet
+cargo audit
 ```
+
+`unsafe` is denied everywhere except files registered in
+[`UNSAFE.md`](UNSAFE.md). Dependencies are vetted with `cargo-vet`
+against Kontor's `no-ambient-authority` criterion
+(`supply-chain/audits.toml`).
 
 The toolchain is pinned in `rust-toolchain.toml` (D-161).
 

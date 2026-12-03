@@ -86,6 +86,19 @@ impl Repo {
         Ok(())
     }
 
+    /// Reads a file relative to the root; `None` if it does not exist.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "xtask composition root: file reads"
+    )]
+    pub fn read(&self, path: &str) -> Result<Option<String>, HostError> {
+        match std::fs::read_to_string(self.root.join(path)) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(err(format!("reading {path}"))(e)),
+        }
+    }
+
     fn relative(&self, path: &Path) -> String {
         let rel = path.strip_prefix(&self.root).unwrap_or(path);
         rel.components()
