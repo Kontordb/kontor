@@ -12,7 +12,7 @@ so these are bounded checks, not proofs. Two things keep them honest:
 
 | Model | Config | Checks | Expected |
 |-------|--------|--------|----------|
-| `SingleNodeCommit.tla` | `MCSingleNodeCommit.cfg` | Frames over two mirrors, multi-slot, with crashes keeping any subset of unsynced slots, I/O errors (poisoning, failed opens retried), and bit rot or misdirected writes on one mirror. Acknowledged commits survive (`AckedApplied`); discarded writes never come back (`NoResurrection`); no frame mixes slots of two writes (`NoGarble`); each partition's log is gap-free (`Contiguous`). | Pass: 1.6 M distinct states |
+| `SingleNodeCommit.tla` | `MCSingleNodeCommit.cfg` | Frames over two mirrors, multi-slot, with crashes keeping any subset of unsynced slots, I/O errors (poisoning, failed opens retried), crashes losing the in-flight commit's log pages, and bit rot or misdirected writes on one mirror. Acknowledged commits survive (`AckedApplied`); discarded writes never come back (`NoResurrection`); no frame mixes slots of two writes (`NoGarble`); each partition's log is gap-free (`Contiguous`). | Pass: 3.7 M distinct states |
 | | `MCSingleNodeCommit_reuse.cfg` | Same, numbering new frames from the end of the recovered sequence instead of writing a void marker past every id seen | Fails `NoGarble`: a partial frame left by a crash merges with a later write that reuses its id |
 | `PageVersioning.tla` | `MCPageVersioning.cfg` | Content-addressed pages, path copying, retained versions, re-keying, reclamation with tombstones (D-121), purge, rot and repair. Retained versions stay readable (`RetainedReadable`); purged pages stay gone (`PurgedStayGone`). | Pass: 7.6 M distinct states (about 8 minutes) |
 | | `MCPageVersioning_live.cfg` | Reclaiming any unreachable page while its keys are live | Fails `RetainedReadable`: a later write reproduces the reclaimed page, which is tombstoned |
@@ -53,8 +53,10 @@ What it has caught so far:
   0 at its fourth event, where the engine began a second frame before the
   first was synced on both mirrors.
 - **Recorder and model gaps,** fixed: scrub copies after a crash
-  mistaken for frame writes, and scrub copies modelled as unsynced when
-  the engine syncs them.
+  mistaken for frame writes, scrub copies modelled as unsynced when the
+  engine syncs them, and (found by the nightly run) a crash that keeps an
+  unsynced commit frame but loses a log page it needs, which the engine
+  rightly voids and the model had not allowed.
 
 Frame-level traces also made the engine bugs below easy to diagnose (the
 simulation found them; the trace showed what the engine wrote):

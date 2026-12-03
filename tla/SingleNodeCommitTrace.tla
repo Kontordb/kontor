@@ -91,6 +91,6 @@ TraceSpec == TraceInit /\ [][TraceNext]_<<vars, l, h>>
 \* counter (which only keeps contents distinct; an open that fails before
 \* appending anything still advances it) have the same futures.
 TraceView == <<disk, vol, next, inflight, pend, status, needVoid, mem,
-               applied, acked, dropped, l>>
+               applied, acked, dropped, lost, l>>
 
 =============================================================================

@@ -9,14 +9,15 @@
 (* memory and acknowledge (event-sourced commit). Any I/O error poisons    *)
 (* the engine (crash-only); it must be reopened.                           *)
 (*                                                                         *)
-(* A crash keeps any subset of the unsynced slots on each mirror. Bit rot  *)
-(* and misdirected writes damage a slot on one mirror while another mirror *)
-(* still holds it. Recovery scans every mirror, merges slots by frame id,  *)
-(* applies frames in id order up to the first incomplete one, scrubs the   *)
-(* frames it relies on back onto every mirror (synced), and, if any slot   *)
-(* with a later id exists, writes a void marker (first, last) numbered     *)
-(* past every id seen, so discarded ids are never reused and never come    *)
-(* back.                                                                   *)
+(* A crash keeps any subset of the unsynced slots on each mirror, and may  *)
+(* lose the log pages of the commit in flight, making its frame unusable   *)
+(* even if every slot survives. Bit rot and misdirected writes damage a    *)
+(* slot on one mirror while another mirror still holds it. Recovery scans  *)
+(* every mirror, merges slots by frame id, applies frames in id order up   *)
+(* to the first incomplete one, scrubs the frames it relies on back onto   *)
+(* every mirror (synced), and, if any slot with a later id exists, writes  *)
+(* a void marker (first, last) numbered past every id seen, so discarded   *)
+(* ids are never reused and never come back.                               *)
 (*                                                                         *)
 (* Checks:                                                                 *)
 (*   AckedApplied    - every acknowledged commit is applied after any      *)
@@ -71,10 +72,11 @@ VARIABLES disk,      \* disk[m]: slots durable on mirror m
           acked,     \* ghost: commits acknowledged to the caller
           writes,    \* ghost: writes so far
           dropped,   \* ghost: contents a recovery discarded
+          lost,      \* writes whose commit data no mirror kept
           faults     \* ghost: faults so far
 
 vars == <<disk, vol, next, inflight, pend, status, needVoid, mem, applied,
-          acked, writes, dropped, faults>>
+          acked, writes, dropped, faults, lost>>
 
 Slot(f, s, c) == [f |-> f, s |-> s, c |-> c]
 
@@ -90,9 +92,10 @@ Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 ScanOf(seen) ==
   LET ids == {x.f : x \in seen}
       pairs == {<<x.f, x.c>> : x \in seen}
-      complete == {f \in ids : \E pr \in pairs :
-                     /\ pr[1] = f
-                     /\ \A s \in 1..pr[2].parts : \E x \in seen : x.f = f /\ x.s = s}
+      complete == {f \in ids : /\ \E pr \in pairs :
+                                 /\ pr[1] = f
+                                 /\ \A s \in 1..pr[2].parts : \E x \in seen : x.f = f /\ x.s = s
+                               /\ \A pr \in pairs : pr[1] = f => pr[2].w \notin lost}
       mixed == {f \in ids : \E a, b \in pairs : a[1] = f /\ b[1] = f /\ a[2] # b[2]}
       \* Void markers as <<first id discarded, marker id>>.
       voids == {<<pr[2].first, pr[1]>> :
@@ -130,6 +133,7 @@ Init == /\ disk = [m \in Mirrors |-> {}]
         /\ acked = {}
         /\ writes = 0
         /\ dropped = {}
+        /\ lost = {}
         /\ faults = 0
 
 \* Start writing a commit for p, or another frame (control, accept, key
@@ -142,7 +146,7 @@ Begin(c) == /\ \/ status = "up"
             /\ next' = next + 1
             /\ pend' = c
             /\ writes' = writes + 1
-            /\ UNCHANGED <<disk, vol, status, needVoid, mem, applied, acked, dropped, faults>>
+            /\ UNCHANGED <<disk, vol, status, needVoid, mem, applied, acked, dropped, faults, lost>>
 
 BeginCommit(p) == \E n \in PartCounts : Begin(Commit(writes + 1, p, mem[p] + 1, n))
 BeginOther == \E n \in PartCounts : Begin(Other(writes + 1, n))
@@ -159,7 +163,7 @@ AppendNext == /\ status \in {"up", "recovering"}
                    /\ \A j \in 1..(i - 1) : Written(MirrorSeq[j], s)
                    /\ vol' = [vol EXCEPT ![m] = @ \cup {Slot(inflight, s, pend)}]
               /\ UNCHANGED <<disk, next, inflight, pend, status, needVoid, mem,
-                             applied, acked, writes, dropped, faults>>
+                             applied, acked, writes, dropped, faults, lost>>
 
 \* Every slot is on every mirror and every barrier succeeds: the frame is
 \* durable. Then it is applied and, for a commit, acknowledged.
@@ -176,20 +180,20 @@ SyncOk == /\ status \in {"up", "recovering"}
              ELSE UNCHANGED <<mem, acked>>
           /\ applied' = applied \cup {pend}
           /\ needVoid' = (needVoid /\ pend.kind # "void")
-          /\ UNCHANGED <<next, status, writes, dropped, faults>>
+          /\ UNCHANGED <<next, status, writes, dropped, faults, lost>>
 
 \* An I/O error poisons a running engine. During recovery it fails the
 \* open, which is retried without a crash: unsynced slots stay readable.
 IoError1 == \/ /\ status = "up"
               /\ status' = "poisoned"
               /\ UNCHANGED <<disk, vol, next, inflight, pend, needVoid, mem,
-                             applied, acked, writes, dropped>>
+                             applied, acked, writes, dropped, lost>>
            \/ /\ status = "recovering"
               /\ status' = "down"
               /\ inflight' = NoFrame
               /\ pend' = NoContent
               /\ UNCHANGED <<disk, vol, next, needVoid, mem, applied, acked,
-                             writes, dropped>>
+                             writes, dropped, lost>>
 
 IoError == /\ faults < MaxFaults
            /\ faults' = faults + 1
@@ -201,7 +205,7 @@ Settle(m, x) == /\ x \in vol[m]
                 /\ disk' = [disk EXCEPT ![m] = @ \cup {x}]
                 /\ vol' = [vol EXCEPT ![m] = @ \ {x}]
                 /\ UNCHANGED <<next, inflight, pend, status, needVoid, mem,
-                               applied, acked, writes, dropped, faults>>
+                               applied, acked, writes, dropped, faults, lost>>
 
 \* Power loss: every slot not yet on disk is lost.
 Crash == /\ status # "down"
@@ -211,6 +215,11 @@ Crash == /\ status # "down"
          /\ status' = "down"
          /\ inflight' = NoFrame
          /\ pend' = NoContent
+         \* A commit frame's log pages are written just before it and synced
+         \* with it, so a crash can keep its slots yet lose a page it needs
+         \* on every mirror: the frame is then unusable.
+         /\ \/ lost' = lost
+            \/ pend.kind = "commit" /\ lost' = lost \cup {pend.w}
          /\ UNCHANGED <<disk, next, needVoid, mem, applied, acked, writes, dropped>>
 
 \* Bit rot or a misdirected write destroys one copy of a slot while another
@@ -221,7 +230,7 @@ Rot(m, x) == /\ faults < MaxFaults
              /\ \E m2 \in Mirrors \ {m} : x \in disk[m2]
              /\ disk' = [disk EXCEPT ![m] = @ \ {x}]
              /\ UNCHANGED <<vol, next, inflight, pend, status, needVoid, mem,
-                            applied, acked, writes, dropped>>
+                            applied, acked, writes, dropped, lost>>
 
 \* Open: scan, apply the recovered sequence, scrub it onto every mirror,
 \* and void the ids after it.
@@ -255,7 +264,7 @@ RecoverStart ==
                 /\ inflight' = NoFrame
                 /\ pend' = NoContent
                 /\ UNCHANGED writes
-  /\ UNCHANGED <<vol, acked, faults>>
+  /\ UNCHANGED <<vol, acked, faults, lost>>
 
 \* The open returns a running engine.
 RecoverDone == /\ status = "recovering"
@@ -263,7 +272,7 @@ RecoverDone == /\ status = "recovering"
                /\ inflight = NoFrame
                /\ status' = "up"
                /\ UNCHANGED <<disk, vol, next, inflight, pend, needVoid, mem,
-                              applied, acked, writes, dropped, faults>>
+                              applied, acked, writes, dropped, faults, lost>>
 
 Next == \/ \E p \in Parts : BeginCommit(p)
         \/ BeginOther

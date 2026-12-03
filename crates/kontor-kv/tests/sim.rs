@@ -115,6 +115,9 @@ struct Ctx {
     trail: String,
     trace: Rc<RefCell<TraceLog>>,
     seed: u64,
+    /// Fault counts when both mirrors were last whole: after the last
+    /// successful open, whose scrub restored every copy it relies on.
+    whole: Vec<usize>,
 }
 
 /// Ends a seed whose recovery fell short after damage to both mirrors:
@@ -333,9 +336,10 @@ impl Ctx {
     }
 
     /// Whether every mirror has had a copy damaged (bit rot or a
-    /// misdirected write) since `since`. Two mirrors survive one damaged
-    /// copy of each page; damage to both in one window is beyond the fault
-    /// model, and the engine must report it as data loss, not hide it.
+    /// misdirected write) since `since`, normally [`Ctx::whole`]. Two
+    /// mirrors survive one damaged copy of each page; damage to both
+    /// before a scrub restores them is beyond the fault model, and the
+    /// engine must report it, not hide it.
     fn double_fault(&self, since: &[usize]) -> bool {
         self.disks.iter().zip(since).all(|(d, n)| {
             d.faults().iter().skip(*n).any(|f| {
@@ -384,7 +388,7 @@ impl Ctx {
                 *last = Some(kv.checkpoint());
             }
         }
-        let window = self.fault_counts();
+        let window = self.whole.clone();
         for d in &self.disks {
             d.crash();
         }
@@ -410,6 +414,7 @@ impl Ctx {
                         .collect();
                     self.trail
                         .push_str(&format!("recovered {rec:?} heads {heads:?}\n"));
+                    self.whole = self.fault_counts();
                     return Ok(kv);
                 }
                 Err(KvError::Io(_)) => {}
@@ -417,7 +422,12 @@ impl Ctx {
                 // frame; open writes nothing before it reports a rollback,
                 // so reopening is safe. A rollback that persists is real.
                 Err(KvError::Rollback) if attempt < 4 => {}
-                Err(KvError::Rollback) if self.double_fault(&window) => {
+                // After damage to both mirrors an open may fall short of
+                // the checkpoint, or fail outright when what it lost was
+                // control state (keys, the genesis frame).
+                Err(
+                    KvError::Rollback | KvError::DataLoss | KvError::Corrupt | KvError::KeyCustody,
+                ) if self.double_fault(&window) => {
                     return Err(DOUBLE_FAULT.into());
                 }
                 Err(e) => {
@@ -661,7 +671,7 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 // Crash. A commit in flight may or may not be durable.
                 let heads = (engine.head(p).unwrap(), engine.head(q).unwrap());
                 let inflight = inflight.take();
-                let window = ctx.fault_counts();
+                let window = ctx.whole.clone();
                 log.push_str(&format!("step {step}: crash (in flight: {inflight:?})\n"));
                 if engine.poisoned() {
                     ctx.trace.borrow_mut().event("fail");
@@ -756,11 +766,12 @@ fn model_under_faults() {
 /// the faults a seed draws, so these guard less than they did; they stay
 /// cheap to run. 25: transient read faults on both mirrors made recovery
 /// void an acknowledged commit before the checkpoint check. 42: a repair
-/// lost in a crash. 27 and 2260: double faults the engine must report.
+/// lost in a crash. 27, 2260 and 1002716 (slot 0 damaged on both
+/// mirrors): double faults the engine must report.
 /// 663: a transient false rollback, cleared by reopening.
 #[test]
 fn seeds_that_found_bugs() {
-    for seed in [25, 27, 42, 663, 2260] {
+    for seed in [25, 27, 42, 663, 2260, 1_002_716] {
         assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
     }
 }
@@ -787,6 +798,7 @@ fn run_seeds(seeds: core::ops::Range<u64>) -> Result<(), kontor_sim::SeedFailure
             trail: String::new(),
             trace: Rc::new(RefCell::new(TraceLog::new(2))),
             seed: sim.seed(),
+            whole: vec![0; 2],
         };
         let _ = &ctx.entropy;
         match sim.run(scenario(ctx, 80)) {
