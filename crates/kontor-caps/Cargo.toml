@@ -1,0 +1,15 @@
+[package]
+name = "kontor-caps"
+description = "Kontor capability traits: the only way code gets authority (D-66, D-109 to D-114)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-types = { path = "../kontor-types" }
+
+[lints]
+workspace = true

@@ -36,6 +36,7 @@ disallowed-methods = [
     { path = "std::fs::remove_dir_all", reason = "use a Dir capability" },
     { path = "std::fs::File::open", reason = "use a Dir or BlockStore capability" },
     { path = "std::fs::File::create", reason = "use a Dir or BlockStore capability" },
+    { path = "kontor_caps::Synced::after_durable_barrier", reason = "only BlockStore implementations may attest durability (D-4, D-72)", allow-invalid = true },
     { path = "std::collections::HashMap::new", reason = "RandomState draws ambient randomness; use BTreeMap or a keyed hasher" },
     { path = "std::collections::HashMap::with_capacity", reason = "RandomState draws ambient randomness; use BTreeMap or a keyed hasher" },
     { path = "std::collections::HashSet::new", reason = "RandomState draws ambient randomness; use BTreeSet or a keyed hasher" },

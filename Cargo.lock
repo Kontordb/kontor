@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "kontor-caps"
+version = "0.0.0"
+dependencies = [
+ "kontor-types",
+]
+
+[[package]]
 name = "kontor-types"
 version = "0.0.0"
 

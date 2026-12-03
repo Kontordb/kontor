@@ -181,6 +181,40 @@ impl Bytes {
     }
 }
 
+/// A keyspace's fixed page size (D-51, D-102): a power of two from 4 KiB
+/// to 64 KiB, chosen at keyspace creation. The default is 16 KiB.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PageSize(u32);
+
+impl PageSize {
+    /// The smallest page size, 4 KiB.
+    pub const MIN: Self = Self(4 * 1024);
+    /// The default page size, 16 KiB.
+    pub const DEFAULT: Self = Self(16 * 1024);
+    /// The largest page size, 64 KiB.
+    pub const MAX: Self = Self(64 * 1024);
+
+    /// The page size of this many bytes, if it is a power of two between
+    /// [`Self::MIN`] and [`Self::MAX`].
+    pub const fn from_bytes(bytes: u32) -> Option<Self> {
+        if bytes.is_power_of_two() && bytes >= Self::MIN.0 && bytes <= Self::MAX.0 {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+
+    /// The page size in bytes.
+    pub fn to_bytes(self) -> Bytes {
+        Bytes::from_u64(u64::from(self.0))
+    }
+
+    /// The page size in bytes as a `usize`, for buffer lengths.
+    pub fn to_usize(self) -> Result<usize, Overflow> {
+        usize::try_from(self.0).map_err(|_| Overflow)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +249,17 @@ mod tests {
     #[test]
     fn counters_order_numerically() {
         assert!(PageNo::from_u64(2) < PageNo::from_u64(10));
+    }
+
+    #[test]
+    fn page_sizes_are_powers_of_two_in_range() {
+        assert_eq!(PageSize::from_bytes(16 * 1024), Some(PageSize::DEFAULT));
+        assert_eq!(PageSize::from_bytes(4 * 1024), Some(PageSize::MIN));
+        assert_eq!(PageSize::from_bytes(64 * 1024), Some(PageSize::MAX));
+        assert_eq!(PageSize::from_bytes(2 * 1024), None);
+        assert_eq!(PageSize::from_bytes(128 * 1024), None);
+        assert_eq!(PageSize::from_bytes(12 * 1024), None);
+        assert_eq!(PageSize::DEFAULT.to_bytes(), Bytes::from_u64(16384));
     }
 
     #[test]
