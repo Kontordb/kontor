@@ -39,6 +39,10 @@ macro_rules! opaque_id {
             /// Length of the encoded identifier, in bytes.
             pub const LEN: usize = 16;
 
+            /// The all-zero identifier, reserved to mean "none" where a
+            /// format needs that (spec doc 14 §9).
+            pub const ZERO: Self = Self([0; 16]);
+
             /// The identifier with these bytes.
             pub const fn from_bytes(bytes: [u8; 16]) -> Self {
                 Self(bytes)
@@ -138,6 +142,83 @@ counter! {
     /// A key epoch. Epoch keys rotate daily and on membership changes
     /// (D-44).
     Epoch
+}
+
+opaque_id! {
+    /// An author: the key ID of a user or device that writes transactions
+    /// (spec doc 14 §9).
+    AuthorId
+}
+
+counter! {
+    /// An author's transaction sequence number (spec doc 14 §8).
+    Seq
+}
+
+counter! {
+    /// Log time: milliseconds since the Unix epoch, UTC (D-131, D-194).
+    /// Monotonic by construction along a log.
+    LogTime
+}
+
+counter! {
+    /// A position in a domain's control log (D-150, D-173).
+    ControlPos
+}
+
+/// A page's index within one transaction's log pages (spec doc 14 §9).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PageIndex(u32);
+
+impl PageIndex {
+    /// The first page.
+    pub const ZERO: Self = Self(0);
+
+    /// The index with this number.
+    pub const fn from_u32(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// The index's number.
+    pub const fn to_u32(self) -> u32 {
+        self.0
+    }
+
+    /// The next page's index.
+    pub const fn next(self) -> Result<Self, Overflow> {
+        match self.0.checked_add(1) {
+            Some(v) => Ok(Self(v)),
+            None => Err(Overflow),
+        }
+    }
+}
+
+/// A record's index within its transaction (spec doc 14 §3), which is
+/// also its leaf index in the transaction's commitment tree (§5).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct RecordIndex(u16);
+
+impl RecordIndex {
+    /// The first record.
+    pub const ZERO: Self = Self(0);
+
+    /// The index with this number.
+    pub const fn from_u16(index: u16) -> Self {
+        Self(index)
+    }
+
+    /// The index's number.
+    pub const fn to_u16(self) -> u16 {
+        self.0
+    }
+
+    /// The next record's index.
+    pub const fn next(self) -> Result<Self, Overflow> {
+        match self.0.checked_add(1) {
+            Some(v) => Ok(Self(v)),
+            None => Err(Overflow),
+        }
+    }
 }
 
 /// A size in bytes.

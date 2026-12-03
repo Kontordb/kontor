@@ -51,6 +51,7 @@ mod error;
 pub mod kem;
 mod keys;
 mod label;
+pub mod merkle;
 mod secret;
 pub mod sig;
 pub mod siv;
@@ -60,7 +61,10 @@ mod suite;
 mod kat;
 
 pub use error::CryptoError;
-pub use keys::{EntryKey, EpochKey, SivKey, StructureKey, SubjectSecret, commitment};
+pub use keys::{
+    Blind, BlindingKey, EntryKey, EpochKey, RekeySecret, SivKey, StructureKey, SubjectSecret,
+    WrapKey, Wrappable, commitment,
+};
 pub use label::{Label, SigContext};
 pub use secret::Secret32;
 pub use suite::{CipherSuite, DigestBytes, SuiteId, SuiteIdError, V1Aes, V1Chacha, V1Fips, hash};

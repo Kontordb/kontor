@@ -7,11 +7,11 @@
 )]
 
 use kontor_crypto::{
-    CipherSuite, CryptoError, EpochKey, SigContext, SubjectSecret, V1Aes, V1Chacha, V1Fips,
-    commitment, kem, sig, siv,
+    Blind, BlindingKey, CipherSuite, CryptoError, EntryKey, EpochKey, RekeySecret, SigContext,
+    SubjectSecret, V1Aes, V1Chacha, V1Fips, WrapKey, commitment, kem, sig, siv,
 };
 use kontor_sim::{SimEntropy, SimRng};
-use kontor_types::PartitionId;
+use kontor_types::{Epoch, PartitionId, Version};
 
 fn entropy(seed: u64) -> SimEntropy {
     SimEntropy::new(SimRng::from_seed(seed))
@@ -183,4 +183,63 @@ fn commitments_hide_and_bind() {
     assert_ne!(a, commitment::<V1Chacha>(b"row", &[2; 32]));
     assert_ne!(a, commitment::<V1Chacha>(b"rox", &[1; 32]));
     assert_eq!(commitment::<V1Fips>(b"row", &[1; 32]).len(), 48);
+}
+
+fn key_handling<S: CipherSuite>() {
+    let mut e = entropy(5);
+    let node = WrapKey::<S>::generate(&mut e).unwrap();
+    let subject = SubjectSecret::<S>::generate(&mut e).unwrap();
+    let wrapped = node.wrap(b"leaf 3", &subject).unwrap();
+    let back: SubjectSecret<S> = node.unwrap(b"leaf 3", &wrapped).unwrap();
+    assert!(back.ct_eq(&subject));
+    // The tree position is bound: unwrapping elsewhere fails.
+    assert!(matches!(
+        node.unwrap::<SubjectSecret<S>>(b"leaf 4", &wrapped),
+        Err(CryptoError::Decrypt)
+    ));
+    let other = WrapKey::<S>::generate(&mut e).unwrap();
+    assert!(
+        other
+            .unwrap::<SubjectSecret<S>>(b"leaf 3", &wrapped)
+            .is_err()
+    );
+
+    // Blinded identifiers differ by purpose and by key.
+    let b = BlindingKey::<S>::generate(&mut e).unwrap();
+    let row = b.blind(Blind::Row, b"k");
+    assert_eq!(row, b.blind(Blind::Row, b"k"));
+    assert_ne!(row, b.blind(Blind::Leaf, b"k"));
+    assert_ne!(row, b.blind(Blind::Subject, b"k"));
+    assert_ne!(row, b.blind(Blind::Tombstone, b"k"));
+    assert_ne!(
+        row,
+        BlindingKey::<S>::generate(&mut e)
+            .unwrap()
+            .blind(Blind::Row, b"k")
+    );
+
+    // Re-keying derives distinct keys per epoch; the secret is consumed.
+    let keys = RekeySecret::<S>::generate(&mut e)
+        .unwrap()
+        .derive(P1, &[Epoch::from_u64(1), Epoch::from_u64(2)]);
+    assert_eq!(keys.len(), 2);
+    let (_, n1, _) = &keys[0];
+    let (_, n2, _) = &keys[1];
+    assert!(!n1.ct_eq(n2));
+    let sealed = siv::seal(n1, b"ad", b"v").unwrap();
+    assert!(siv::open(n2, b"ad", &sealed).is_err());
+
+    // Merge blinds depend on the row and the end position (D-188).
+    let n: EntryKey<S> = EpochKey::<S>::generate(&mut e).unwrap().entry_key(P2);
+    let m = n.merge_blind(&[1; 32], Version::from_u64(9));
+    assert_eq!(m, n.merge_blind(&[1; 32], Version::from_u64(9)));
+    assert_ne!(m, n.merge_blind(&[1; 32], Version::from_u64(10)));
+    assert_ne!(m, n.merge_blind(&[2; 32], Version::from_u64(9)));
+}
+
+#[test]
+fn key_handling_all_suites() {
+    key_handling::<V1Chacha>();
+    key_handling::<V1Aes>();
+    key_handling::<V1Fips>();
 }

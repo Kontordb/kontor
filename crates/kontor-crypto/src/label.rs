@@ -26,11 +26,31 @@ pub enum Label {
     RekeyEntry,
     /// Re-keyed structure key (doc 14 §7).
     RekeyStructure,
+    /// Hash of a whole page: header, ciphertext, and tag (doc 10 §3).
+    PageHash,
+    /// Partition log hash chain (D-149).
+    LogChain,
+    /// Leaf identifier used for range conflicts and leaf lineage (D-156).
+    LeafId,
+    /// Interior node of a commitment Merkle tree (doc 14 §5).
+    MerkleNode,
+    /// Blinded row identifier in read and write sets (doc 04 §2).
+    BlindRow,
+    /// Blinded subject tag (doc 14 §4).
+    BlindSubject,
+    /// A shred's per-subject tombstone identifier (D-182).
+    BlindTombstone,
+    /// Hash of a signed author content statement (doc 14 §5).
+    Statement,
+    /// Hash of a log or rebuild manifest (doc 14 §9).
+    Manifest,
+    /// Control-log hash chain (D-150).
+    ControlChain,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 21] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -42,6 +62,16 @@ impl Label {
         Self::Sig,
         Self::RekeyEntry,
         Self::RekeyStructure,
+        Self::PageHash,
+        Self::LogChain,
+        Self::LeafId,
+        Self::MerkleNode,
+        Self::BlindRow,
+        Self::BlindSubject,
+        Self::BlindTombstone,
+        Self::Statement,
+        Self::Manifest,
+        Self::ControlChain,
     ];
 
     /// The label's registered string.
@@ -58,6 +88,16 @@ impl Label {
             Self::Sig => "kontor/v1/sig",
             Self::RekeyEntry => "kontor/v1/rekey-entry",
             Self::RekeyStructure => "kontor/v1/rekey-structure",
+            Self::PageHash => "kontor/v1/page-hash",
+            Self::LogChain => "kontor/v1/log-chain",
+            Self::LeafId => "kontor/v1/leaf-id",
+            Self::MerkleNode => "kontor/v1/merkle-node",
+            Self::BlindRow => "kontor/v1/blind-row",
+            Self::BlindSubject => "kontor/v1/blind-subject",
+            Self::BlindTombstone => "kontor/v1/blind-tombstone",
+            Self::Statement => "kontor/v1/statement",
+            Self::Manifest => "kontor/v1/manifest",
+            Self::ControlChain => "kontor/v1/control-chain",
         }
     }
 }
@@ -79,17 +119,26 @@ pub enum SigContext {
     Ir,
     /// An audit-log entry.
     Audit,
+    /// A rebuild manifest, signed by each cross-checking rebuilder (D-116).
+    Rebuild,
+    /// A re-certification record mapping old roots to new (D-120, D-143).
+    Recert,
+    /// A control-log entry (D-150).
+    Control,
 }
 
 impl SigContext {
     /// Every context, for registry checks.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Txn,
         Self::Submit,
         Self::Grant,
         Self::Root,
         Self::Ir,
         Self::Audit,
+        Self::Rebuild,
+        Self::Recert,
+        Self::Control,
     ];
 
     /// The context's registered string.
@@ -101,6 +150,9 @@ impl SigContext {
             Self::Root => "root",
             Self::Ir => "ir",
             Self::Audit => "audit",
+            Self::Rebuild => "rebuild",
+            Self::Recert => "recert",
+            Self::Control => "control",
         }
     }
 }
