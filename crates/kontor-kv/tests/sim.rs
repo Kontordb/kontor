@@ -703,6 +703,12 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 }
                 kv = Some(fresh);
             }
+            Err(KvError::DataLoss) if ctx.double_fault(&ctx.whole) => {
+                return Ok(format!(
+                    "{} crashes, then data loss reported after damage to both mirrors",
+                    ctx.crashes
+                ));
+            }
             Err(e) => return Err(format!("step {step}: {e:?}\n{log}")),
         }
     }
@@ -766,12 +772,13 @@ fn model_under_faults() {
 /// the faults a seed draws, so these guard less than they did; they stay
 /// cheap to run. 25: transient read faults on both mirrors made recovery
 /// void an acknowledged commit before the checkpoint check. 42: a repair
-/// lost in a crash. 27, 2260 and 1002716 (slot 0 damaged on both
-/// mirrors): double faults the engine must report.
+/// lost in a crash. 27, 2260, 1002716 (slot 0 damaged on both mirrors)
+/// and 2001752 (a page damaged on both while running): double faults the
+/// engine must report.
 /// 663: a transient false rollback, cleared by reopening.
 #[test]
 fn seeds_that_found_bugs() {
-    for seed in [25, 27, 42, 663, 2260, 1_002_716] {
+    for seed in [25, 27, 42, 663, 2260, 1_002_716, 2_001_752] {
         assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
     }
 }
