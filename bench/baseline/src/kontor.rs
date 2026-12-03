@@ -125,7 +125,7 @@ pub fn run(dir: &Path, mode: Mode, w: &Workload, mirrors: usize) -> Res<Measured
                 .completed()
                 .ok_or("engine did not finish")??;
             let pages: usize = disks.iter().map(SimDisk::len).sum();
-            m.bytes = (pages * 16384) as u64;
+            m.bytes = (pages * PAGE.to_usize().map_err(|_| "page size")?) as u64;
             Ok(m)
         }
     }
