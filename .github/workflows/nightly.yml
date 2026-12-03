@@ -1,4 +1,6 @@
-# Nightly checks (spec doc 13 §3): long simulation runs and long fuzzing.
+# Nightly checks (spec doc 13 §3): long simulation runs, long fuzzing, TLA+
+# model checking, and validation of simulator traces against the TLA+
+# commit model (spec doc 06 §4, D-37).
 # Miri runs on crates listed in UNSAFE.md; the only entry today is the
 # dylint library, tooling that is never shipped, so there is no Miri job.
 name: Nightly
@@ -52,3 +54,52 @@ jobs:
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
+
+  tla-models:
+    name: TLA+ model checking
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch TLC (pinned)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+      - run: tla/check-models.sh "$RUNNER_TEMP/tla2tools.jar"
+
+  traces:
+    name: simulator traces against the TLA+ commit model
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Fetch TLC (pinned)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+      - name: Record traces of 8 fresh seeds
+        env:
+          KONTOR_SIM_SEEDS: "8"
+          KONTOR_SIM_FROM: ${{ github.run_number }}000
+          KONTOR_SIM_TRACE_DIR: ${{ runner.temp }}/traces
+        run: cargo test --release --locked -p kontor-kv --test sim
+      - run: tla/check-traces.sh "$RUNNER_TEMP/tla2tools.jar" "$RUNNER_TEMP/traces"
+      - name: Keep failing traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-traces
+          path: ${{ runner.temp }}/traces/*/SimTrace.tla

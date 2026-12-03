@@ -56,6 +56,8 @@ pub(crate) struct Store<S: CipherSuite, B> {
     next_frame: u64,
     last: Vec<Option<SegmentPos>>,
     repairs: u64,
+    /// Repair copies appended since the last successful sync.
+    unsynced_repairs: bool,
 }
 
 fn chunk_room<D: DigestBytes>(page_len: usize) -> Result<usize, KvError> {
@@ -80,6 +82,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             next_frame: 0,
             last: alloc::vec![None; n],
             repairs: 0,
+            unsynced_repairs: false,
         })
     }
 
@@ -137,21 +140,33 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         let mut good: Option<Vec<u8>> = None;
         let mut bad = Vec::new();
         let mut io = None;
-        for (m, pos) in &copies {
-            let Some(store) = self.mirrors.get(*m) else {
-                continue;
-            };
-            let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
-            match store.read(*pos, &mut buf).await {
-                Ok(()) if page_hash::<S>(buf.as_bytes()) == *h => {
-                    if good.is_none() {
-                        good = Some(buf.as_bytes().to_vec());
+        // Read faults can be transient (a stale read, a flipped bit on the
+        // read path), so when every copy fails the copies are read again
+        // before the page is declared lost.
+        for _ in 0..READ_ATTEMPTS {
+            for (m, pos) in &copies {
+                let Some(store) = self.mirrors.get(*m) else {
+                    continue;
+                };
+                let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
+                match store.read(*pos, &mut buf).await {
+                    Ok(()) if page_hash::<S>(buf.as_bytes()) == *h => {
+                        if good.is_none() {
+                            good = Some(buf.as_bytes().to_vec());
+                        }
                     }
+                    Ok(()) | Err(IoError::OutOfRange) => {
+                        if !bad.contains(&(*m, *pos)) {
+                            bad.push((*m, *pos));
+                        }
+                    }
+                    Err(e) => io = Some(e),
                 }
-                Ok(()) | Err(IoError::OutOfRange) => bad.push((*m, *pos)),
-                Err(e) => io = Some(e),
+                if good.is_some() && bad.is_empty() {
+                    break;
+                }
             }
-            if good.is_some() && bad.is_empty() {
+            if good.is_some() {
                 break;
             }
         }
@@ -174,8 +189,22 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 *l = Some(new);
             }
             self.repairs = self.repairs.saturating_add(1);
+            self.unsynced_repairs = true;
         }
+        // A repair copy counts only once durable: until then a crash can
+        // lose it, and the next fault on the other mirror loses the page.
+        // Best effort: the read itself has succeeded, and a failed sync
+        // leaves the repair to the next one.
+        let _ = self.sync_repairs().await;
         Ok(bytes)
+    }
+
+    /// Makes repair and scrub copies durable, if any are pending.
+    pub(crate) async fn sync_repairs(&mut self) -> Result<(), KvError> {
+        if self.unsynced_repairs {
+            self.sync().await?;
+        }
+        Ok(())
     }
 
     /// Scrub: copies a page to every mirror without a valid copy of it.
@@ -207,6 +236,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 *l = Some(pos);
             }
             self.repairs = self.repairs.saturating_add(1);
+            self.unsynced_repairs = true;
         }
         Ok(())
     }
@@ -267,17 +297,85 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 return Err(KvError::Io(IoError::Device));
             }
         }
+        self.unsynced_repairs = false;
         Ok(())
     }
 
     /// Reads every mirror from the start and rebuilds the page index and
     /// the frame sequence.
+    ///
+    /// A gap in the sequence with later frames present means frames will be
+    /// voided, for good. A transient read fault (a stale read on one
+    /// mirror while the other has rotted) can fake such a gap, so before
+    /// trusting it the mirrors are read again, up to [`SCAN_PASSES`] times
+    /// in all, until a pass finds nothing new; every valid slot found in
+    /// any pass is kept. A slot really lost or torn stays lost.
     pub(crate) async fn scan(&mut self) -> Result<Scan, KvError> {
         let room = chunk_room::<S::Digest>(self.page_len)?;
-        let mut pages: BTreeMap<S::Digest, Vec<(usize, SegmentPos)>> = BTreeMap::new();
-        let mut parts: BTreeMap<u64, Parts> = BTreeMap::new();
-        // Each frame slot's bytes and the mirrors holding a valid copy.
-        let mut holders: BTreeMap<(u64, u16), (Vec<u8>, Vec<usize>)> = BTreeMap::new();
+        let mut found = Found::default();
+        let mut passes = 0u32;
+        let mut size = 0usize;
+        let (complete, max_id) = loop {
+            self.read_all(room, &mut found).await?;
+            passes = passes.saturating_add(1);
+            let (complete, end) = sequence(&found.parts);
+            let max_id = found.parts.keys().next_back().copied();
+            let gap = max_id.is_some_and(|m| m >= end);
+            let now = found.size();
+            let grew = passes == 1 || now > size;
+            size = now;
+            if !gap || !grew || passes >= SCAN_PASSES {
+                break (complete, max_id);
+            }
+        };
+        let mut complete = complete;
+        let mut frames = Vec::new();
+        let voids = void_markers(&complete);
+        let mut expect = 0u64;
+        loop {
+            if let Some(v) = voids.get(&expect).copied() {
+                expect = v;
+            }
+            let Some((kind, payload)) = complete.remove(&expect) else {
+                break;
+            };
+            frames.push(Frame {
+                id: expect,
+                kind,
+                payload,
+            });
+            expect = expect.checked_add(1).ok_or(KvError::TooLarge)?;
+        }
+        let discarded = complete.range(expect..).count();
+        self.pages = found.pages;
+        // Scrub: every frame slot recovery relies on gets a copy on each
+        // mirror that lost or rotted its own.
+        for (slot, have) in found.holders.range(..(expect, 0)).map(|(_, v)| v) {
+            for m in 0..self.mirrors.len() {
+                if !have.contains(&m) {
+                    let buf = self.buf(slot)?;
+                    if let Some(store) = self.mirrors.get(m) {
+                        let pos = store.append(&buf).await.map_err(KvError::Io)?;
+                        if let Some(l) = self.last.get_mut(m) {
+                            *l = Some(pos);
+                        }
+                        self.repairs = self.repairs.saturating_add(1);
+                        self.unsynced_repairs = true;
+                    }
+                }
+            }
+        }
+        self.next_frame = expect;
+        Ok(Scan {
+            frames,
+            discarded,
+            end: expect,
+            max_id,
+        })
+    }
+
+    /// One pass over every mirror, adding what it finds to `found`.
+    async fn read_all(&mut self, room: usize, found: &mut Found<S::Digest>) -> Result<(), KvError> {
         for (m, store) in self.mirrors.iter().enumerate() {
             let mut segment = 0u64;
             loop {
@@ -295,15 +393,20 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                     }
                     let b = buf.as_bytes();
                     if b.get(..4) == Some(&MAGIC[..]) {
-                        pages.entry(page_hash::<S>(b)).or_default().push((m, pos));
+                        let at = found.pages.entry(page_hash::<S>(b)).or_default();
+                        if !at.contains(&(m, pos)) {
+                            at.push((m, pos));
+                        }
                     } else if let Some((id, kind, part, total, chunk)) = parse_slot::<S>(b, room) {
-                        let h = holders
+                        let h = found
+                            .holders
                             .entry((id, part))
                             .or_insert_with(|| (b.to_vec(), Vec::new()));
                         if h.0 == b && !h.1.contains(&m) {
                             h.1.push(m);
                         }
-                        let e = parts
+                        let e = found
+                            .parts
                             .entry(id)
                             .or_insert_with(|| (kind, total, BTreeMap::new()));
                         if e.0 == kind && e.1 == total {
@@ -318,70 +421,86 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
                 segment = segment.checked_add(1).ok_or(KvError::TooLarge)?;
             }
         }
-        let max_id = parts.keys().next_back().copied();
-        let mut complete: BTreeMap<u64, (u8, Vec<u8>)> = BTreeMap::new();
-        for (id, (kind, total, chunks)) in parts {
-            if usize::from(total) == chunks.len() {
-                complete.insert(id, (kind, chunks.into_values().flatten().collect()));
-            }
-        }
-        // Void markers by the first id they discard; the latest wins.
-        let mut voids: BTreeMap<u64, u64> = BTreeMap::new();
-        for (id, (kind, payload)) in &complete {
-            if *kind == F_VOID
-                && let (Some(a), Some(b)) = (payload.get(..8), payload.get(8..16))
-                && let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(a), <[u8; 8]>::try_from(b))
-            {
-                let (first, last) = (u64::from_be_bytes(a), u64::from_be_bytes(b));
-                if first <= last && *id > last {
-                    let e = voids.entry(first).or_insert(*id);
-                    *e = (*e).max(*id);
-                }
-            }
-        }
-        let mut frames = Vec::new();
-        let mut expect = 0u64;
-        loop {
-            if let Some(v) = voids.get(&expect).copied() {
-                expect = v;
-            }
-            let Some((kind, payload)) = complete.remove(&expect) else {
-                break;
-            };
-            frames.push(Frame {
-                id: expect,
-                kind,
-                payload,
-            });
-            expect = expect.checked_add(1).ok_or(KvError::TooLarge)?;
-        }
-        let discarded = complete.range(expect..).count();
-        self.pages = pages;
-        // Scrub: every frame slot recovery relies on gets a copy on each
-        // mirror that lost or rotted its own.
-        for ((id, _), (slot, have)) in holders.range(..(expect, 0)) {
-            let _ = id;
-            for m in 0..self.mirrors.len() {
-                if !have.contains(&m) {
-                    let buf = self.buf(slot)?;
-                    if let Some(store) = self.mirrors.get(m) {
-                        let pos = store.append(&buf).await.map_err(KvError::Io)?;
-                        if let Some(l) = self.last.get_mut(m) {
-                            *l = Some(pos);
-                        }
-                        self.repairs = self.repairs.saturating_add(1);
-                    }
-                }
-            }
-        }
-        self.next_frame = expect;
-        Ok(Scan {
-            frames,
-            discarded,
-            end: expect,
-            max_id,
-        })
+        Ok(())
     }
+}
+
+/// Times the copies of a page are read before it is declared lost.
+const READ_ATTEMPTS: u32 = 3;
+
+/// Passes a scan makes at most when it finds a gap.
+const SCAN_PASSES: u32 = 3;
+
+/// What scan passes have found so far.
+struct Found<D> {
+    pages: BTreeMap<D, Vec<(usize, SegmentPos)>>,
+    parts: BTreeMap<u64, Parts>,
+    /// Each frame slot's bytes and the mirrors holding a valid copy.
+    holders: BTreeMap<(u64, u16), (Vec<u8>, Vec<usize>)>,
+}
+
+impl<D> Found<D> {
+    /// Valid copies found: page positions and frame slot holders.
+    fn size(&self) -> usize {
+        let pages: usize = self.pages.values().map(Vec::len).sum();
+        let slots: usize = self.holders.values().map(|(_, h)| h.len()).sum();
+        pages
+            .saturating_add(slots)
+            .saturating_add(self.holders.len())
+    }
+}
+
+impl<D> Default for Found<D> {
+    fn default() -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            holders: BTreeMap::new(),
+        }
+    }
+}
+
+/// Complete frames by id, and the id after the last frame in sequence.
+fn sequence(parts: &BTreeMap<u64, Parts>) -> (BTreeMap<u64, (u8, Vec<u8>)>, u64) {
+    let mut complete: BTreeMap<u64, (u8, Vec<u8>)> = BTreeMap::new();
+    for (id, (kind, total, chunks)) in parts {
+        if usize::from(*total) == chunks.len() {
+            complete.insert(*id, (*kind, chunks.values().flatten().copied().collect()));
+        }
+    }
+    let voids = void_markers(&complete);
+    let mut expect = 0u64;
+    loop {
+        if let Some(v) = voids.get(&expect).copied() {
+            expect = v;
+        }
+        if !complete.contains_key(&expect) {
+            break;
+        }
+        let Some(n) = expect.checked_add(1) else {
+            break;
+        };
+        expect = n;
+    }
+    (complete, expect)
+}
+
+/// Void markers by the first id they discard; the latest wins.
+fn void_markers(complete: &BTreeMap<u64, (u8, Vec<u8>)>) -> BTreeMap<u64, u64> {
+    let mut voids: BTreeMap<u64, u64> = BTreeMap::new();
+    for (id, (kind, payload)) in complete {
+        if *kind == F_VOID
+            && let (Some(a), Some(b)) = (payload.get(..8), payload.get(8..16))
+            && let (Ok(a), Ok(b)) = (<[u8; 8]>::try_from(a), <[u8; 8]>::try_from(b))
+        {
+            let (first, last) = (u64::from_be_bytes(a), u64::from_be_bytes(b));
+            if first <= last && *id > last {
+                let e = voids.entry(first).or_insert(*id);
+                *e = (*e).max(*id);
+            }
+        }
+    }
+    voids
 }
 
 type Slot = (u64, u8, u16, u16, Vec<u8>);

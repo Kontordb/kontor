@@ -12,7 +12,12 @@ to every mirror, and reads try each mirror in turn.
 
 - **Pages** are content-addressed by their page hash (doc 10). A read
   checks the hash. A copy that fails the check, or cannot be found, is
-  replaced by appending a good copy from another mirror.
+  replaced by appending a good copy from another mirror, and the repair
+  is synced: an unsynced repair lost in a crash would leave one copy, and
+  the next fault would lose the page. Read faults can be transient (a
+  stale read, a bit flipped on the read path), so when every copy fails,
+  the copies are read again, up to three times, before the page is
+  declared lost (`DataLoss`).
 - **Frames** hold engine metadata. A frame is a sequence of page-sized
   slots. Each slot is laid out as follows:
 
@@ -182,21 +187,36 @@ a committed re-key superseded are destroyed.
    hash, and collect the frame parts.
 2. **Sequence.** Walk the frames from id 0. Where a void marker's range
    starts, jump past it. Stop at the first missing or incomplete frame.
+   If frames exist past that point, they are about to be voided for good,
+   so the mirrors are read again (up to three passes, until a pass finds
+   nothing new) and every valid slot from any pass counts. A transient
+   read fault cannot fake the gap.
 3. **Keys.** Open the newest key-tree frame whose root custody still
    holds.
 4. **Replay.** Re-verify every frame, with the same checks as the commit
    path. Replay stops at the first frame that fails. That frame and
    everything after it are void: a void marker records the range, and
    later frames are numbered past every id seen, so ids are never reused.
+   The rollback check (step 7) runs first, before anything is written: a
+   recovery that falls short of the checkpoint must not void what it
+   could not read, which may be acknowledged commits.
 5. **Scrub.** Copy every frame slot in the sequence, and every page the
-   recovered state references, to each mirror lacking a valid copy.
-   Otherwise bit rot would accumulate across recoveries until both
+   recovered state references, to each mirror lacking a valid copy, then
+   sync. Otherwise bit rot would accumulate across recoveries until both
    copies were bad.
 6. **Read shreds.** Read the shred records, which needs keys, and clean
    up keys.
 7. **Rollback check.** If a checkpoint was given (control head and each
    partition's log head and chain hash), the recovered state must
-   contain it. Otherwise open fails with `Rollback` (D-125).
+   contain it. Otherwise open fails with `Rollback` (D-125). This runs
+   right after replay, before the void marker of step 4 or the scrub of
+   step 5 writes anything. Transient read faults on both mirrors can hide the
+   newest frames, so a caller should reopen a few times before treating
+   `Rollback` as an attack: reopening is safe because nothing was written.
+
+The commit protocol and recovery are modelled in `tla/SingleNodeCommit.tla`,
+and simulator traces of this code are validated against it
+(`tla/README.md`).
 
 ## Log time
 
@@ -206,7 +226,7 @@ apart are counted as disagreements.
 
 ## Proposals (not yet in the spec)
 
-These are recorded in the spec repo as proposals P-29 to P-36:
+These are recorded in the spec repo as proposals P-29 to P-37:
 
 | Proposal | Choice |
 |----------|--------|
@@ -217,4 +237,5 @@ These are recorded in the spec repo as proposals P-29 to P-36:
 | P-33 | Control-log entry set and encoding. |
 | P-34 | Log time as the median of wall clocks, made monotonic. |
 | P-35 | Tombstone ID input `tag ‖ generation`. |
-| P-36 | Recovery scrubs frames and referenced pages to every mirror. |
+| P-36 | Recovery scrubs frames and referenced pages to every mirror, and repairs are synced. |
+| P-37 | Before voiding frames or declaring data lost, recovery and reads re-read the mirrors to rule out transient read faults; the checkpoint is checked before recovery writes anything. |

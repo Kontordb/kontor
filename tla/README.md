@@ -1,0 +1,75 @@
+# TLA+ models (spec doc 13 W7, D-37)
+
+Model checking with TLC: every behaviour within small bounds is explored,
+so these are bounded checks, not proofs. Two things keep them honest:
+
+- **Rejected rules.** Each model also runs with an earlier or tempting
+  rule that the design rejects, and that run must fail the invariant the
+  rule change protects. A model that cannot fail checks nothing.
+- **Trace validation.** Runs of the real engine under the simulator are
+  checked against `SingleNodeCommit`, step by step, so the model and the
+  code cannot drift apart unnoticed.
+
+| Model | Config | Checks | Expected |
+|-------|--------|--------|----------|
+| `SingleNodeCommit.tla` | `MCSingleNodeCommit.cfg` | Frames over two mirrors, multi-slot, with crashes keeping any subset of unsynced slots, I/O errors (poisoning, failed opens retried), and bit rot or misdirected writes on one mirror. Acknowledged commits survive (`AckedApplied`); discarded writes never come back (`NoResurrection`); no frame mixes slots of two writes (`NoGarble`); each partition's log is gap-free (`Contiguous`). | Pass: 1.6 M distinct states |
+| | `MCSingleNodeCommit_reuse.cfg` | Same, numbering new frames from the end of the recovered sequence instead of writing a void marker past every id seen | Fails `NoGarble`: a partial frame left by a crash merges with a later write that reuses its id |
+| `PageVersioning.tla` | `MCPageVersioning.cfg` | Content-addressed pages, path copying, retained versions, re-keying, reclamation with tombstones (D-121), purge, rot and repair. Retained versions stay readable (`RetainedReadable`); purged pages stay gone (`PurgedStayGone`). | Pass: 7.6 M distinct states (about 8 minutes) |
+| | `MCPageVersioning_live.cfg` | Reclaiming any unreachable page while its keys are live | Fails `RetainedReadable`: a later write reproduces the reclaimed page, which is tombstoned |
+| | `MCPageVersioning_repair.cfg` | Repair copying a page whatever its tombstone | Fails `PurgedStayGone` |
+| `Rebuild.tla` | `MCRebuild.cfg` | Doc 14 rebuilds, cross-checked accept, shreds (copied from the spec repository, where it found D-192) | Pass |
+
+## Trace validation
+
+`crates/kontor-kv/tests/sim.rs` wraps each mirror's block store and records
+what the engine writes: each new frame (id, kind, slot count, and for a
+void marker the range it discards), each slot appended to each mirror,
+and each sync that succeeds on every mirror. The scenario adds
+acknowledged commits, failures that poison the engine, crashes, and the
+heads each recovery reaches.
+
+`SingleNodeCommitTrace.tla` replays a trace as steps of
+`SingleNodeCommit`. Each event must be reproduced exactly: a frame's id
+must be the spec's next id, a void marker's range must be the one the
+spec's scan computes, recovered heads must be the spec's. Only what the
+simulator cannot observe is left open: which unsynced slots reached the
+disk before a crash, and opens that fail and are retried.
+
+```
+KONTOR_SIM_SEEDS=8 KONTOR_SIM_TRACE_DIR=/tmp/traces \
+  cargo test --release -p kontor-kv --test sim
+tla/check-traces.sh tla2tools.jar /tmp/traces
+```
+
+A trace of 80 simulated steps (about 350 events, several crashes) checks
+in under a minute; TLC finds exactly one matching behaviour. A failing
+trace reports how many events matched before the first it could not.
+
+What it has caught so far:
+
+- **A deviation the simulation passed.** With the engine mutated to sync
+  only the first mirror, seeds 0 and 1 still passed the simulation (one
+  mirror sufficed under their faults), and trace validation rejected seed
+  0 at its fourth event, where the engine began a second frame before the
+  first was synced on both mirrors.
+- **Recorder and model gaps,** fixed: scrub copies after a crash
+  mistaken for frame writes, and scrub copies modelled as unsynced when
+  the engine syncs them.
+
+Frame-level traces also made the engine bugs below easy to diagnose (the
+simulation found them; the trace showed what the engine wrote):
+
+- Recovery voided an acknowledged commit when a transient read fault on
+  each mirror hid one of its pages in the same pass, because the void
+  marker was written before the checkpoint check. Now the checkpoint is
+  checked first, and page reads are retried before data is declared lost.
+- Read repairs were not synced, so a crash could undo one and leave a
+  single copy.
+
+## Running
+
+```
+tla/check-models.sh tla2tools.jar
+```
+
+The nightly workflow runs both scripts with TLC v1.8.0, pinned by its SHA-256.

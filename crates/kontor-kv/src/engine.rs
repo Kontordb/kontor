@@ -1533,6 +1533,12 @@ where
             applied = applied.saturating_add(1);
         }
         let discarded = total.saturating_sub(applied).saturating_add(scan.discarded);
+        // The checkpoint is checked before anything is written: a recovery
+        // that falls short of it must not void the frames it could not
+        // read, which may be acknowledged commits.
+        if let Some(cp) = checkpoint {
+            e.check_checkpoint(cp)?;
+        }
         if let Some(max) = scan.max_id.filter(|m| *m >= first) {
             // Frames from the first unusable one on are void: later frames
             // are numbered past every id seen, and a void marker records
@@ -1565,6 +1571,9 @@ where
                 Err(err) => return Err(err),
             }
         }
+        // Scrub copies count only once durable.
+        let r = e.store.sync_repairs().await;
+        e.poison(r)?;
         let ids: Vec<PartitionId> = e.parts.keys().copied().collect();
         for p in &ids {
             e.resolve_shreds(*p).await?;
@@ -1577,9 +1586,6 @@ where
             .map(|c| c.link.log_time)
             .max()
             .unwrap_or(LogTime::ZERO);
-        if let Some(cp) = checkpoint {
-            e.check_checkpoint(cp)?;
-        }
         Ok((e, Recovery { discarded, stopped }))
     }
 

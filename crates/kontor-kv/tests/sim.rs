@@ -4,7 +4,13 @@
 //! must survive every crash, and every read must match the model.
 //!
 //! `KONTOR_SIM_SEEDS=n` runs `n` seeds (default 12); the nightly run uses
-//! many more.
+//! many more. `KONTOR_SIM_FROM=s` starts at seed `s`.
+//!
+//! `KONTOR_SIM_TRACE_DIR=dir` also writes each seed's trace (frame slots
+//! written, syncs, acknowledged commits, failures, crashes, and recovered
+//! heads) to `dir/seed-<n>/SimTrace.tla`, for
+//! validation against `tla/SingleNodeCommit.tla` with
+//! `tla/check-traces.sh` (spec doc 06 §4, D-37).
 
 #![expect(
     clippy::unwrap_used,
@@ -16,12 +22,16 @@
 #![expect(
     clippy::disallowed_methods,
     clippy::print_stderr,
-    reason = "the seed range comes from the environment, and a run reports each seed's crash count"
+    reason = "the seed range and trace directory come from the environment, a run reports each seed's crash count, and traces are written to files"
 )]
 
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use core::cell::RefCell;
+
+use kontor_caps::{BlockReader, BlockStore, IoError, PageBuf, SegmentPos, Synced};
 
 use kontor_caps::Share as _;
 use kontor_crypto::{V1Chacha, sig};
@@ -29,13 +39,13 @@ use kontor_kv::control::{Mode, Role};
 use kontor_kv::keytree::Custody;
 use kontor_kv::{Engine, KvError, Op, Signer, Value};
 use kontor_sim::{
-    ClockFaults, DiskFaults, PerMillion, SimBlockStore, SimDisk, SimEntropy, SimRng, SimWallClock,
-    check_seeds,
+    ClockFaults, DiskFaults, FaultEvent, PerMillion, SimBlockStore, SimDisk, SimEntropy, SimRng,
+    SimWallClock, check_seeds,
 };
 use kontor_types::{DomainId, KeyspaceId, PageSize, PartitionId};
 
 type S = V1Chacha;
-type Kv = Engine<S, SimBlockStore, SimWallClock, SimEntropy>;
+type Kv = Engine<S, Traced, SimWallClock, SimEntropy>;
 
 const SIZE: PageSize = PageSize::MIN;
 
@@ -103,11 +113,250 @@ struct Ctx {
     signers: Vec<Signer<S>>,
     crashes: u32,
     trail: String,
+    trace: Rc<RefCell<TraceLog>>,
+    seed: u64,
+}
+
+/// Ends a seed whose recovery fell short after damage to both mirrors:
+/// beyond the fault model, and reported by the engine (as a rollback
+/// against the checkpoint) rather than hidden.
+const DOUBLE_FAULT: &str = "recovery fell short after damage to both mirrors";
+
+/// The trace for validation against `tla/SingleNodeCommitTrace.tla`,
+/// shared by the traced mirrors and the scenario.
+///
+/// The mirrors record what the engine writes: each frame slot it appends
+/// (decoded from the frame header, ENGINE.md) and each sync that succeeds
+/// on every mirror. The scenario adds acknowledged commits, failures that
+/// poison the engine, crashes, and the heads after recovery. Pages, and
+/// slots re-appended unchanged by a scrub, are not frame writes and are
+/// left out.
+#[derive(Default)]
+struct TraceLog {
+    events: Vec<String>,
+    /// Bytes last written to each frame slot `(id, part)`.
+    written: BTreeMap<(u64, u16), Vec<u8>>,
+    /// The frame being written, until a sync covers it.
+    open: Option<u64>,
+    /// Mirrors synced in the current round.
+    synced: usize,
+    mirrors: usize,
+    /// Partition ids and their names in the trace.
+    parts: Vec<([u8; 16], &'static str)>,
+}
+
+/// One trace event; unused fields stay zero or empty.
+#[derive(Default)]
+struct Ev {
+    e: &'static str,
+    p: &'static str,
+    pos: u64,
+    hp: u64,
+    hq: u64,
+    id: u64,
+    kind: &'static str,
+    parts: u64,
+    m: usize,
+    s: u64,
+    first: u64,
+    last: u64,
+}
+
+impl TraceLog {
+    fn new(mirrors: usize) -> Self {
+        Self {
+            mirrors,
+            ..Self::default()
+        }
+    }
+
+    /// Starts over, as setup does on fresh disks.
+    fn reset(&mut self) {
+        *self = Self::new(self.mirrors);
+    }
+
+    fn push(&mut self, ev: &Ev) {
+        self.events.push(format!(
+            "[e |-> \"{}\", p |-> \"{}\", pos |-> {}, hp |-> {}, hq |-> {}, id |-> {}, \
+             kind |-> \"{}\", parts |-> {}, m |-> \"m{}\", s |-> {}, first |-> {}, last |-> {}]",
+            ev.e,
+            ev.p,
+            ev.pos,
+            ev.hp,
+            ev.hq,
+            ev.id,
+            ev.kind,
+            ev.parts,
+            ev.m + 1,
+            ev.s,
+            ev.first,
+            ev.last
+        ));
+    }
+
+    fn event(&mut self, e: &'static str) {
+        if e == "crash" {
+            // The frame in flight is abandoned; whatever recovery appends
+            // next is a scrub copy or a new frame.
+            self.open = None;
+            self.synced = 0;
+        }
+        self.push(&Ev { e, ..Ev::default() });
+    }
+
+    fn name(&self, id: &[u8]) -> &'static str {
+        self.parts
+            .iter()
+            .find(|(b, _)| b.as_slice() == id)
+            .map_or("?", |(_, n)| *n)
+    }
+
+    /// A slot appended to mirror `m`. Frame slots start `KVFR`, version,
+    /// kind, id (8 bytes), part, parts (2 each), payload length (4).
+    fn append(&mut self, m: usize, b: &[u8]) {
+        if b.get(..4) != Some(b"KVFR") {
+            return;
+        }
+        let u =
+            |r: core::ops::Range<usize>| b[r].iter().fold(0u64, |a, x| (a << 8) | u64::from(*x));
+        let (kind, id, part, parts, len) = (b[5], u(6..14), u(14..16), u(16..18), u(18..22));
+        let part16 = u16::try_from(part).unwrap();
+        let payload = &b[22..22 + usize::try_from(len).unwrap()];
+        // A new frame starts with its first slot on the first mirror; a
+        // slot already written with these bytes is a scrub's copy.
+        let fresh = self.written.get(&(id, part16)).map(Vec::as_slice) != Some(b);
+        if part == 0 && m == 0 && fresh {
+            let (kind, p, first, last) = match kind {
+                2 => ("commit", self.name(&payload[..16]), 0, 0),
+                8 => {
+                    let v = |r: core::ops::Range<usize>| {
+                        payload[r]
+                            .iter()
+                            .fold(0u64, |a, x| (a << 8) | u64::from(*x))
+                    };
+                    ("void", "", v(0..8), v(8..16))
+                }
+                _ => ("other", "", 0, 0),
+            };
+            self.push(&Ev {
+                e: "begin",
+                p,
+                id,
+                kind,
+                parts,
+                first,
+                last,
+                ..Ev::default()
+            });
+            self.open = Some(id);
+        }
+        if self.open != Some(id) {
+            return; // scrub
+        }
+        self.written.insert((id, part16), b.to_vec());
+        self.push(&Ev {
+            e: "slot",
+            id,
+            m,
+            s: part + 1,
+            ..Ev::default()
+        });
+    }
+
+    /// A sync on mirror `m` returned `ok`. The engine syncs the mirrors in
+    /// order; the frame is durable once all of them succeed.
+    fn sync(&mut self, m: usize, ok: bool) {
+        if m == 0 {
+            self.synced = 0;
+        }
+        if ok {
+            self.synced += 1;
+            if self.synced == self.mirrors && self.open.is_some() {
+                self.open = None;
+                self.event("sync");
+            }
+        }
+    }
+
+    /// The trace as a TLA+ module.
+    fn module(&self) -> String {
+        format!(
+            "---- MODULE SimTrace ----\n\\* Generated by crates/kontor-kv/tests/sim.rs.\nTrace == <<\n{}\n>>\n====\n",
+            self.events.join(",\n")
+        )
+    }
+}
+
+/// A mirror that records frame writes in the trace.
+struct Traced {
+    inner: SimBlockStore,
+    mirror: usize,
+    log: Rc<RefCell<TraceLog>>,
+}
+
+impl BlockReader for Traced {
+    async fn read(&self, at: SegmentPos, buf: &mut PageBuf) -> Result<(), IoError> {
+        self.inner.read(at, buf).await
+    }
+}
+
+impl BlockStore for Traced {
+    async fn append(&self, page: &PageBuf) -> Result<SegmentPos, IoError> {
+        let r = self.inner.append(page).await;
+        if r.is_ok() {
+            self.log.borrow_mut().append(self.mirror, page.as_bytes());
+        }
+        r
+    }
+
+    async fn sync(&self) -> Result<Synced, IoError> {
+        let r = self.inner.sync().await;
+        self.log.borrow_mut().sync(self.mirror, r.is_ok());
+        r
+    }
+}
+
+/// Records the heads an open recovered.
+fn recovered(ctx: &Ctx, kv: &Kv, p: PartitionId, q: PartitionId) {
+    ctx.trace.borrow_mut().push(&Ev {
+        e: "recover",
+        hp: kv.head(p).unwrap().to_u64(),
+        hq: kv.head(q).unwrap().to_u64(),
+        ..Ev::default()
+    });
 }
 
 impl Ctx {
-    fn stores(&self) -> Vec<SimBlockStore> {
-        self.disks.iter().map(SimDisk::store).collect()
+    /// Faults recorded so far on each disk.
+    fn fault_counts(&self) -> Vec<usize> {
+        self.disks.iter().map(|d| d.faults().len()).collect()
+    }
+
+    /// Whether every mirror has had a copy damaged (bit rot or a
+    /// misdirected write) since `since`. Two mirrors survive one damaged
+    /// copy of each page; damage to both in one window is beyond the fault
+    /// model, and the engine must report it as data loss, not hide it.
+    fn double_fault(&self, since: &[usize]) -> bool {
+        self.disks.iter().zip(since).all(|(d, n)| {
+            d.faults().iter().skip(*n).any(|f| {
+                matches!(
+                    f,
+                    FaultEvent::BitRot { .. } | FaultEvent::Misdirected { .. }
+                )
+            })
+        })
+    }
+
+    fn stores(&self) -> Vec<Traced> {
+        self.disks
+            .iter()
+            .enumerate()
+            .map(|(mirror, d)| Traced {
+                inner: d.store(),
+                mirror,
+                log: Rc::clone(&self.trace),
+            })
+            .collect()
     }
 
     fn clocks(&self) -> Vec<SimWallClock> {
@@ -135,11 +384,12 @@ impl Ctx {
                 *last = Some(kv.checkpoint());
             }
         }
+        let window = self.fault_counts();
         for d in &self.disks {
             d.crash();
         }
         self.crashes += 1;
-        for _ in 0..20 {
+        for attempt in 0..20 {
             let e = self.fork_entropy();
             match Kv::open(
                 self.stores(),
@@ -163,6 +413,13 @@ impl Ctx {
                     return Ok(kv);
                 }
                 Err(KvError::Io(_)) => {}
+                // Transient read faults on both mirrors can hide the newest
+                // frame; open writes nothing before it reports a rollback,
+                // so reopening is safe. A rollback that persists is real.
+                Err(KvError::Rollback) if attempt < 4 => {}
+                Err(KvError::Rollback) if self.double_fault(&window) => {
+                    return Err(DOUBLE_FAULT.into());
+                }
                 Err(e) => {
                     let mut detail = String::new();
                     for _ in 0..20 {
@@ -271,6 +528,7 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
             }
             // Setup hit an I/O error: start over on fresh disks.
             Err(KvError::Io(_) | KvError::Poisoned) => {
+                ctx.trace.borrow_mut().reset();
                 for d in &mut ctx.disks {
                     *d = SimDisk::new(SIZE, 64, FAULTS, ctx.rng.fork());
                 }
@@ -281,13 +539,20 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
     }
     let (kv, p, q) = kv.ok_or("setup kept failing")?;
     let mut kv = Some(kv);
+    let name = |part: PartitionId| if part == p { "p" } else { "q" };
+    ctx.trace.borrow_mut().parts = vec![(p.to_bytes(), "p"), (q.to_bytes(), "q")];
     let mut model = Model::default();
     let mut last = None;
     let mut log = String::new();
     for step in 0..steps {
         let mut engine = match kv.take() {
             Some(k) => k,
-            None => ctx.crash(None, &mut last).await?,
+            None => {
+                ctx.trace.borrow_mut().event("crash");
+                let k = ctx.crash(None, &mut last).await?;
+                recovered(&ctx, &k, p, q);
+                k
+            }
         };
         let roll = ctx.rng.below(100);
         let key = vec![b'k', u8::try_from(ctx.rng.below(12)).unwrap()];
@@ -373,6 +638,14 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
         .await;
         match r {
             Ok(Some(c)) => {
+                let part = if matches!(c, Change::Add(..)) { q } else { p };
+                let pos = engine.head(part).unwrap().to_u64();
+                ctx.trace.borrow_mut().push(&Ev {
+                    e: "ack",
+                    p: name(part),
+                    pos,
+                    ..Ev::default()
+                });
                 model.apply(&c);
                 last = Some(engine.checkpoint());
                 kv = Some(engine);
@@ -388,8 +661,14 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 // Crash. A commit in flight may or may not be durable.
                 let heads = (engine.head(p).unwrap(), engine.head(q).unwrap());
                 let inflight = inflight.take();
+                let window = ctx.fault_counts();
                 log.push_str(&format!("step {step}: crash (in flight: {inflight:?})\n"));
+                if engine.poisoned() {
+                    ctx.trace.borrow_mut().event("fail");
+                }
+                ctx.trace.borrow_mut().event("crash");
                 let mut fresh = ctx.crash(Some(engine), &mut last).await?;
+                recovered(&ctx, &fresh, p, q);
                 let after = (fresh.head(p).unwrap(), fresh.head(q).unwrap());
                 if let Some((c, part)) = inflight {
                     let before = if part == p { heads.0 } else { heads.1 };
@@ -404,6 +683,12 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 match check(&mut fresh, p, q, &model).await {
                     Ok(()) => {}
                     Err(KvError::Io(_)) => {}
+                    Err(KvError::DataLoss) if ctx.double_fault(&window) => {
+                        return Ok(format!(
+                            "{} crashes, then data loss reported after damage to both mirrors",
+                            ctx.crashes
+                        ));
+                    }
                     Err(e) => return Err(format!("step {step}: after recovery: {e:?}\n{log}")),
                 }
                 kv = Some(fresh);
@@ -411,11 +696,25 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
             Err(e) => return Err(format!("step {step}: {e:?}\n{log}")),
         }
     }
+    ctx.trace.borrow_mut().event("crash");
     let mut kv = ctx.crash(kv, &mut last).await?;
+    recovered(&ctx, &kv, p, q);
     for _ in 0..5 {
         match check(&mut kv, p, q, &model).await {
-            Ok(()) => return Ok(format!("{} crashes", ctx.crashes)),
-            Err(KvError::Io(_) | KvError::Poisoned) => kv = ctx.crash(Some(kv), &mut last).await?,
+            Ok(()) => {
+                if let Ok(dir) = std::env::var("KONTOR_SIM_TRACE_DIR") {
+                    let dir = std::path::Path::new(&dir).join(format!("seed-{}", ctx.seed));
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    std::fs::write(dir.join("SimTrace.tla"), ctx.trace.borrow().module())
+                        .map_err(|e| e.to_string())?;
+                }
+                return Ok(format!("{} crashes", ctx.crashes));
+            }
+            Err(KvError::Io(_) | KvError::Poisoned) => {
+                ctx.trace.borrow_mut().event("crash");
+                kv = ctx.crash(Some(kv), &mut last).await?;
+                recovered(&ctx, &kv, p, q);
+            }
             Err(e) => return Err(format!("final check: {e:?}\n{log}")),
         }
     }
@@ -450,7 +749,24 @@ fn model_under_faults() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let r = check_seeds(from..from + seeds(), |sim| {
+    assert_eq!(run_seeds(from..from + seeds()), Ok(()));
+}
+
+/// Seeds that found engine or harness bugs. Changes to the engine change
+/// the faults a seed draws, so these guard less than they did; they stay
+/// cheap to run. 25: transient read faults on both mirrors made recovery
+/// void an acknowledged commit before the checkpoint check. 42: a repair
+/// lost in a crash. 27 and 2260: double faults the engine must report.
+/// 663: a transient false rollback, cleared by reopening.
+#[test]
+fn seeds_that_found_bugs() {
+    for seed in [25, 27, 42, 663, 2260] {
+        assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
+    }
+}
+
+fn run_seeds(seeds: core::ops::Range<u64>) -> Result<(), kontor_sim::SeedFailure> {
+    check_seeds(seeds, |sim| {
         let disks = (0..2).map(|_| sim.disk(SIZE, 64, FAULTS)).collect();
         let mut rng = SimRng::from_seed(sim.seed() ^ 0x5eed);
         let clocks = (0..3)
@@ -469,6 +785,8 @@ fn model_under_faults() {
             signers,
             crashes: 0,
             trail: String::new(),
+            trace: Rc::new(RefCell::new(TraceLog::new(2))),
+            seed: sim.seed(),
         };
         let _ = &ctx.entropy;
         match sim.run(scenario(ctx, 80)) {
@@ -477,11 +795,14 @@ fn model_under_faults() {
                     std::eprintln!("seed {}: {summary}", sim.seed());
                     Ok(())
                 }
+                Some(Err(e)) if e == DOUBLE_FAULT => {
+                    std::eprintln!("seed {}: {e}", sim.seed());
+                    Ok(())
+                }
                 Some(Err(e)) => Err(e),
                 None => Err("simulation did not finish".into()),
             },
             Err(e) => Err(format!("{e:?}")),
         }
-    });
-    assert_eq!(r, Ok(()));
+    })
 }
