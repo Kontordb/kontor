@@ -1,0 +1,6 @@
+# Exact stable version (D-161). Bump it deliberately, in its own commit.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["thumbv7em-none-eabi", "wasm32-unknown-unknown"]

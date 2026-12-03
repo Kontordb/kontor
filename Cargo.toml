@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/Kontordb/kontor"
+publish = false
+
+# Defended Rust lint baseline (spec doc 08 §7). Every member crate must
+# inherit it with `[lints] workspace = true`; `cargo xtask lints-check`
+# enforces that.
+[workspace.lints.rust]
+# Exceptions are listed in UNSAFE.md and checked by `cargo xtask unsafe-check`.
+unsafe_code = "deny"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# No hidden panics (D-70). Allowed in tests by clippy.toml (D-76).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+# Justified unsafe only (D-68).
+undocumented_unsafe_blocks = "deny"
+# No ambient authority (D-66).
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
+mem_forget = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+std_instead_of_core = "deny"
+std_instead_of_alloc = "deny"
+# Strongly intentional code: every lint exception states why.
+allow_attributes_without_reason = "deny"
+
+[profile.release]
+# A bug must not unwind into a half-updated state (D-70).
+panic = "abort"

@@ -1,0 +1,90 @@
+//! `lints-check`: every package in the workspace inherits the Defended Rust
+//! lint baseline (doc 08 §7) and does not override it.
+
+use crate::host::SourceFile;
+
+/// Returns one message per violation, empty if every manifest complies.
+pub fn check(manifests: &[SourceFile]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for manifest in manifests {
+        if !is_package(&manifest.contents) {
+            continue;
+        }
+        let mut in_lints = false;
+        let mut inherits = false;
+        for line in manifest.contents.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_lints = line == "[lints]";
+                if line.starts_with("[lints.") {
+                    violations.push(format!(
+                        "{}: `{line}` overrides the workspace lints; change \
+                         [workspace.lints] in the root Cargo.toml instead",
+                        manifest.path
+                    ));
+                }
+            } else if in_lints && is_workspace_true(line) {
+                inherits = true;
+            }
+        }
+        if !inherits {
+            violations.push(format!(
+                "{}: missing `[lints] workspace = true`",
+                manifest.path
+            ));
+        }
+    }
+    violations
+}
+
+fn is_package(manifest: &str) -> bool {
+    manifest.lines().any(|line| line.trim() == "[package]")
+}
+
+fn is_workspace_true(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "workspace=true"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(contents: &str) -> SourceFile {
+        SourceFile {
+            path: "crates/x/Cargo.toml".into(),
+            contents: contents.into(),
+        }
+    }
+
+    #[test]
+    fn inheriting_package_passes() {
+        let m = manifest("[package]\nname = \"x\"\n\n[lints]\nworkspace = true\n");
+        assert!(check(&[m]).is_empty());
+    }
+
+    #[test]
+    fn workspace_root_is_skipped() {
+        let m = manifest("[workspace]\nmembers = []\n");
+        assert!(check(&[m]).is_empty());
+    }
+
+    #[test]
+    fn missing_lints_fails() {
+        let m = manifest("[package]\nname = \"x\"\n");
+        assert_eq!(check(&[m]).len(), 1);
+    }
+
+    #[test]
+    fn workspace_true_elsewhere_does_not_count() {
+        let m = manifest("[package]\nname = \"x\"\n[dependencies]\nworkspace = true\n");
+        assert_eq!(check(&[m]).len(), 1);
+    }
+
+    #[test]
+    fn override_fails() {
+        let m = manifest(
+            "[package]\nname = \"x\"\n[lints]\nworkspace = true\n[lints.rust]\nunsafe_code = \"allow\"\n",
+        );
+        assert_eq!(check(&[m]).len(), 1);
+    }
+}

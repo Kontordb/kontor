@@ -1,0 +1,38 @@
+# Kontor
+
+The next-generation database: clients hold the keys and run the queries;
+storage nodes store, order, replicate, and verify encrypted data they cannot
+read, and stay correct even when some of them are malicious.
+
+This repository is the code. The specification lives in
+[Kontordb/spec](https://github.com/Kontordb/spec); commits reference its
+decision IDs (`D-n`).
+
+Status: milestone **M0** (foundations, internal), following
+[spec doc 13](https://github.com/Kontordb/spec/blob/master/docs/13-m0-plan.md).
+Nothing here is usable yet.
+
+## Defended Rust
+
+All code follows the Defended Rust discipline
+([spec doc 08](https://github.com/Kontordb/spec/blob/master/docs/08-defended-rust.md)):
+no ambient authority, `no_std` engine crates, justified `unsafe` only,
+vetted dependencies, and no hidden panics. The lint baseline is
+`[workspace.lints]` in `Cargo.toml` plus `clippy.toml`; every crate inherits
+it.
+
+## Checks
+
+```
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+cargo xtask lints-check
+```
+
+The toolchain is pinned in `rust-toolchain.toml` (D-161).
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option (D-41).

@@ -1,0 +1,51 @@
+# Defended Rust (spec doc 08). Lint levels live in Cargo.toml
+# [workspace.lints]; this file configures them.
+
+# Test code may panic: a panic is a test failure (D-76).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+# No ambient authority (D-66, doc 08 §2). Only the modules that implement
+# capabilities may use these, each with a reasoned `#[expect]`.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "use the MonotonicClock capability" },
+    { path = "std::time::SystemTime::now", reason = "use the WallClock capability" },
+    { path = "std::thread::spawn", reason = "use the Spawner capability" },
+    { path = "std::thread::Builder::spawn", reason = "use the Spawner capability" },
+    { path = "std::env::var", reason = "configuration is passed in explicitly" },
+    { path = "std::env::var_os", reason = "configuration is passed in explicitly" },
+    { path = "std::env::vars", reason = "configuration is passed in explicitly" },
+    { path = "std::env::vars_os", reason = "configuration is passed in explicitly" },
+    { path = "std::env::args", reason = "arguments are parsed at the composition root" },
+    { path = "std::env::args_os", reason = "arguments are parsed at the composition root" },
+    { path = "std::env::set_var", reason = "no global mutable state" },
+    { path = "std::env::remove_var", reason = "no global mutable state" },
+    { path = "std::env::current_dir", reason = "use a Dir capability" },
+    { path = "std::env::set_current_dir", reason = "no global mutable state" },
+    { path = "std::env::temp_dir", reason = "use a Dir capability" },
+    { path = "std::process::exit", reason = "return an error to the composition root" },
+    { path = "std::process::abort", reason = "return an error to the composition root" },
+    { path = "std::fs::read", reason = "use a Dir or BlockStore capability" },
+    { path = "std::fs::read_to_string", reason = "use a Dir or BlockStore capability" },
+    { path = "std::fs::read_dir", reason = "use a Dir capability" },
+    { path = "std::fs::write", reason = "use a Dir or BlockStore capability" },
+    { path = "std::fs::create_dir", reason = "use a Dir capability" },
+    { path = "std::fs::create_dir_all", reason = "use a Dir capability" },
+    { path = "std::fs::remove_file", reason = "use a Dir capability" },
+    { path = "std::fs::remove_dir_all", reason = "use a Dir capability" },
+    { path = "std::fs::File::open", reason = "use a Dir or BlockStore capability" },
+    { path = "std::fs::File::create", reason = "use a Dir or BlockStore capability" },
+    { path = "std::collections::HashMap::new", reason = "RandomState draws ambient randomness; use BTreeMap or a keyed hasher" },
+    { path = "std::collections::HashMap::with_capacity", reason = "RandomState draws ambient randomness; use BTreeMap or a keyed hasher" },
+    { path = "std::collections::HashSet::new", reason = "RandomState draws ambient randomness; use BTreeSet or a keyed hasher" },
+    { path = "std::collections::HashSet::with_capacity", reason = "RandomState draws ambient randomness; use BTreeSet or a keyed hasher" },
+]
+disallowed-types = [
+    { path = "std::process::Command", reason = "processes are spawned only at the composition root" },
+    { path = "std::net::TcpStream", reason = "use the PeerLink capability" },
+    { path = "std::net::TcpListener", reason = "use the PeerLink capability" },
+    { path = "std::net::UdpSocket", reason = "use the PeerLink capability" },
+    { path = "std::collections::hash_map::RandomState", reason = "ambient randomness; seed a keyed hasher from Entropy" },
+    { path = "std::fs::OpenOptions", reason = "use a Dir or BlockStore capability" },
+]
