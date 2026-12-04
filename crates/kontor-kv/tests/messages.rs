@@ -10,7 +10,7 @@
 extern crate alloc;
 
 use alloc::rc::Rc;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 use kontor_caps::{BlockReader as _, BlockStore as _, PageBuf, SegmentPos, Share as _};
 use kontor_client::keytree::Custody;
@@ -41,6 +41,26 @@ struct Wire {
     /// Acknowledge everything, but pass on nothing that changes the log.
     lying: Rc<Cell<bool>>,
     link: SimLink,
+    /// Every request sent.
+    sent: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// Damages this many answers in a million.
+    mangle: Rc<Cell<u64>>,
+    rng: Rc<RefCell<SimRng>>,
+}
+
+/// Flips a bit, cuts the end off, or adds to it.
+fn mangle(rng: &mut SimRng, b: &mut Vec<u8>) {
+    match rng.below(4) {
+        0 => b.truncate(rng.index(b.len().max(1))),
+        1 => b.push(rng.below(256).try_into().unwrap()),
+        _ if b.is_empty() => {}
+        _ => {
+            // Half the time near the start, where the structure is.
+            let end = if rng.below(2) == 0 { 64 } else { b.len() };
+            let i = rng.index(b.len().min(end));
+            *b.get_mut(i).unwrap() ^= 1 << rng.below(8);
+        }
+    }
 }
 
 impl Wire {
@@ -49,20 +69,34 @@ impl Wire {
             node: Rc::clone(&self.node),
             lying: Rc::clone(&self.lying),
             link: self.link.share(),
+            sent: Rc::clone(&self.sent),
+            mangle: Rc::clone(&self.mangle),
+            rng: Rc::clone(&self.rng),
+        }
+    }
+}
+
+impl Wire {
+    fn damage(&self, answer: &mut Vec<u8>) {
+        let mut rng = self.rng.borrow_mut();
+        if rng.below(1_000_000) < self.mangle.get() {
+            mangle(&mut rng, answer);
         }
     }
 }
 
 impl Transport for Wire {
     async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
+        self.sent.borrow_mut().push(request.to_vec());
         // Requests 4 to 9 write.
         if self.lying.get() && (4..=9).contains(request.first().unwrap()) {
             return Ok(vec![0]);
         }
         self.link.trip().await.map_err(KvError::Io)?;
         let mut node = self.node.take().unwrap();
-        let answer = serve::<S, _>(&mut node, request).await;
+        let mut answer = serve::<S, _>(&mut node, request).await;
         self.node.set(Some(node));
+        self.damage(&mut answer);
         self.link.trip().await.map_err(KvError::Io)?;
         Ok(answer)
     }
@@ -97,6 +131,9 @@ impl World {
                 node: Rc::new(Cell::new(Some(Node::new(store, vec![clock.share()])))),
                 lying: Rc::default(),
                 link: sim.link(net),
+                sent: Rc::default(),
+                mangle: Rc::default(),
+                rng: Rc::new(RefCell::new(SimRng::from_seed(sim.seed()))),
             },
             disk,
             clock,
@@ -365,6 +402,55 @@ fn a_breaking_network_loses_and_repeats_nothing() {
             let mut c = w.open().await.unwrap();
             let want = Ok(Some(Value::Counter(15)));
             assert_eq!(c.get(p, b"n", None).await, want);
+        });
+    }
+}
+
+/// Requests and answers damaged at random: neither side panics, the node's
+/// log stays whole, and the client never reads a wrong value.
+#[test]
+fn damaged_messages_do_no_harm() {
+    for seed in 0..12 {
+        run(seed, |mut w| async move {
+            let mut c = w.create().await;
+            let both = [&w.alice, &w.bob];
+            let p = c
+                .create_partition(&w.alice, KS, Mode::Serializable, both)
+                .await
+                .unwrap();
+            for v in [b"1", b"2"] {
+                let mut t = c.begin(p).unwrap();
+                t.put(b"a", v);
+                c.commit(t, &w.dave).await.unwrap();
+                c.rekey(p, &w.alice, both, &both).await.unwrap();
+            }
+            let want = Ok(Some(Value::Bytes(b"2".to_vec())));
+
+            let sent = w.wire.sent.take();
+            let mut node = w.wire.node.take().unwrap();
+            for r in &sent {
+                for _ in 0..4 {
+                    let mut r = r.clone();
+                    mangle(&mut w.wire.rng.borrow_mut(), &mut r);
+                    serve::<S, _>(&mut node, &r).await;
+                }
+            }
+            w.wire.node.set(Some(node));
+            assert_eq!(c.get(p, b"a", None).await, want);
+
+            w.wire.mangle.set(100_000);
+            for _ in 0..20 {
+                if let Ok(mut c) = w.open().await {
+                    let got = c.get(p, b"a", None).await;
+                    assert!(got.is_err() || got == want, "{got:?}");
+                }
+                w.entropy
+                    .push(SimEntropy::new(w.wire.rng.borrow_mut().fork()));
+            }
+            w.wire.mangle.set(0);
+            w.wire.node.set(Some(w.restarted().await));
+            let mut c = w.open().await.unwrap();
+            assert_eq!(c.get(p, b"a", None).await, want);
         });
     }
 }

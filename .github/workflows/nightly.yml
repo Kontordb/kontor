@@ -48,6 +48,8 @@ jobs:
           tool: cargo-fuzz
       - name: Fuzz the page decoders for 30 minutes
         run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml) fuzz run decode -- -max_total_time=1800
+      - name: Fuzz the message decoders for 15 minutes
+        run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml) fuzz run wire -- -max_total_time=900
       - name: Keep crashing inputs
         if: failure()
         uses: actions/upload-artifact@v4
