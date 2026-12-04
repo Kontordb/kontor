@@ -97,7 +97,7 @@ re-key whose old keys are already destroyed.
 | 2 commit | Partition, log link, signed log manifest, then the log pages (count, then each page with its trailing zeros trimmed) |
 | 3 accept | Partition, rebuild manifest, two rebuild signatures |
 | 4 key tree | The wrapped key-deletion tree, by version (client's mirrors only) |
-| 5 rewrite | Partition, new log link, new signed manifest (re-key) |
+| 5 rewrite | As a commit, under a re-key's new keys and manifest |
 | 6 recert | Partition, signed re-certification, new rebuild manifest, two signatures |
 | 7 tombstone | Page hashes reclaimed (D-121) |
 | 8 void | First and last frame ids that recovery discarded |

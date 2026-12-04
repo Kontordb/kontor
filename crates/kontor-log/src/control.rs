@@ -281,7 +281,8 @@ impl<S: CipherSuite> Entry<S> {
         })
     }
 
-    fn chain(&self) -> Result<S::Digest, KvError> {
+    /// The control chain hash after this entry.
+    pub fn chain(&self) -> Result<S::Digest, KvError> {
         Ok(hash::<S>(Label::ControlChain, &[&self.encode()?]))
     }
 }
@@ -446,9 +447,9 @@ impl<S: CipherSuite> Control<S> {
         })
     }
 
-    /// Checks and applies an entry: position, chain, monotonic log time,
-    /// and an admin signature valid at this point of the log.
-    pub fn apply(&mut self, e: &Entry<S>) -> Result<(), KvError> {
+    /// Whether `e` can be applied next: its place in the chain, its
+    /// signature, and what it does. Changes nothing.
+    pub fn check(&self, e: &Entry<S>) -> Result<(), KvError> {
         if e.pos != self.next || e.prev != self.head || e.log_time < self.log_time {
             return Err(KvError::Corrupt);
         }
@@ -465,6 +466,55 @@ impl<S: CipherSuite> Control<S> {
             return Err(KvError::Unauthorized);
         }
         key.verify(SigContext::Control, &m, &e.signature)?;
+        let ok = match &e.body {
+            Body::Genesis {
+                admins, threshold, ..
+            } => {
+                if *threshold == 0 || usize::from(*threshold) > admins.len() {
+                    return Err(KvError::Corrupt);
+                }
+                true
+            }
+            Body::Add { key, .. } => {
+                if self.principals.contains_key(&id_of(key)) {
+                    return Err(KvError::Exists);
+                }
+                true
+            }
+            Body::Revoke(id) => self.principals.contains_key(id),
+            Body::ShredGrant(id) => {
+                self.active(id, &[Role::Admin])
+                    .ok_or(KvError::Unauthorized)?;
+                true
+            }
+            Body::Partition {
+                partition,
+                page_size,
+                ..
+            } => {
+                kontor_page::entry::Limits::new(*page_size)?;
+                if self.partitions.contains_key(partition) {
+                    return Err(KvError::Exists);
+                }
+                true
+            }
+            Body::Rotate(p, epoch) => {
+                let c = self.partitions.get(p).ok_or(KvError::Missing)?;
+                if *epoch <= c.epoch {
+                    return Err(KvError::Corrupt);
+                }
+                true
+            }
+            Body::ShredComplete { partition, .. } => self.partitions.contains_key(partition),
+            Body::Heartbeat => true,
+        };
+        if ok { Ok(()) } else { Err(KvError::Missing) }
+    }
+
+    /// Checks and applies an entry: position, chain, monotonic log time,
+    /// and an admin signature valid at this point of the log.
+    pub fn apply(&mut self, e: &Entry<S>) -> Result<(), KvError> {
+        self.check(e)?;
         match &e.body {
             Body::Genesis {
                 domain,

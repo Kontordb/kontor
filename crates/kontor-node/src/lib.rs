@@ -13,18 +13,17 @@ use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, WallClock};
 use kontor_crypto::{CipherSuite, DigestBytes};
-use kontor_page::manifest::LogLink;
-use kontor_page::txn::BuiltTx;
+use kontor_page::manifest::{LogLink, SignedLogManifest};
 use kontor_types::{LogTime, PageSize, PartitionId};
 
 use kontor_log::KvError;
 use kontor_log::check::{PageSource, check_tx};
 use kontor_log::codec::Writer;
 use kontor_log::control::Entry as ControlEntry;
-use kontor_log::log::{Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, trimmed};
+use kontor_log::log::{Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, Rekeyed};
 use kontor_log::state::{Commit, LogState};
 use kontor_log::store::{
-    F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Scan, Store,
+    F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Frame, Scan, Store,
 };
 use kontor_log::verify::{AcceptFrame, Rewrites, verify_commit};
 
@@ -181,24 +180,37 @@ where
         })
     }
 
-    /// Switches a partition to its stored rewrites, once they are verified
-    /// and every page of the new tree is here.
-    async fn replay_recert(&mut self, payload: &[u8]) -> Result<Appended<S>, KvError> {
-        let r = self
-            .rewrites
-            .verify(&self.state, &mut self.store, payload)
-            .await?;
-        if !r
-            .root
-            .manifest()
-            .pages
-            .iter()
-            .all(|(_, h)| self.store.has_page(h))
-        {
-            return Err(KvError::Corrupt);
+    /// Checks a re-certification against the stored rewrites, and that every
+    /// page of the new tree is here.
+    fn check_recert(&self, payload: &[u8]) -> Result<Rekeyed<S>, KvError> {
+        let r = self.rewrites.verify(&self.state, payload)?;
+        let mut pages = r.root.manifest().pages.iter();
+        if pages.all(|(_, h)| self.store.has_page(h)) {
+            Ok(r)
+        } else {
+            Err(KvError::Corrupt)
         }
+    }
+
+    /// Switches a partition to its rewrites.
+    fn apply_recert(&mut self, r: Rekeyed<S>) -> Result<Appended<S>, KvError> {
         self.state.apply_rekey(r.clone())?;
+        self.rewrites.clear(&r.partition);
         Ok(Appended::Rekey(r))
+    }
+
+    /// Every page the current logs and trees refer to.
+    fn referenced(&self) -> BTreeSet<S::Digest> {
+        let mut pages = BTreeSet::new();
+        for part in self.state.parts.values() {
+            for c in &part.commits {
+                pages.extend(c.manifest.manifest().pages.iter().copied());
+            }
+            for a in &part.accepted {
+                pages.extend(a.manifest().pages.iter().map(|(_, h)| *h));
+            }
+        }
+        pages
     }
 
     fn replay_tombstone(&mut self, payload: &[u8]) -> Result<(), KvError> {
@@ -231,8 +243,18 @@ where
             }
             F_COMMIT => self.replay_commit(id, payload).await.map(Some),
             F_ACCEPT => self.replay_accept(payload, last).await.map(Some),
-            F_REWRITE => self.rewrites.stage(&self.state, payload).map(|()| None),
-            F_RECERT => self.replay_recert(payload).await.map(Some),
+            F_REWRITE => {
+                self.rewrites
+                    .stage(&self.state, payload, self.store.page_size())?;
+                for (h, offset, n) in CommitFrame::<S>::decode(payload)?.embedded() {
+                    self.store.embed(h, id, offset, n);
+                }
+                Ok(None)
+            }
+            F_RECERT => {
+                let r = self.check_recert(payload)?;
+                self.apply_recert(r).map(Some)
+            }
             F_TOMBSTONE => self.replay_tombstone(payload).map(|()| None),
             F_VOID => Ok(None),
             _ => Err(KvError::Corrupt),
@@ -248,28 +270,11 @@ where
         first: u64,
         max_id: Option<u64>,
     ) -> Result<(), KvError> {
-        self.store.keep_embedding_frames();
         if let Some(max) = max_id.filter(|m| *m >= first) {
             let r = self.store.void(first, max).await;
             self.poison(r)?;
         }
-        let referenced: BTreeSet<S::Digest> = self
-            .state
-            .parts
-            .values()
-            .flat_map(|part| {
-                let log = part
-                    .commits
-                    .iter()
-                    .flat_map(|c| c.manifest.manifest().pages.iter().copied());
-                let tree = part
-                    .accepted
-                    .iter()
-                    .flat_map(|a| a.manifest().pages.iter().map(|(_, h)| *h));
-                log.chain(tree).collect::<Vec<_>>()
-            })
-            .collect();
-        for h in &referenced {
+        for h in &self.referenced() {
             match self.store.replicate(h).await {
                 Ok(()) | Err(KvError::DataLoss | KvError::Missing) => {}
                 Err(err) => return Err(err),
@@ -309,23 +314,31 @@ where
     }
 
     /// Appends a control entry durably, then applies it.
-    async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<Appended<S>, KvError> {
+    async fn append_control(
+        &mut self,
+        entry: ControlEntry<S>,
+    ) -> Result<Option<Appended<S>>, KvError> {
+        self.live()?;
+        self.state.control.check(&entry)?;
         let bytes = entry.encode()?;
         self.write_frame(F_CONTROL, &bytes).await?;
         self.state.apply_control(&entry)?;
-        Ok(Appended::Control(Box::new(entry)))
+        Ok(Some(Appended::Control(Box::new(entry))))
     }
 
     /// Orders a built transaction: the checks a storage node makes, then
     /// the durable append. Returns what it appended, for the client to
     /// follow.
-    async fn order(&mut self, built: BuiltTx<S>) -> Result<Appended<S>, KvError> {
+    async fn order(
+        &mut self,
+        signed: SignedLogManifest<S>,
+        pages: Vec<Vec<u8>>,
+    ) -> Result<Option<Appended<S>>, KvError> {
         self.live()?;
-        let submitter = built.manifest.submitter();
+        let submitter = signed.submitter();
         let key = self.state.control.writer(&submitter)?;
-        let manifest = built.manifest.verify(key)?;
+        let manifest = signed.verify(key)?;
         let p = manifest.manifest().location.partition;
-        let pages: Vec<Vec<u8>> = built.pages.into_iter().map(|(b, _)| b).collect();
         let checked = {
             let part = self.state.part(&p)?;
             check_tx(
@@ -346,24 +359,9 @@ where
             manifest: *manifest.hash(),
             prev: self.state.part(&p)?.chain_at(self.state.part(&p)?.head()),
         };
-        let mut frame = Writer::new();
-        frame
-            .put(&p.to_bytes())
-            .bytes32(&link.encode())?
-            .bytes32(&manifest.signed().encode()?)?
-            .len16(pages.len())?;
-        for page in &pages {
-            frame.bytes32(trimmed(page))?;
-        }
-        let frame = frame.finish();
-        let embedded: Vec<(S::Digest, usize, usize)> = manifest
-            .manifest()
-            .pages
-            .iter()
-            .copied()
-            .zip(CommitFrame::<S>::decode(&frame)?.pages)
-            .map(|(h, (offset, len))| (h, offset, len))
-            .collect();
+        let refs: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
+        let frame = CommitFrame::<S>::encode(p, &link, &manifest.signed().encode()?, &refs)?;
+        let embedded = CommitFrame::<S>::decode(&frame)?.embedded();
         let r = async {
             self.store
                 .put_frame_with_pages(F_COMMIT, &frame, &embedded)
@@ -378,11 +376,11 @@ where
         };
         self.state
             .apply_commit(p, commit.clone(), &checked.statement)?;
-        Ok(Appended::Commit {
+        Ok(Some(Appended::Commit {
             partition: p,
             commit,
             statement: Box::new(checked.statement),
-        })
+        }))
     }
 
     /// Checks two rebuilds of the same range by different members and
@@ -393,10 +391,13 @@ where
         p: PartitionId,
         a: Rebuilt<S>,
         b: Rebuilt<S>,
-    ) -> Result<Appended<S>, KvError> {
+    ) -> Result<Option<Appended<S>>, KvError> {
         self.live()?;
         if a.manifest != b.manifest {
             return Err(KvError::Mismatch);
+        }
+        if a.pages.len() != a.manifest.pages.len() {
+            return Err(KvError::Corrupt);
         }
         for ((n, bytes, h), (m, mh)) in a.pages.iter().zip(&a.manifest.pages) {
             if n != m || h != mh || kontor_page::page::page_hash::<S>(bytes) != *h {
@@ -424,47 +425,64 @@ where
         let accepted = Rc::new(accepted);
         let by = [a.signature.rebuilder, b.signature.rebuilder];
         self.state.apply_accept(p, Rc::clone(&accepted), by)?;
-        Ok(Appended::Accept(Acceptance {
+        Ok(Some(Appended::Accept(Acceptance {
             partition: p,
             root: accepted,
             by,
-        }))
+        })))
     }
 
     /// Stores a re-key's new pages and rewrite frames durably. They take
     /// effect only with the re-certification that follows.
     async fn put_rewrites(&mut self, pages: &[&[u8]], frames: &[Vec<u8>]) -> Result<(), KvError> {
+        self.live()?;
+        let mut checked = Rewrites::new();
+        for f in frames {
+            checked.stage(&self.state, f, self.store.page_size())?;
+        }
         let r = async {
             for bytes in pages {
                 self.store.put_page(bytes).await?;
             }
             for f in frames {
-                self.store.put_frame(F_REWRITE, f).await?;
+                let pages = CommitFrame::<S>::decode(f)?.embedded();
+                self.store
+                    .put_frame_with_pages(F_REWRITE, f, &pages)
+                    .await?;
             }
             self.store.sync().await
         }
         .await;
         self.poison(r)?;
-        for f in frames {
-            self.rewrites.stage(&self.state, f)?;
-        }
+        self.rewrites.append(checked);
         Ok(())
     }
 
     /// Switches a partition to the keys and pages of its staged rewrites.
-    async fn recertify(&mut self, frame: &[u8]) -> Result<Appended<S>, KvError> {
+    async fn recertify(&mut self, frame: &[u8]) -> Result<Option<Appended<S>>, KvError> {
+        self.live()?;
+        let r = self.check_recert(frame)?;
         self.write_frame(F_RECERT, frame).await?;
-        self.replay_recert(frame).await
+        self.apply_recert(r).map(Some)
     }
 
     /// Reclaims pages nothing refers to any more (D-121).
     async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {
+        self.live()?;
+        let used = self.referenced();
+        if dead.iter().any(|h| used.contains(h)) {
+            return Err(KvError::Unauthorized);
+        }
         let mut frame = Vec::new();
         for h in dead {
             frame.extend_from_slice(h.as_ref());
         }
         self.write_frame(F_TOMBSTONE, &frame).await?;
         self.replay_tombstone(&frame)
+    }
+
+    async fn frame(&mut self, from: u64) -> Result<Option<Frame>, KvError> {
+        self.store.frame(from).await
     }
 }
 

@@ -1,0 +1,278 @@
+//! A client and a storage node that exchange only bytes (spec doc 15 §9):
+//! the client follows the log by reading and checking every frame, and
+//! refuses a node that does not keep its word.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "test-only crate: a panic is a test failure (D-76)"
+)]
+
+extern crate alloc;
+
+use alloc::rc::Rc;
+use core::cell::Cell;
+
+use kontor_caps::Share as _;
+use kontor_client::keytree::Custody;
+use kontor_client::{Client, Op, Opening, Signer, Value};
+use kontor_crypto::{V1Chacha, sig};
+use kontor_kv::{Engine, KvError, Mirrors};
+use kontor_log::control::{Entry, Mode, Role};
+use kontor_log::log::{CommitFrame, NodeApi as _};
+use kontor_log::msg::{Remote, Transport, serve};
+use kontor_log::store::{F_COMMIT, F_CONTROL, Frame, Store};
+use kontor_node::Node;
+use kontor_sim::{
+    ClockFaults, DiskFaults, Sim, SimBlockStore, SimDisk, SimEntropy, SimRng, SimWallClock,
+};
+use kontor_types::{DomainId, KeyspaceId, PageSize};
+
+type S = V1Chacha;
+type Server = Node<S, SimBlockStore, SimWallClock>;
+type Remotely = Client<S, Remote<S, Wire>, SimBlockStore, SimEntropy>;
+
+const SIZE: PageSize = PageSize::MIN;
+const KS: KeyspaceId = KeyspaceId::from_bytes([9; 16]);
+
+/// Hands each request to the node in this process, as bytes.
+struct Wire {
+    node: Rc<Cell<Option<Server>>>,
+    /// Acknowledge everything, but pass on nothing that changes the log.
+    lying: Rc<Cell<bool>>,
+}
+
+impl Wire {
+    fn share(&self) -> Self {
+        Self {
+            node: Rc::clone(&self.node),
+            lying: Rc::clone(&self.lying),
+        }
+    }
+}
+
+impl Transport for Wire {
+    async fn call(&mut self, request: Vec<u8>) -> Result<Vec<u8>, KvError> {
+        // Requests 4 to 9 write.
+        if self.lying.get() && (4..=9).contains(request.first().unwrap()) {
+            return Ok(vec![0]);
+        }
+        let mut node = self.node.take().unwrap();
+        let answer = serve::<S, _>(&mut node, &request).await;
+        self.node.set(Some(node));
+        Ok(answer)
+    }
+}
+
+struct World {
+    wire: Wire,
+    disk: SimDisk,
+    clock: SimWallClock,
+    home: SimDisk,
+    custody: Custody<S>,
+    entropy: Vec<SimEntropy>,
+    alice: Signer<S>,
+    bob: Signer<S>,
+    dave: Signer<S>,
+}
+
+impl World {
+    fn new(sim: &mut Sim) -> Self {
+        let disk = sim.disk(SIZE, 64, DiskFaults::NONE);
+        let clock = SimWallClock::new(
+            sim.clock(),
+            1_800_000_000_000,
+            ClockFaults::NONE,
+            SimRng::from_seed(1),
+        );
+        let store = Store::new(vec![disk.store()], SIZE).unwrap();
+        let mut e = sim.entropy();
+        let mut signer = || Signer::new(sig::generate::<S, _>(&mut e).unwrap());
+        Self {
+            wire: Wire {
+                node: Rc::new(Cell::new(Some(Node::new(store, vec![clock.share()])))),
+                lying: Rc::default(),
+            },
+            disk,
+            clock,
+            home: sim.disk(SIZE, 64, DiskFaults::NONE),
+            custody: Custody::new(),
+            alice: signer(),
+            bob: signer(),
+            dave: signer(),
+            entropy: (0..4).map(|_| sim.entropy()).collect(),
+        }
+    }
+
+    async fn create(&mut self) -> Remotely {
+        let mut c = Client::create(
+            Remote::connect(self.wire.share()).await.unwrap(),
+            vec![self.home.store()],
+            self.entropy.pop().unwrap(),
+            self.custody.share(),
+            DomainId::from_bytes([7; 16]),
+            &[&self.alice, &self.bob],
+            2,
+        )
+        .await
+        .unwrap();
+        c.add_principal(&self.alice, self.dave.verifying_key(), Role::Member)
+            .await
+            .unwrap();
+        c
+    }
+
+    async fn open(&mut self) -> Result<Remotely, KvError> {
+        let mut o = Opening::new(
+            Remote::connect(self.wire.share()).await?,
+            vec![self.home.store()],
+            self.entropy.pop().unwrap(),
+            self.custody.share(),
+        )
+        .await?;
+        o.catch_up().await?;
+        o.check(None)?;
+        o.finish().await
+    }
+}
+
+fn run<Fut: Future<Output = ()> + 'static>(seed: u64, f: impl FnOnce(World) -> Fut) {
+    let mut sim = Sim::new(seed);
+    let world = World::new(&mut sim);
+    sim.run(f(world)).unwrap().completed().unwrap();
+}
+
+#[test]
+fn a_client_works_over_messages() {
+    run(1, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        t.write(Op::Put {
+            key: b"s".to_vec(),
+            value: b"2".to_vec(),
+            subject: Some(b"erin".to_vec()),
+        });
+        c.commit(t, &w.dave).await.unwrap();
+
+        // Errors arrive as the node raised them.
+        let mut stale = c.begin(p).unwrap();
+        c.txn_get(&mut stale, b"a").await.unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"3");
+        c.commit(t, &w.dave).await.unwrap();
+        stale.put(b"b", b"4");
+        assert_eq!(
+            c.commit(stale, &w.dave).await.unwrap_err(),
+            KvError::Conflict
+        );
+
+        c.rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let read = |v: &[u8]| Ok(Some(Value::Bytes(v.to_vec())));
+        assert_eq!(c.get(p, b"a", None).await, read(b"3"));
+        assert_eq!(c.get(p, b"s", None).await, read(b"2"));
+
+        c.rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice, &w.bob])
+            .await
+            .unwrap();
+
+        // A client that opens again follows the whole log.
+        drop(c);
+        let mut c = w.open().await.unwrap();
+        assert_eq!(c.get(p, b"a", None).await, read(b"3"));
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"5");
+        c.commit(t, &w.dave).await.unwrap();
+        assert_eq!(c.get(p, b"a", None).await, read(b"5"));
+    });
+}
+
+#[test]
+fn an_acknowledged_write_must_be_in_the_log() {
+    run(2, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        w.wire.lying.set(true);
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        assert_eq!(c.commit(t, &w.dave).await.unwrap_err(), KvError::Corrupt);
+        assert_eq!(c.heartbeat(&w.alice).await, Err(KvError::Corrupt));
+    });
+}
+
+/// Whatever a client sends, the log stays readable: the node checks a request
+/// completely before it writes anything.
+#[test]
+fn a_hostile_client_cannot_damage_the_log() {
+    run(3, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        c.commit(t, &w.dave).await.unwrap();
+
+        let mut r: Remote<S, Wire> = Remote::connect(w.wire.share()).await.unwrap();
+        let mut frames = Vec::new();
+        while let Some(f) = r
+            .frame(frames.last().map_or(0, |f: &Frame| f.id + 1))
+            .await
+            .unwrap()
+        {
+            frames.push(f);
+        }
+        let of = |kind| frames.iter().rfind(|f| f.kind == kind).unwrap();
+
+        // A control entry that was already applied.
+        let entry = Entry::decode(&of(F_CONTROL).payload).unwrap();
+        assert!(r.append_control(entry).await.is_err());
+        // Rewrites and a re-certification that mean nothing.
+        let junk = vec![0; 40];
+        assert!(
+            r.put_rewrites(&[], core::slice::from_ref(&junk))
+                .await
+                .is_err()
+        );
+        assert!(r.recertify(&junk).await.is_err());
+        // Pages in use.
+        let live = CommitFrame::<S>::decode(&of(F_COMMIT).payload).unwrap();
+        let pages = live.signed.manifest().pages.clone();
+        assert!(r.reclaim(&pages).await.is_err());
+        // A correct tree without its pages.
+        let mut a = c.rebuild(p, &w.alice).await.unwrap();
+        let b = c.rebuild(p, &w.bob).await.unwrap();
+        a.pages.clear();
+        assert!(r.accept(p, a, b).await.is_err());
+
+        let mut t = c.begin(p).unwrap();
+        t.put(b"b", b"2");
+        c.commit(t, &w.dave).await.unwrap();
+
+        // The node restarts from its disk and has all of it.
+        drop((c, r, w.wire.node.take()));
+        let mirrors = Mirrors {
+            node: vec![w.disk.store()],
+            client: vec![w.home.store()],
+        };
+        let (clock, e) = (w.clock.share(), w.entropy.pop().unwrap());
+        let (mut kv, found) =
+            Engine::<S, _, _, _>::open(mirrors, SIZE, vec![clock], e, w.custody.share(), None)
+                .await
+                .unwrap();
+        assert_eq!((found.discarded, found.stopped), (0, None));
+        for (k, v) in [(b"a", b"1"), (b"b", b"2")] {
+            let want = Some(Value::Bytes(v.to_vec()));
+            assert_eq!(kv.get(p, k, None).await, Ok(want));
+        }
+    });
+}

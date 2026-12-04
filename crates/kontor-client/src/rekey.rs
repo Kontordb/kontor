@@ -22,7 +22,7 @@ use kontor_page::manifest::{LogLink, Recert, SignedRecert, Verdict};
 use kontor_page::txn::repack;
 use kontor_types::{Epoch, PartitionId, Version};
 
-use crate::client::{Client, Local, Signer};
+use crate::client::{Client, Local, Signer, confirm};
 use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel};
 use crate::rebuild::{KeySrc, Plan};
@@ -31,7 +31,7 @@ use crate::tree::{Pages, Tree, leaf_id};
 use kontor_log::KvError;
 use kontor_log::check::check_pages;
 use kontor_log::codec::Writer;
-use kontor_log::log::{NodeApi, REASON_REKEY};
+use kontor_log::log::{CommitFrame, NodeApi, REASON_REKEY};
 use kontor_log::state::LogState;
 
 impl<S, N, B, E> Client<S, N, B, E>
@@ -237,17 +237,11 @@ where
 
         // Durable: new pages and rewrite frames.
         let mut frames = Vec::with_capacity(rewrites.len());
-        for (link, m, _) in &rewrites {
-            let mut w = Writer::new();
-            w.put(&p.to_bytes()).bytes32(&link.encode())?.bytes32(m)?;
-            frames.push(w.finish());
+        for (link, m, pages) in &rewrites {
+            let pages: Vec<&[u8]> = pages.iter().map(|(bytes, _)| bytes.as_slice()).collect();
+            frames.push(CommitFrame::<S>::encode(p, link, m, &pages)?);
         }
-        let pages = rewrites
-            .iter()
-            .flat_map(|(_, _, pages)| pages.iter().map(|(bytes, _)| bytes))
-            .chain(a.pages.iter().map(|(_, bytes, _)| bytes))
-            .map(Vec::as_slice)
-            .collect::<Vec<_>>();
+        let pages: Vec<&[u8]> = a.pages.iter().map(|(_, b, _)| b.as_slice()).collect();
         self.node.put_rewrites(&pages, &frames).await?;
 
         // Stage the new keys under a fresh root (D-187).
@@ -285,7 +279,9 @@ where
             .bytes32(&b.signature.encode())?;
         let frame = w.finish();
         let appended = Box::pin(self.node.recertify(&frame)).await?;
-        self.follow(appended)?;
+        if !self.settle(appended).await? {
+            confirm(self.part(&p)?.rekeys == n)?;
+        }
 
         // Reclaim the old pages (D-121) and destroy the old keys.
         let dead: Vec<S::Digest> = old_pages.difference(&new_pages).copied().collect();

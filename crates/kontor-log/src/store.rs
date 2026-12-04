@@ -77,9 +77,10 @@ pub struct Store<S: CipherSuite, B> {
     /// Pages stored inside a frame's payload rather than in slots of their
     /// own: a commit's log pages, in its commit frame.
     embedded: BTreeMap<S::Digest, Embedded>,
-    /// The slot copies of each frame, part by part: kept for frames that
-    /// hold embedded pages.
+    /// The slot copies of each frame, part by part.
     frame_slots: BTreeMap<u64, FrameSlots>,
+    /// Each frame's kind.
+    kinds: BTreeMap<u64, u8>,
     next_frame: u64,
     last: Vec<Option<SegmentPos>>,
     repairs: u64,
@@ -109,6 +110,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             pages: BTreeMap::new(),
             embedded: BTreeMap::new(),
             frame_slots: BTreeMap::new(),
+            kinds: BTreeMap::new(),
             next_frame: 0,
             last: alloc::vec![None; n],
             repairs: 0,
@@ -171,12 +173,19 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         self.embedded.insert(h, Embedded { frame, offset, len });
     }
 
-    /// Drops the slot positions of frames that hold no embedded page: after
-    /// recovery has replayed every frame.
-    pub fn keep_embedding_frames(&mut self) {
-        let keep: alloc::collections::BTreeSet<u64> =
-            self.embedded.values().map(|e| e.frame).collect();
-        self.frame_slots.retain(|id, _| keep.contains(id));
+    /// The first frame at or after `from`, read back and checked.
+    pub async fn frame(&mut self, from: u64) -> Result<Option<Frame>, KvError> {
+        let Some((&id, &kind)) = self.kinds.range(from..).next() else {
+            return Ok(None);
+        };
+        let room = chunk_room::<S::Digest>(self.page_len)?;
+        let parts = self.frame_slots.get(&id).map_or(0, Vec::len);
+        let mut payload = Vec::new();
+        for part in 0..parts {
+            payload.extend_from_slice(&self.frame_part(id, part, room).await?);
+        }
+        let _ = self.sync_repairs().await;
+        Ok(Some(Frame { id, kind, payload }))
     }
 
     /// Reads the page with this hash, checking it. A copy that fails is
@@ -538,6 +547,8 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     /// void marker records the range so a later scan skips it.
     pub async fn void(&mut self, first: u64, last: u64) -> Result<(), KvError> {
         self.next_frame = last.saturating_add(1);
+        self.frame_slots.retain(|id, _| *id < first);
+        self.kinds.retain(|id, _| *id < first);
         let mut range = first.to_be_bytes().to_vec();
         range.extend_from_slice(&last.to_be_bytes());
         self.put_frame(F_VOID, &range).await?;
@@ -558,19 +569,14 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         payload: &[u8],
         pages: &[(S::Digest, usize, usize)],
     ) -> Result<(), KvError> {
-        let (id, slots) = self.append_frame(kind, payload).await?;
-        self.frame_slots.insert(id, slots);
+        let id = self.append_frame(kind, payload).await?;
         for (h, offset, len) in pages {
             self.embed(*h, id, *offset, *len);
         }
         Ok(())
     }
 
-    async fn append_frame(
-        &mut self,
-        kind: u8,
-        payload: &[u8],
-    ) -> Result<(u64, FrameSlots), KvError> {
+    async fn append_frame(&mut self, kind: u8, payload: &[u8]) -> Result<u64, KvError> {
         let room = chunk_room::<S::Digest>(self.page_len)?;
         let chunks: Vec<&[u8]> = if payload.is_empty() {
             alloc::vec![&[][..]]
@@ -602,7 +608,9 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             slots.push(self.append_all(&slot).await?);
         }
         self.next_frame = self.next_frame.checked_add(1).ok_or(KvError::TooLarge)?;
-        Ok((id, slots))
+        self.frame_slots.insert(id, slots);
+        self.kinds.insert(id, kind);
+        Ok(id)
     }
 
     /// A durability barrier on every mirror. Succeeds only if each
@@ -691,6 +699,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             }
         }
         self.frame_slots = frame_slots;
+        self.kinds = frames.iter().map(|f| (f.id, f.kind)).collect();
         self.embedded.clear();
         self.next_frame = expect;
         Ok(Scan {

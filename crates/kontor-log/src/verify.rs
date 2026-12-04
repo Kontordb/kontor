@@ -7,10 +7,8 @@ use alloc::vec::Vec;
 
 use kontor_crypto::{CipherSuite, DigestBytes};
 use kontor_page::log::VerifiedStatement;
-use kontor_page::manifest::{
-    AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, SignedLogManifest, SignedRecert,
-};
-use kontor_types::{PartitionId, Version};
+use kontor_page::manifest::{AcceptedRoot, RebuildManifest, RebuildSignature, SignedRecert};
+use kontor_types::{PageSize, PartitionId, Version};
 
 use crate::KvError;
 use crate::check::{PageSource, check_pages, check_tx};
@@ -26,18 +24,14 @@ pub async fn verify_commit<S: CipherSuite, N: PageSource<S>>(
     payload: &[u8],
     frame: CommitFrame<S>,
 ) -> Result<(PartitionId, Commit<S>, VerifiedStatement<S>), KvError> {
-    let CommitFrame {
-        partition: p,
-        link,
-        signed,
-        pages,
-    } = frame;
+    let (p, link) = (frame.partition, frame.link);
     let control = &state.control;
     let key = &control
-        .principal(&signed.submitter())
+        .principal(&frame.signed.submitter())
         .ok_or(KvError::Unauthorized)?
         .key;
-    let manifest = signed.verify(key)?;
+    let pages = frame.page_bytes(payload, pages_of.page_size())?;
+    let manifest = frame.signed.verify(key)?;
     if link.manifest != *manifest.hash() {
         return Err(KvError::Corrupt);
     }
@@ -45,23 +39,7 @@ pub async fn verify_commit<S: CipherSuite, N: PageSource<S>>(
     let checked = if pages.is_empty() {
         check_pages(pages_of, &manifest, control, limits).await?
     } else {
-        let page_size = pages_of.page_size();
-        let len = page_size.to_usize().map_err(|_| KvError::Config)?;
-        let bytes = pages
-            .iter()
-            .map(|(offset, n)| {
-                let mut b = payload
-                    .get(*offset..offset.saturating_add(*n))
-                    .ok_or(KvError::Corrupt)?
-                    .to_vec();
-                if b.len() > len {
-                    return Err(KvError::Corrupt);
-                }
-                b.resize(len, 0);
-                Ok(b)
-            })
-            .collect::<Result<Vec<_>, KvError>>()?;
-        check_tx(&manifest, bytes, page_size, control, limits)?
+        check_tx(&manifest, pages, pages_of.page_size(), control, limits)?
     };
     state.admit(p, &manifest, &checked.statement, link.position, false)?;
     if link.control > state.control.next() {
@@ -112,12 +90,15 @@ impl<S: CipherSuite> AcceptFrame<S> {
     }
 }
 
-/// A rewritten transaction: partition, position, new link, new manifest.
-type Rewrite<D> = (PartitionId, Version, LogLink<D>, Vec<u8>);
+/// A rewritten transaction, verified on its own.
+struct Rewrite<S: CipherSuite> {
+    partition: PartitionId,
+    commit: Commit<S>,
+}
 
 /// Rewrites waiting for their re-certification (doc 14 §7).
 pub struct Rewrites<S: CipherSuite> {
-    staged: Vec<Rewrite<S::Digest>>,
+    staged: Vec<Rewrite<S>>,
 }
 
 impl<S: CipherSuite> Default for Rewrites<S> {
@@ -132,27 +113,43 @@ impl<S: CipherSuite> Rewrites<S> {
         Self { staged: Vec::new() }
     }
 
-    /// Adds a rewrite frame.
-    pub fn stage(&mut self, state: &LogState<S>, payload: &[u8]) -> Result<(), KvError> {
-        let mut r = Reader::new(payload);
-        let p = PartitionId::from_bytes(r.array()?);
-        let link = LogLink::decode(r.bytes32()?)?;
-        let m = r.bytes32()?.to_vec();
-        r.finish()?;
-        state.part(&p)?;
-        self.staged.push((p, link.position, link, m));
+    /// Checks a rewrite frame's transaction and adds it. Its pages are in
+    /// the frame, so the log can be verified after they are reclaimed.
+    pub fn stage(
+        &mut self,
+        state: &LogState<S>,
+        payload: &[u8],
+        page_size: PageSize,
+    ) -> Result<(), KvError> {
+        let frame = CommitFrame::<S>::decode(payload)?;
+        let pages = frame.page_bytes(payload, page_size)?;
+        let (partition, link) = (frame.partition, frame.link);
+        let limits = &state.part(&partition)?.limits;
+        let key = state.control.writer(&frame.signed.submitter())?;
+        let manifest = frame.signed.verify(key)?;
+        check_tx(&manifest, pages, page_size, &state.control, limits)?;
+        let commit = Commit {
+            link,
+            manifest: Rc::new(manifest),
+        };
+        self.staged.push(Rewrite { partition, commit });
         Ok(())
+    }
+
+    /// Adds everything in `other`.
+    pub fn append(&mut self, mut other: Self) {
+        self.staged.append(&mut other.staged);
+    }
+
+    /// Drops a partition's rewrites, once its re-certification is applied.
+    pub fn clear(&mut self, p: &PartitionId) {
+        self.staged.retain(|r| r.partition != *p);
     }
 
     /// Checks a re-certification frame: the threshold signatures, every
     /// rewritten transaction against the one it replaces, the new chain, and
     /// the new tree's cross-check.
-    pub async fn verify<N: PageSource<S>>(
-        &mut self,
-        state: &LogState<S>,
-        pages: &mut N,
-        payload: &[u8],
-    ) -> Result<Rekeyed<S>, KvError> {
+    pub fn verify(&self, state: &LogState<S>, payload: &[u8]) -> Result<Rekeyed<S>, KvError> {
         let mut r = Reader::new(payload);
         let p = PartitionId::from_bytes(r.array()?);
         let signed = SignedRecert::<S>::decode(r.bytes32()?)?;
@@ -165,19 +162,14 @@ impl<S: CipherSuite> Rewrites<S> {
             usize::from(state.control.threshold()),
         )?;
         let rec = &signed.recert;
-        let mut rewrites: BTreeMap<Version, (LogLink<S::Digest>, Vec<u8>)> = BTreeMap::new();
-        let mut rest = Vec::new();
-        for (q, v, link, m) in core::mem::take(&mut self.staged) {
-            if q == p {
-                rewrites.insert(v, (link, m));
-            } else {
-                rest.push((q, v, link, m));
-            }
-        }
-        self.staged = rest;
+        let rewrites: BTreeMap<Version, Commit<S>> = self
+            .staged
+            .iter()
+            .filter(|r| r.partition == p)
+            .map(|r| (r.commit.link.position, r.commit.clone()))
+            .collect();
         let part = state.part(&p)?;
         let head = part.head();
-        let limits = part.limits;
         if rec.location != part.location
             || rec.reason != REASON_REKEY
             || u64::try_from(rewrites.len()).ok() != Some(head.to_u64())
@@ -187,12 +179,8 @@ impl<S: CipherSuite> Rewrites<S> {
         }
         let mut prev = S::Digest::ZERO;
         let mut commits = Vec::with_capacity(rewrites.len());
-        for ((v, (link, m)), mapped) in rewrites.into_iter().zip(&rec.log) {
-            let signed_m = SignedLogManifest::<S>::decode(&m)?;
-            let key = state.control.writer(&signed_m.submitter())?;
-            let vm = signed_m.verify(key)?;
-            let LogState { parts, control, .. } = state;
-            let part = parts.get(&p).ok_or(KvError::Missing)?;
+        for ((v, commit), mapped) in rewrites.into_iter().zip(&rec.log) {
+            let (link, vm) = (commit.link, &commit.manifest);
             let old = part.commit(v).ok_or(KvError::Corrupt)?;
             let (om, nm) = (old.manifest.manifest(), vm.manifest());
             if link.position != v
@@ -207,12 +195,8 @@ impl<S: CipherSuite> Rewrites<S> {
             {
                 return Err(KvError::Corrupt);
             }
-            check_pages(pages, &vm, control, &limits).await?;
             prev = link.chain::<S>();
-            commits.push(Commit {
-                link,
-                manifest: Rc::new(vm),
-            });
+            commits.push(commit);
         }
         let ka = state.control.rebuilder(&sa.rebuilder)?;
         let kb = state.control.rebuilder(&sb.rebuilder)?;

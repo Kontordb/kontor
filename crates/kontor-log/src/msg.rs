@@ -1,0 +1,334 @@
+//! Requests to a storage node and its answers, as bytes (spec doc 15 §9.2).
+//!
+//! A request is a tag and its fields; an answer is 0 and its fields, or an
+//! error code. Pages travel without their trailing zeros. Nothing here is
+//! authenticated: a client verifies what it reads from the log, and the
+//! transport keeps outsiders away.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+
+use kontor_caps::IoError;
+use kontor_crypto::{CipherSuite, DigestBytes};
+use kontor_page::manifest::{RebuildManifest, RebuildSignature, SignedLogManifest};
+use kontor_page::page::page_hash;
+use kontor_types::{LogTime, PageNo, PageSize, PartitionId};
+
+use crate::KvError;
+use crate::check::PageSource;
+use crate::codec::{Reader, Writer};
+use crate::control::Entry as ControlEntry;
+use crate::log::{Appended, NodeApi, Rebuilt, padded, trimmed};
+use crate::store::Frame;
+
+const HELLO: u8 = 1;
+const PAGE: u8 = 2;
+const TIME: u8 = 3;
+const CONTROL: u8 = 4;
+const ORDER: u8 = 5;
+const ACCEPT: u8 = 6;
+const PUT_REWRITES: u8 = 7;
+const RECERTIFY: u8 = 8;
+const RECLAIM: u8 = 9;
+const FRAME: u8 = 10;
+
+/// Errors a client acts on, by code from 1. Any other arrives as `Corrupt`.
+const ERRORS: [KvError; 13] = [
+    KvError::Corrupt,
+    KvError::Config,
+    KvError::TooLarge,
+    KvError::DataLoss,
+    KvError::Missing,
+    KvError::Exists,
+    KvError::Unauthorized,
+    KvError::RetiredEpoch,
+    KvError::Duplicate,
+    KvError::Conflict,
+    KvError::Mismatch,
+    KvError::Poisoned,
+    KvError::Io(IoError::Device),
+];
+
+/// Carries a request to a storage node and brings back the answer.
+pub trait Transport {
+    /// Sends `request` and waits for the answer.
+    fn call(&mut self, request: Vec<u8>) -> impl Future<Output = Result<Vec<u8>, KvError>>;
+}
+
+/// A storage node reached through a transport.
+pub struct Remote<S, T> {
+    transport: T,
+    page_size: PageSize,
+    suite: PhantomData<S>,
+}
+
+impl<S: CipherSuite, T: Transport> Remote<S, T> {
+    /// Connects, and learns the node's page size.
+    pub async fn connect(mut transport: T) -> Result<Self, KvError> {
+        let answer = call(&mut transport, request(HELLO)).await?;
+        let mut r = Reader::new(&answer);
+        let page_size = PageSize::from_bytes(r.u32()?).ok_or(KvError::Corrupt)?;
+        r.finish()?;
+        Ok(Self {
+            transport,
+            page_size,
+            suite: PhantomData,
+        })
+    }
+
+    async fn call(&mut self, w: Writer) -> Result<Vec<u8>, KvError> {
+        call(&mut self.transport, w).await
+    }
+
+    /// Sends a request whose answer has no fields.
+    async fn tell(&mut self, w: Writer) -> Result<(), KvError> {
+        Reader::new(&self.call(w).await?).finish()?;
+        Ok(())
+    }
+}
+
+fn request(tag: u8) -> Writer {
+    let mut w = Writer::new();
+    w.u8(tag);
+    w
+}
+
+async fn call<T: Transport>(t: &mut T, w: Writer) -> Result<Vec<u8>, KvError> {
+    let mut answer = t.call(w.finish()).await?;
+    let code = *answer.first().ok_or(KvError::Corrupt)?;
+    match usize::from(code).checked_sub(1) {
+        None => Ok(answer.split_off(1)),
+        Some(i) => Err(ERRORS.get(i).copied().unwrap_or(KvError::Corrupt)),
+    }
+}
+
+fn read_list<T>(
+    r: &mut Reader<'_>,
+    mut item: impl FnMut(&mut Reader<'_>) -> Result<T, KvError>,
+) -> Result<Vec<T>, KvError> {
+    let n = r.len32()?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        out.push(item(r)?);
+    }
+    Ok(out)
+}
+
+impl<S: CipherSuite, T: Transport> PageSource<S> for Remote<S, T> {
+    async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
+        let mut w = request(PAGE);
+        w.put(h.as_ref());
+        let page = padded(&self.call(w).await?, self.page_size)?;
+        if page_hash::<S>(&page) != *h {
+            return Err(KvError::Corrupt);
+        }
+        Ok(page)
+    }
+
+    fn page_size(&self) -> PageSize {
+        self.page_size
+    }
+}
+
+impl<S: CipherSuite, T: Transport> NodeApi<S> for Remote<S, T> {
+    fn live(&self) -> Result<(), KvError> {
+        Ok(())
+    }
+
+    async fn time(&mut self) -> Result<LogTime, KvError> {
+        let answer = self.call(request(TIME)).await?;
+        let mut r = Reader::new(&answer);
+        let t = LogTime::from_be_bytes(r.array()?);
+        r.finish()?;
+        Ok(t)
+    }
+
+    async fn append_control(
+        &mut self,
+        entry: ControlEntry<S>,
+    ) -> Result<Option<Appended<S>>, KvError> {
+        let mut w = request(CONTROL);
+        w.put(&entry.encode()?);
+        self.tell(w).await.map(|()| None)
+    }
+
+    async fn order(
+        &mut self,
+        manifest: SignedLogManifest<S>,
+        pages: Vec<Vec<u8>>,
+    ) -> Result<Option<Appended<S>>, KvError> {
+        let mut w = request(ORDER);
+        w.bytes32(&manifest.encode()?)?.len32(pages.len())?;
+        for p in &pages {
+            w.bytes32(trimmed(p))?;
+        }
+        self.tell(w).await.map(|()| None)
+    }
+
+    async fn accept(
+        &mut self,
+        p: PartitionId,
+        a: Rebuilt<S>,
+        b: Rebuilt<S>,
+    ) -> Result<Option<Appended<S>>, KvError> {
+        let mut w = request(ACCEPT);
+        w.put(&p.to_bytes());
+        // Both must have rebuilt the same pages, so one copy is enough.
+        for x in [&a, &b] {
+            w.bytes32(&x.manifest.encode()?)?
+                .bytes32(&x.signature.encode())?;
+        }
+        w.len32(a.pages.len())?;
+        for (n, bytes, _) in &a.pages {
+            w.put(&n.to_be_bytes()).bytes32(trimmed(bytes))?;
+        }
+        self.tell(w).await.map(|()| None)
+    }
+
+    async fn put_rewrites(&mut self, pages: &[&[u8]], frames: &[Vec<u8>]) -> Result<(), KvError> {
+        let mut w = request(PUT_REWRITES);
+        w.len32(pages.len())?;
+        for p in pages {
+            w.bytes32(trimmed(p))?;
+        }
+        w.len32(frames.len())?;
+        for f in frames {
+            w.bytes32(f)?;
+        }
+        self.tell(w).await
+    }
+
+    async fn recertify(&mut self, frame: &[u8]) -> Result<Option<Appended<S>>, KvError> {
+        let mut w = request(RECERTIFY);
+        w.put(frame);
+        self.tell(w).await.map(|()| None)
+    }
+
+    async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {
+        let mut w = request(RECLAIM);
+        w.len32(dead.len())?;
+        for h in dead {
+            w.put(h.as_ref());
+        }
+        self.tell(w).await
+    }
+
+    async fn frame(&mut self, from: u64) -> Result<Option<Frame>, KvError> {
+        let mut w = request(FRAME);
+        w.put(&from.to_be_bytes());
+        let answer = self.call(w).await?;
+        if answer.is_empty() {
+            return Ok(None);
+        }
+        let mut r = Reader::new(&answer);
+        let id = u64::from_be_bytes(r.array()?);
+        let kind = r.u8()?;
+        let payload = r.bytes32()?.to_vec();
+        r.finish()?;
+        Ok(Some(Frame { id, kind, payload }))
+    }
+}
+
+/// Answers one request with `node`.
+pub async fn serve<S: CipherSuite, N: NodeApi<S>>(node: &mut N, request: &[u8]) -> Vec<u8> {
+    let mut answer = alloc::vec![0];
+    // Boxed, as are the calls in it: a caller would otherwise hold the
+    // futures of every kind of request on its stack.
+    match Box::pin(handle(node, request)).await {
+        Ok(body) => answer.extend_from_slice(&body),
+        Err(e) => {
+            let i = ERRORS.iter().position(|x| *x == e).or(match e {
+                KvError::Io(_) => ERRORS.len().checked_sub(1),
+                _ => Some(0),
+            });
+            let code = i
+                .and_then(|i| u8::try_from(i.saturating_add(1)).ok())
+                .unwrap_or(1);
+            answer = alloc::vec![code];
+        }
+    }
+    answer
+}
+
+async fn handle<S: CipherSuite, N: NodeApi<S>>(
+    node: &mut N,
+    request: &[u8],
+) -> Result<Vec<u8>, KvError> {
+    let mut r = Reader::new(request);
+    let size = node.page_size();
+    let digest = |r: &mut Reader<'_>| {
+        S::Digest::from_slice(r.take(<S::Digest as DigestBytes>::LEN)?).ok_or(KvError::Corrupt)
+    };
+    let mut out = Writer::new();
+    match r.u8()? {
+        HELLO => {
+            r.finish()?;
+            out.u32(u32::try_from(size.to_usize()?).map_err(|_| KvError::Config)?);
+        }
+        PAGE => {
+            let h = digest(&mut r)?;
+            r.finish()?;
+            out.put(trimmed(&Box::pin(node.page(&h)).await?));
+        }
+        TIME => {
+            r.finish()?;
+            out.put(&node.time().await?.to_be_bytes());
+        }
+        CONTROL => {
+            let entry = ControlEntry::decode(r.rest())?;
+            Box::pin(node.append_control(entry)).await?;
+        }
+        ORDER => {
+            let manifest = SignedLogManifest::decode(r.bytes32()?)?;
+            let pages = read_list(&mut r, |r| padded(r.bytes32()?, size))?;
+            r.finish()?;
+            Box::pin(node.order(manifest, pages)).await?;
+        }
+        ACCEPT => {
+            let p = PartitionId::from_bytes(r.array()?);
+            let mut rebuilt = || {
+                Ok::<_, KvError>(Rebuilt {
+                    manifest: RebuildManifest::decode(r.bytes32()?)?,
+                    signature: Box::new(RebuildSignature::decode(r.bytes32()?)?),
+                    pages: Vec::new(),
+                })
+            };
+            let (mut a, b) = (rebuilt()?, rebuilt()?);
+            a.pages = read_list(&mut r, |r| {
+                let n = PageNo::from_be_bytes(r.array()?);
+                let page = padded(r.bytes32()?, size)?;
+                let h = page_hash::<S>(&page);
+                Ok((n, page, h))
+            })?;
+            r.finish()?;
+            Box::pin(node.accept(p, a, b)).await?;
+        }
+        PUT_REWRITES => {
+            let pages = read_list(&mut r, |r| padded(r.bytes32()?, size))?;
+            let frames = read_list(&mut r, |r| Ok(r.bytes32()?.to_vec()))?;
+            r.finish()?;
+            let pages: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
+            Box::pin(node.put_rewrites(&pages, &frames)).await?;
+        }
+        RECERTIFY => {
+            Box::pin(node.recertify(r.rest())).await?;
+        }
+        RECLAIM => {
+            let dead = read_list(&mut r, digest)?;
+            r.finish()?;
+            Box::pin(node.reclaim(&dead)).await?;
+        }
+        FRAME => {
+            let from = u64::from_be_bytes(r.array()?);
+            r.finish()?;
+            if let Some(f) = Box::pin(node.frame(from)).await? {
+                out.put(&f.id.to_be_bytes())
+                    .u8(f.kind)
+                    .bytes32(&f.payload)?;
+            }
+        }
+        _ => return Err(KvError::Corrupt),
+    }
+    Ok(out.finish())
+}

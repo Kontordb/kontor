@@ -23,9 +23,13 @@ use crate::tree::{Pages, Tree, leaf_id};
 use kontor_log::KvError;
 use kontor_log::codec::Reader;
 use kontor_log::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
-use kontor_log::log::{Appended, NodeApi};
+use kontor_log::log::{Appended, CommitFrame, NodeApi};
 use kontor_log::state::{Checkpoint, Flag, LogState, Part};
-use kontor_log::store::{F_CHECKPOINT, F_KEYTREE, Store};
+use kontor_log::store::{
+    F_ACCEPT, F_CHECKPOINT, F_COMMIT, F_CONTROL, F_KEYTREE, F_RECERT, F_REWRITE, F_TOMBSTONE,
+    F_VOID, Store,
+};
+use kontor_log::verify::{AcceptFrame, Rewrites, verify_commit};
 
 /// Verified, decrypted transactions kept per partition for reads and
 /// rebuilds: 4,096, a few KiB each (the hybrid signature dominates).
@@ -211,6 +215,10 @@ pub(crate) struct Local<S: CipherSuite, B, E> {
     /// This client's own copy of what the logs say. It reads this, never
     /// the node's, and applies each entry itself.
     pub(crate) log: LogState<S>,
+    /// The first log frame not yet read from a remote node.
+    pub(crate) next_frame: u64,
+    /// Rewrites read from a remote node, until their re-certification.
+    pub(crate) rewrites: Rewrites<S>,
     /// What each partition's shreds retired.
     pub(crate) subjects: BTreeMap<PartitionId, Subjects>,
     /// Per-partition caches of what this client has decrypted and verified.
@@ -279,6 +287,8 @@ impl<S: CipherSuite, B, E> Local<S, B, E> {
             keys,
             next_seq: BTreeMap::new(),
             log: LogState::new(),
+            next_frame: 0,
+            rewrites: Rewrites::new(),
             subjects: BTreeMap::new(),
             caches: BTreeMap::new(),
             opened: crate::lru::Lru::new(OPENED_PAGES),
@@ -384,8 +394,13 @@ where
     }
 
     pub(crate) async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<(), KvError> {
+        let (pos, chain) = (entry.pos, entry.chain()?);
         let appended = Box::pin(self.node.append_control(entry)).await?;
-        self.follow(appended)
+        if !self.settle(appended).await? {
+            let i = usize::try_from(pos.to_u64()).map_err(|_| KvError::Corrupt)?;
+            confirm(self.local.log.control_heads.get(i) == Some(&chain))?;
+        }
+        Ok(())
     }
 
     async fn sign_control(&mut self, admin: &Signer<S>, body: Body<S>) -> Result<(), KvError> {
@@ -1016,15 +1031,18 @@ where
     pub async fn order(&mut self, built: BuiltTx<S>) -> Result<Ack<S::Digest>, KvError> {
         // Boxed: the future holds signatures and pages by value, and every
         // caller up to the application would hold it on its stack.
-        let appended = Box::pin(self.node.order(built)).await?;
-        let Appended::Commit {
-            partition, commit, ..
-        } = &appended
-        else {
-            return Err(KvError::Corrupt);
-        };
-        let (p, position) = (*partition, commit.link.position);
-        self.follow(appended)?;
+        let m = built.manifest.manifest();
+        let (p, tx) = (m.location.partition, (m.author, m.seq));
+        let sent = built.manifest.encode()?;
+        let pages = built.pages.into_iter().map(|(b, _)| b).collect();
+        let appended = Box::pin(self.node.order(built.manifest, pages)).await?;
+        let checked = self.settle(appended).await?;
+        let part = self.part(&p)?;
+        let position = *part.by_tx.get(&tx).ok_or(KvError::Corrupt)?;
+        if !checked {
+            let c = part.commit(position).ok_or(KvError::Corrupt)?;
+            confirm(c.manifest.signed().encode()? == sent)?;
+        }
         self.resolve_shreds(p).await?;
         Ok(Ack {
             partition: p,
@@ -1069,12 +1087,65 @@ where
             Appended::Rekey(r) => {
                 let p = r.partition;
                 c.log.apply_rekey(r)?;
+                c.rewrites.clear(&p);
                 let n = c.log.parts.get(&p).map_or(0, |x| x.rekeys);
                 c.keys.set_rekey(p, n);
                 // Pages opened under the old keys go with them.
                 c.caches.remove(&p);
                 c.opened.clear();
             }
+        }
+        Ok(())
+    }
+
+    /// Follows what a request appended. A node in this process hands it back
+    /// checked; otherwise the client reads it from the log, and the caller
+    /// must check that what it sent is there. Returns which it was.
+    pub(crate) async fn settle(&mut self, a: Option<Appended<S>>) -> Result<bool, KvError> {
+        match a {
+            Some(a) => self.follow(a).map(|()| true),
+            None => Box::pin(self.catch_up()).await.map(|()| false),
+        }
+    }
+
+    /// Follows every log frame this client has not seen, checking each one:
+    /// the node is not trusted.
+    pub async fn catch_up(&mut self) -> Result<(), KvError> {
+        while let Some(f) = self.node.frame(self.local.next_frame).await? {
+            if f.id < self.local.next_frame {
+                return Err(KvError::Corrupt);
+            }
+            let Self { node, local } = self;
+            let log = &local.log;
+            let a = match f.kind {
+                F_CONTROL => Some(Appended::Control(Box::new(ControlEntry::decode(
+                    &f.payload,
+                )?))),
+                F_COMMIT => {
+                    let frame = CommitFrame::decode(&f.payload)?;
+                    let (partition, commit, statement) =
+                        verify_commit(log, node, &f.payload, frame).await?;
+                    Some(Appended::Commit {
+                        partition,
+                        commit,
+                        statement: Box::new(statement),
+                    })
+                }
+                F_ACCEPT => Some(Appended::Accept(
+                    AcceptFrame::decode(&f.payload)?.verify(log)?,
+                )),
+                F_REWRITE => {
+                    local.rewrites.stage(log, &f.payload, node.page_size())?;
+                    None
+                }
+                F_RECERT => Some(Appended::Rekey(local.rewrites.verify(log, &f.payload)?)),
+                F_TOMBSTONE | F_VOID => None,
+                _ => return Err(KvError::Corrupt),
+            };
+            if let Some(a) = a {
+                self.follow(a)?;
+            }
+            self.local.next_frame = f.id.checked_add(1).ok_or(KvError::TooLarge)?;
         }
         Ok(())
     }
@@ -1423,6 +1494,11 @@ where
         self.client.follow(a)
     }
 
+    /// Follows a remote node's whole log.
+    pub async fn catch_up(&mut self) -> Result<(), KvError> {
+        self.client.catch_up().await
+    }
+
     /// Refuses a log older than what this client has seen: its stored
     /// checkpoint, its keys, and `newer` if the caller kept a checkpoint too.
     /// Nothing has been written or deleted yet.
@@ -1451,6 +1527,11 @@ where
         e.clean_keys().await?;
         Ok(e)
     }
+}
+
+/// Fails if the node acknowledged something its log does not hold.
+pub(crate) const fn confirm(there: bool) -> Result<(), KvError> {
+    if there { Ok(()) } else { Err(KvError::Corrupt) }
 }
 
 /// A row while reading: `value: None` means deleted.

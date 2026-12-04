@@ -15,7 +15,7 @@ use kontor_page::manifest::{AcceptedRoot, RebuildManifest, RebuildSignature, Ver
 use kontor_page::tree::{LeafValue, RecordAddr};
 use kontor_types::{Epoch, PageNo, PartitionId, Version};
 
-use crate::client::{Client, Local, Row, Signer, TxView, Value};
+use crate::client::{Client, Local, Row, Signer, TxView, Value, confirm};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
 use crate::replay::RecordContent;
@@ -559,7 +559,7 @@ where
         )?;
         Ok(Rebuilt {
             manifest,
-            signature,
+            signature: Box::new(signature),
             pages: folded.pages,
         })
     }
@@ -573,8 +573,11 @@ where
         b: Rebuilt<S>,
     ) -> Result<(), KvError> {
         self.live()?;
+        let root = a.manifest.hash::<S>()?;
         let accepted = Box::pin(self.node.accept(p, a, b)).await?;
-        self.follow(accepted)?;
+        if !self.settle(accepted).await? {
+            confirm(self.part(&p)?.accepted.iter().any(|x| *x.hash() == root))?;
+        }
         Box::pin(self.save_checkpoint()).await
     }
 

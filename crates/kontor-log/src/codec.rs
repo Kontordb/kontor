@@ -58,6 +58,11 @@ impl<'a> Reader<'a> {
         self.take(n)
     }
 
+    /// Everything left.
+    pub const fn rest(self) -> &'a [u8] {
+        self.buf
+    }
+
     /// Consumes the rest, which must be empty.
     pub fn finish(self) -> Result<(), FormatError> {
         if self.buf.is_empty() {

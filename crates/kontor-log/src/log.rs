@@ -10,17 +10,20 @@ use kontor_page::log::VerifiedStatement;
 use kontor_page::manifest::{
     AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, SignedLogManifest,
 };
-use kontor_page::txn::BuiltTx;
-use kontor_types::{AuthorId, LogTime, PageNo, PartitionId};
+use kontor_types::{AuthorId, LogTime, PageNo, PageSize, PartitionId};
 
 use crate::KvError;
 use crate::check::PageSource;
-use crate::codec::Reader;
+use crate::codec::{Reader, Writer};
 use crate::control::Entry as ControlEntry;
 use crate::state::Commit;
+use crate::store::Frame;
 
-/// What a client asks of a storage node (spec doc 15 §9.2). Each entry the
-/// node appends comes back for the client to check and follow.
+/// What a client asks of a storage node (spec doc 15 §9.2).
+///
+/// A node in the same process hands back each entry it appends, already
+/// checked. A remote one returns `None`: the client reads the entry from the
+/// log and checks it, along with any others it has not seen.
 pub trait NodeApi<S: CipherSuite>: PageSource<S> {
     /// Fails if this node can no longer be used.
     fn live(&self) -> Result<(), KvError>;
@@ -32,10 +35,14 @@ pub trait NodeApi<S: CipherSuite>: PageSource<S> {
     fn append_control(
         &mut self,
         entry: ControlEntry<S>,
-    ) -> impl Future<Output = Result<Appended<S>, KvError>>;
+    ) -> impl Future<Output = Result<Option<Appended<S>>, KvError>>;
 
     /// Orders a transaction.
-    fn order(&mut self, built: BuiltTx<S>) -> impl Future<Output = Result<Appended<S>, KvError>>;
+    fn order(
+        &mut self,
+        manifest: SignedLogManifest<S>,
+        pages: Vec<Vec<u8>>,
+    ) -> impl Future<Output = Result<Option<Appended<S>>, KvError>>;
 
     /// Accepts a tree two members rebuilt alike (D-116).
     fn accept(
@@ -43,7 +50,7 @@ pub trait NodeApi<S: CipherSuite>: PageSource<S> {
         p: PartitionId,
         a: Rebuilt<S>,
         b: Rebuilt<S>,
-    ) -> impl Future<Output = Result<Appended<S>, KvError>>;
+    ) -> impl Future<Output = Result<Option<Appended<S>>, KvError>>;
 
     /// Stores a re-key's new pages and rewrite frames. They take effect only
     /// with the re-certification that follows.
@@ -54,10 +61,16 @@ pub trait NodeApi<S: CipherSuite>: PageSource<S> {
     ) -> impl Future<Output = Result<(), KvError>>;
 
     /// Switches a partition to its stored rewrites.
-    fn recertify(&mut self, frame: &[u8]) -> impl Future<Output = Result<Appended<S>, KvError>>;
+    fn recertify(
+        &mut self,
+        frame: &[u8],
+    ) -> impl Future<Output = Result<Option<Appended<S>>, KvError>>;
 
     /// Reclaims pages nothing refers to any more (D-121).
     fn reclaim(&mut self, dead: &[S::Digest]) -> impl Future<Output = Result<(), KvError>>;
+
+    /// The first log frame at or after `from`.
+    fn frame(&mut self, from: u64) -> impl Future<Output = Result<Option<Frame>, KvError>>;
 }
 
 /// An entry the node appended, live or read back during recovery, for a
@@ -118,7 +131,7 @@ pub struct Rebuilt<S: CipherSuite> {
     /// What the rebuild produced.
     pub manifest: RebuildManifest<S::Digest>,
     /// The rebuilder's signature over it.
-    pub signature: RebuildSignature<S>,
+    pub signature: Box<RebuildSignature<S>>,
     /// Its new pages: number, bytes and hash.
     pub pages: Vec<(PageNo, Vec<u8>, S::Digest)>,
 }
@@ -153,6 +166,42 @@ pub struct CommitFrame<S: CipherSuite> {
 }
 
 impl<S: CipherSuite> CommitFrame<S> {
+    /// The payload for a transaction and its pages.
+    pub fn encode(
+        partition: PartitionId,
+        link: &LogLink<S::Digest>,
+        signed: &[u8],
+        pages: &[&[u8]],
+    ) -> Result<Vec<u8>, KvError> {
+        let mut w = Writer::new();
+        w.put(&partition.to_bytes())
+            .bytes32(&link.encode())?
+            .bytes32(signed)?
+            .len16(pages.len())?;
+        for page in pages {
+            w.bytes32(trimmed(page))?;
+        }
+        Ok(w.finish())
+    }
+
+    /// Each embedded page's hash, offset and length.
+    pub fn embedded(&self) -> Vec<(S::Digest, usize, usize)> {
+        let hashes = self.signed.manifest().pages.iter();
+        hashes
+            .zip(&self.pages)
+            .map(|(h, (offset, len))| (*h, *offset, *len))
+            .collect()
+    }
+
+    /// The embedded pages of a frame with this `payload`, whole.
+    pub fn page_bytes(&self, payload: &[u8], size: PageSize) -> Result<Vec<Vec<u8>>, KvError> {
+        let one = |(offset, n): &(usize, usize)| {
+            let end = offset.checked_add(*n).ok_or(KvError::Corrupt)?;
+            padded(payload.get(*offset..end).ok_or(KvError::Corrupt)?, size)
+        };
+        self.pages.iter().map(one).collect()
+    }
+
     /// Reads a frame payload.
     pub fn decode(payload: &[u8]) -> Result<Self, KvError> {
         let mut r = Reader::new(payload);
@@ -192,4 +241,15 @@ pub fn trimmed(page: &[u8]) -> &[u8] {
         .rposition(|b| *b != 0)
         .map_or(0, |i| i.saturating_add(1));
     page.get(..n).unwrap_or(page)
+}
+
+/// A page whose trailing zeros were trimmed, whole again.
+pub fn padded(bytes: &[u8], size: PageSize) -> Result<Vec<u8>, KvError> {
+    let len = size.to_usize().map_err(|_| KvError::Config)?;
+    if bytes.len() > len {
+        return Err(KvError::Corrupt);
+    }
+    let mut page = bytes.to_vec();
+    page.resize(len, 0);
+    Ok(page)
 }
