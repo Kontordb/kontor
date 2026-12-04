@@ -1,0 +1,19 @@
+[package]
+name = "kontor-wire"
+description = "Messages between a Kontor client and a storage node, and both ends of the exchange (spec doc 15 §9)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-crypto = { path = "../kontor-crypto" }
+kontor-log = { path = "../kontor-log" }
+kontor-page = { path = "../kontor-page" }
+kontor-types = { path = "../kontor-types" }
+
+[lints]
+workspace = true

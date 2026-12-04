@@ -13,7 +13,6 @@ pub mod check;
 pub mod codec;
 pub mod control;
 pub mod log;
-pub mod msg;
 pub mod resolver;
 pub mod state;
 pub mod store;

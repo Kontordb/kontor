@@ -618,6 +618,7 @@ dependencies = [
  "kontor-node",
  "kontor-sim",
  "kontor-types",
+ "kontor-wire",
 ]
 
 [[package]]
@@ -663,6 +664,17 @@ dependencies = [
 [[package]]
 name = "kontor-types"
 version = "0.0.0"
+
+[[package]]
+name = "kontor-wire"
+version = "0.0.0"
+dependencies = [
+ "kontor-caps",
+ "kontor-crypto",
+ "kontor-log",
+ "kontor-page",
+ "kontor-types",
+]
 
 [[package]]
 name = "libc"

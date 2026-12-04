@@ -19,6 +19,7 @@ kontor-types = { path = "../kontor-types" }
 [dev-dependencies]
 kontor-exec = { path = "../kontor-exec" }
 kontor-sim = { path = "../kontor-sim" }
+kontor-wire = { path = "../kontor-wire" }
 
 [lints]
 workspace = true

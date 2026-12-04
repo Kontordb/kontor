@@ -12,20 +12,20 @@ extern crate alloc;
 use alloc::rc::Rc;
 use core::cell::Cell;
 
-use kontor_caps::Share as _;
+use kontor_caps::{BlockReader as _, BlockStore as _, PageBuf, SegmentPos, Share as _};
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Op, Opening, Signer, Value};
 use kontor_crypto::{V1Chacha, sig};
 use kontor_kv::{Engine, KvError, Mirrors};
 use kontor_log::control::{Entry, Mode, Role};
 use kontor_log::log::{CommitFrame, NodeApi as _};
-use kontor_log::msg::{Remote, Transport, serve};
 use kontor_log::store::{F_COMMIT, F_CONTROL, Frame, Store};
 use kontor_node::Node;
 use kontor_sim::{
     ClockFaults, DiskFaults, Sim, SimBlockStore, SimDisk, SimEntropy, SimRng, SimWallClock,
 };
 use kontor_types::{DomainId, KeyspaceId, PageSize};
+use kontor_wire::{Remote, Transport, serve};
 
 type S = V1Chacha;
 type Server = Node<S, SimBlockStore, SimWallClock>;
@@ -119,6 +119,26 @@ impl World {
             .await
             .unwrap();
         c
+    }
+
+    /// A node recovered from a copy of this one's disk.
+    async fn restarted(&self) -> Server {
+        let copy = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(5));
+        let (from, to) = (self.disk.store(), copy.store());
+        for i in 0..u64::try_from(self.disk.len()).unwrap() {
+            let mut page = PageBuf::zeroed(SIZE).unwrap();
+            let at = SegmentPos::new(i / 64, i % 64);
+            from.read(at, &mut page).await.unwrap();
+            to.append(&page).await.unwrap();
+        }
+        let store = Store::new(vec![to], SIZE).unwrap();
+        let mut node = Node::new(store, vec![self.clock.share()]);
+        let scan = node.scan().await.unwrap();
+        for f in scan.frames {
+            node.replay(f.id, f.kind, &f.payload, false).await.unwrap();
+        }
+        node.finish_recovery(scan.end, scan.max_id).await.unwrap();
+        node
     }
 
     async fn open(&mut self) -> Result<Remotely, KvError> {
@@ -274,5 +294,29 @@ fn a_hostile_client_cannot_damage_the_log() {
             let want = Some(Value::Bytes(v.to_vec()));
             assert_eq!(kv.get(p, k, None).await, Ok(want));
         }
+    });
+}
+
+/// A node that restarts without its newest commit must not go on as if it had
+/// never acknowledged it: a client that saw the commit notices.
+#[test]
+fn a_connected_client_notices_a_lost_commit() {
+    run(4, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        // The node as it was before the last commit.
+        let before = w.restarted().await;
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        c.commit(t, &w.dave).await.unwrap();
+        w.wire.node.set(Some(before));
+
+        let mut t = c.begin(p).unwrap();
+        t.put(b"b", b"2");
+        let r = c.commit(t, &w.dave).await;
+        assert!(r.is_err(), "{r:?}");
     });
 }

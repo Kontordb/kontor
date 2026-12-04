@@ -5,6 +5,10 @@
 //! authenticated: a client verifies what it reads from the log, and the
 //! transport keeps outsiders away.
 
+#![no_std]
+
+extern crate alloc;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -15,12 +19,12 @@ use kontor_page::manifest::{RebuildManifest, RebuildSignature, SignedLogManifest
 use kontor_page::page::page_hash;
 use kontor_types::{LogTime, PageNo, PageSize, PartitionId};
 
-use crate::KvError;
-use crate::check::PageSource;
-use crate::codec::{Reader, Writer};
-use crate::control::Entry as ControlEntry;
-use crate::log::{Appended, NodeApi, Rebuilt, padded, trimmed};
-use crate::store::Frame;
+use kontor_log::KvError;
+use kontor_log::check::PageSource;
+use kontor_log::codec::{Reader, Writer};
+use kontor_log::control::Entry as ControlEntry;
+use kontor_log::log::{Appended, NodeApi, Rebuilt, padded, trimmed};
+use kontor_log::store::Frame;
 
 const HELLO: u8 = 1;
 const PAGE: u8 = 2;
