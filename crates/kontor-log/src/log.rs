@@ -241,7 +241,7 @@ impl<S: CipherSuite> CommitFrame<S> {
 }
 
 /// A page with its trailing zero bytes dropped: how a commit frame embeds
-/// its log pages, whose bodies end in zero padding (P-39). Reading pads
+/// its log pages, whose bodies end in zero padding (D-226). Reading pads
 /// them back to the page size, and the page hash is checked as usual.
 pub fn trimmed(page: &[u8]) -> &[u8] {
     let n = page

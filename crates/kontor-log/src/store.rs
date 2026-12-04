@@ -562,7 +562,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
     /// Appends a frame whose payload holds pages: each `(hash, offset,
     /// len)` is a page's bytes, trailing zeros trimmed. The pages are then
-    /// read from the frame (P-39: a commit's log pages share its slot).
+    /// read from the frame (D-226: a commit's log pages share its slot).
     pub async fn put_frame_with_pages(
         &mut self,
         kind: u8,
@@ -745,7 +745,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             }
         }
         // A transient read fault can hide a slot without leaving a gap
-        // (P-37): a stale read serves another position's bytes, which show
+        // (D-224): a stale read serves another position's bytes, which show
         // up as a second copy on the same mirror, and a flipped bit leaves
         // bytes that do not parse. If the hidden slot belonged to a frame
         // abandoned in a crash, recovery would not void it and would reuse

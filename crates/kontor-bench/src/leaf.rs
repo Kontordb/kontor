@@ -3,7 +3,7 @@
 //!
 //! Sizes come from the real encoders: kontor-page's `Limits`,
 //! `record_ct_len` and `LeafEntry::encoded_len`, with the engine's packing
-//! rule (split pages filled to three quarters, P-32). The alternatives are
+//! rule (split pages filled to three quarters, D-219). The alternatives are
 //! modelled on top of them:
 //!
 //! - **Prefix compression** stores each key (and each internal separator)
@@ -120,7 +120,7 @@ struct Row {
 }
 
 /// The sealed length of a record entry. Size classes are powers of two
-/// capped at `max_outer` (D-183, P-24); a larger record, which today
+/// capped at `max_outer` (D-183, D-211); a larger record, which today
 /// cannot be stored, is padded to the next power of two. Equal to
 /// `record_ct_len` where that accepts the record, which [`rows`] checks.
 fn ct_len(key: usize, value: usize, path: usize, max_outer: usize) -> usize {
@@ -173,7 +173,7 @@ fn rows(
         };
         let ct = match record_ct_len(&input, limits) {
             Ok(real) if real == model => real,
-            // Larger than a leaf can hold inline (P-24): only out of line.
+            // Larger than a leaf can hold inline (D-211): only out of line.
             Err(_) if model > limits.max_outer.saturating_add(TAG_LEN) => model,
             _ => return Err(BenchError::Model),
         };
@@ -520,7 +520,7 @@ fn inline_table(out: &mut String) -> Result<(), BenchError> {
          whose sealed entry is in a larger size class than the threshold keeps \
          its key, address and IV in the leaf and its ciphertext out of line, \
          either in chunk pages of its own or packed into shared value pages. \
-         \"Only above the leaf limit\" is the current rule (P-24) plus chunk \
+         \"Only above the leaf limit\" is the current rule (D-211) plus chunk \
          pages (D-51) for what a leaf cannot hold. Space counts whole pages ({} B header \
          and tag included) against keys plus values. Mixed values: 90% \
          100 B, 9% 2000 B, 1% 12000 B.\n",

@@ -107,7 +107,7 @@ against 1.8 ms for PostgreSQL and 1.1 to 1.2 ms for etcd, and 0.16 to
 0.7 ms for the embedded engines. Without syncing, a commit costs about
 400 us of CPU, most of it the author's hybrid signature and its
 verification (D-167). An author submitting its own transaction signs
-once (P-39), which took about 30% off.
+once (D-226), which took about 30% off.
 
 **Point reads are 10 to 36 us**, against PostgreSQL's 84 to 88 us and
 etcd's 600 us, and 0.3 to 2.4 us for the embedded engines. The engine

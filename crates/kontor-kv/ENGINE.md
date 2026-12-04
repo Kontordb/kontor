@@ -2,8 +2,7 @@
 
 How the single-process engine (spec doc 13 §4, W6) stores its state and
 recovers it. The spec decides what the engine must guarantee; this file
-records how M0 does it. Choices not yet in the spec are listed at the end
-as proposals.
+records how M0 does it. The decisions it led to are listed at the end.
 
 ## Storage
 
@@ -139,7 +138,7 @@ keys:
 2. The manifest signature.
 3. Every page hash.
 4. The author's statement signature, and the author's capability (a
-   shred grant for shreds). A self-submitted statement (P-39) has no
+   shred grant for shreds). A self-submitted statement (D-226) has no
    signature of its own: the verified manifest covers it, and either its
    submitter is the author, or it carries the author's original
    submitter statement from before a re-encryption. `Engine::commit`
@@ -314,18 +313,18 @@ Log time is the median of the readable wall clocks (the node's own and
 any witnesses), never below the last log time. Readings more than 5 s
 apart are counted as disagreements.
 
-## Proposals (not yet in the spec)
+## Decisions
 
-These are recorded in the spec repo as proposals P-29 to P-37:
+From the spec's decision log, D-216 to D-224:
 
-| Proposal | Choice |
+| Decision | Choice |
 |----------|--------|
-| P-29 | Engine metadata as checksummed, sequential, multi-slot frames, with void markers. |
-| P-30 | Crash-only engine: any I/O error during a commit poisons it until reopened. |
-| P-31 | Checkpoint-based rollback detection at open. |
-| P-32 | Splits-only trees with kept empty leaves; leaves packed to three quarters on split. |
-| P-33 | Control-log entry set and encoding. |
-| P-34 | Log time as the median of wall clocks, made monotonic. |
-| P-35 | Tombstone ID input `tag ‖ generation`. |
-| P-36 | Recovery scrubs frames and referenced pages to every mirror, and repairs are synced. |
-| P-37 | Before voiding frames or declaring data lost, recovery and reads re-read the mirrors to rule out transient read faults; the checkpoint is checked before recovery writes anything. |
+| D-216 | Engine metadata as checksummed, sequential, multi-slot frames, with void markers. |
+| D-217 | Crash-only engine: any I/O error during a commit poisons it until reopened. |
+| D-218 | Checkpoint-based rollback detection at open. |
+| D-219 | Splits-only trees with kept empty leaves; leaves packed to three quarters on split. |
+| D-220 | Control-log entry set and encoding. |
+| D-221 | Log time as the median of wall clocks, made monotonic. |
+| D-222 | Tombstone ID input `tag ‖ generation`. |
+| D-223 | Recovery scrubs frames and referenced pages to every mirror, and repairs are synced. |
+| D-224 | Before voiding frames or declaring data lost, recovery and reads re-read the mirrors to rule out transient read faults; the checkpoint is checked before recovery writes anything. |

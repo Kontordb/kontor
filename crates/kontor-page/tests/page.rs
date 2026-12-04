@@ -196,7 +196,7 @@ fn log_round_trip_all_suites() {
     round_trip::<V1Fips>(PageSize::DEFAULT, 5, 40);
 }
 
-/// P-39: a transaction its author submits itself has one signature, the
+/// D-226: a transaction its author submits itself has one signature, the
 /// author's submitter statement, and keeps proof of authorship when its
 /// pages are re-encrypted and resubmitted by someone else.
 #[test]

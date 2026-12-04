@@ -17,7 +17,7 @@ the simulator's in-memory disks: CPU cost only, no device latency.
 
 ## Conclusions
 
-### Q-10.1: leaf entry encoding (proposal P-38)
+### Q-10.1: leaf entry encoding (D-225)
 
 **Keep full keys: no prefix compression in format version 1.**
 
@@ -29,11 +29,11 @@ the simulator's in-memory disks: CPU cost only, no device latency.
 - Restoring keys would add about 15% to decoding a leaf (0.4 us on 2.5 us
   for a 16 KiB page), which is small, but entry sizes would depend on their
   neighbours: the canonical-form rules, the engine's packing and the
-  P-24 size limit all get more complex for a gain that is mostly zero.
+  D-211 size limit all get more complex for a gain that is mostly zero.
 - `format_version` allows revisiting this if real key sets turn out to be
   long and structured.
 
-**Inline values up to the leaf limit (P-24); values a leaf cannot hold go
+**Inline values up to the leaf limit (D-211); values a leaf cannot hold go
 to chunk pages (D-51).**
 
 - Moving values to chunk pages of their own is never better and often much
@@ -61,7 +61,7 @@ option above changes that much. For a 46-byte key and a 128-byte value
 | Leaf entry framing outside it (key length, kind, address, position, IV, length) | 85 |
 | **Leaf entry** | **403** (2.3x) |
 
-Split leaves are then filled to three quarters (P-32), and each page
+Split leaves are then filled to three quarters (D-219), and each page
 carries a 156-byte header and tag: about 3.1x in all. Power-of-two size
 classes cost up to 2x on their own (a 2 KiB value seals to 4 KiB), and a
 transaction of 16 records adds a 128-byte Merkle path to each entry. These
@@ -173,7 +173,7 @@ read penalty and let rebuilds run far less often; deep erasure (doc 14
 
 ### Value inlining threshold
 
-100000 rows, tenant/uuid keys, one record per transaction. A row whose sealed entry is in a larger size class than the threshold keeps its key, address and IV in the leaf and its ciphertext out of line, either in chunk pages of its own or packed into shared value pages. "Only above the leaf limit" is the current rule (P-24) plus chunk pages (D-51) for what a leaf cannot hold. Space counts whole pages (156 B header and tag included) against keys plus values. Mixed values: 90% 100 B, 9% 2000 B, 1% 12000 B.
+100000 rows, tenant/uuid keys, one record per transaction. A row whose sealed entry is in a larger size class than the threshold keeps its key, address and IV in the leaf and its ciphertext out of line, either in chunk pages of its own or packed into shared value pages. "Only above the leaf limit" is the current rule (D-211) plus chunk pages (D-51) for what a leaf cannot hold. Space counts whole pages (156 B header and tag included) against keys plus values. Mixed values: 90% 100 B, 9% 2000 B, 1% 12000 B.
 
 | page | values | out of line | pages | space | pages, packed | space, packed | pages per lookup |
 | --- | --- | --- | --- | --- | --- | --- | --- |

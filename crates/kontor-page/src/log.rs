@@ -146,7 +146,7 @@ impl<D: DigestBytes> Statement<D> {
 }
 
 /// The transaction envelope: a statement with its author's signature, or,
-/// for a transaction its author submits itself, the statement alone (P-39):
+/// for a transaction its author submits itself, the statement alone (D-226):
 /// the author's submitter statement over the manifest then covers it, and
 /// one signature serves as both.
 pub struct SignedStatement<S: CipherSuite> {
@@ -179,7 +179,7 @@ impl<S: CipherSuite> SignedStatement<S> {
     }
 
     /// A statement its author will submit itself, so that the author's
-    /// submitter statement is its only signature (P-39). Only that author
+    /// submitter statement is its only signature (D-226). Only that author
     /// can submit it: [`crate::txn::assemble`] refuses anyone else.
     pub const fn self_submitted(statement: Statement<S::Digest>) -> Self {
         Self {

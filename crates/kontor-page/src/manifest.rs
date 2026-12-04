@@ -99,13 +99,13 @@ pub struct SignedLogManifest<S: CipherSuite> {
     signature: sig::Signature<S>,
     /// For a self-submitted statement whose pages were re-encrypted and
     /// resubmitted by someone else: the author's original submitter
-    /// statement (P-39).
+    /// statement (D-226).
     author_proof: Option<AuthorProof<S>>,
 }
 
 /// The author's submitter statement for a self-submitted transaction,
 /// kept when its pages are re-encrypted (re-keying, doc 14 §7) and the new
-/// manifest is signed by someone else (P-39). It still proves authorship:
+/// manifest is signed by someone else (D-226). It still proves authorship:
 /// the author signed `H(statement) || m` with `m` the original manifest's
 /// hash, and the statement is unchanged.
 pub struct AuthorProof<S: CipherSuite> {
@@ -200,7 +200,7 @@ impl<S: CipherSuite> SignedLogManifest<S> {
     }
 
     /// What a re-encryption must keep for the self-submitted envelope this
-    /// manifest covers (P-39): the author proof it already carries, or, if
+    /// manifest covers (D-226): the author proof it already carries, or, if
     /// the author submitted it, the author's own submitter statement.
     pub fn carry(&self) -> Result<Option<AuthorProof<S>>, FormatError> {
         if let Some(p) = &self.author_proof {

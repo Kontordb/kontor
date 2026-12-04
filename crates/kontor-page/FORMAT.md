@@ -5,14 +5,14 @@ Byte layouts implemented by `kontor-page`, following spec doc 14 §9
 length: 32 for `0x0001` and `0x0002`, 48 for `0x0003`. Every decoder
 rejects non-canonical input: trailing bytes, non-zero padding, unsorted
 keys or sets, and unknown codes. Choices the specification left open are
-marked **(P-n)** and recorded as proposals in the spec's decision log.
+marked **(D-n)**, with their numbers in the spec's decision log.
 
 ## Header (140 bytes)
 
 | Offset | Field | Size | Log page | Tree page |
 |--------|-------|------|----------|-----------|
 | 0 | `magic` | 4 | `KNTR` | `KNTR` |
-| 4 | `format_version` | 2 | 1 **(P-18)** | 1 |
+| 4 | `format_version` | 2 | 1 **(D-205)** | 1 |
 | 6 | `suite_id` | 2 | | |
 | 8 | `domain_id` | 16 | | |
 | 24 | `keyspace_id` | 16 | | |
@@ -26,7 +26,7 @@ marked **(P-n)** and recorded as proposals in the spec's decision log.
 | 108 | `siv` | 32 | zero | synthetic IV |
 
 The page kind is not a field: the all-zero author ID is reserved, so a
-non-zero author marks a log page **(P-18)**. Fields a kind does not use
+non-zero author marks a log page **(D-205)**. Fields a kind does not use
 must be zero.
 
 Page hash: `H("kontor/v1/page-hash" || page)` over the whole page.
@@ -43,7 +43,7 @@ node_type u8 (1 leaf, 2 internal) || level u8 || count u16 || items || zeros
 
 Internal item: `key_len u16 || separator || page_no u64 || version u64 ||
 hash (D)`. The first separator is empty; separators strictly increase.
-Keys are at most 512 bytes **(P-19)**.
+Keys are at most 512 bytes **(D-206)**.
 
 Leaf item: `key_len u16 || key || kind u8 || fields || siv (32) || ct_len
 u32 || ciphertext`, keys strictly increasing.
@@ -55,7 +55,7 @@ u32 || ciphertext`, keys strictly increasing.
 
 A record leaf entry carries the epoch the record was submitted in, besides
 the fields doc 14 §4 lists, because the entry's key and associated data
-depend on it **(P-20)**. `position` is the record's own log position, which
+depend on it **(D-207)**. `position` is the record's own log position, which
 is the row's last write as of the rebuild (doc 14 §6). `subject` is `0`, or
 `1 || tag (16) || generation u32`.
 
@@ -65,13 +65,13 @@ is the row's last write as of the rebuild (doc 14 §6). `subject` is `0`, or
 
 `op u8 || key_len u16 || key || value_len u32 || value`. Operations: 1 put,
 2 delete (empty value), 3 counter add (8-byte signed delta), 4 shred (key =
-16-byte subject tag, value = 4-byte generation) **(P-21)**.
+16-byte subject tag, value = 4-byte generation) **(D-208)**.
 
-### Record entry: two layers (P-22)
+### Record entry: two layers (D-209)
 
 Associated data (55 bytes): `0x01 || partition_id || epoch || author_id ||
 seq || page_index u32 || record_index u16`. `record_index` counts records in
-the whole transaction, so it is also the Merkle leaf index **(P-23)**.
+the whole transaction, so it is also the Merkle leaf index **(D-210)**.
 
 Outer layer, under `N_e`, padded with zeros to a size class:
 
@@ -88,7 +88,7 @@ generation an entry belongs to.
 
 Size classes: 128, 256, 512, … bytes, capped at the largest outer
 plaintext a leaf can hold next to a 512-byte key, which is also a class
-**(P-24)**.
+**(D-211)**.
 
 ### Merged value
 
@@ -110,7 +110,7 @@ body = env_len u32 || envelope fragment || count u16
 
 The envelope fills pages first; each entry goes on the current page if it
 fits, otherwise on the next. Entries never straddle pages. The layout is
-unique, and readers check it **(P-25)**.
+unique, and readers check it **(D-212)**.
 
 ### Envelope: the author content statement
 
@@ -124,11 +124,11 @@ version u8 (1) || partition_id || author_id || seq u64 || kind u8
 
 The signature, context `txn`, covers every field before it except the
 version byte. Kinds: 1 serializable, 2 mergeable, 3 shred. The statement
-also signs the kind and record count **(P-26)**.
+also signs the kind and record count **(D-213)**.
 
 `R` is the root of the commitment tree over `c_i = H("kontor/v1/commit" ||
 r_i || blind_i)`, with RFC 9162 shape and `H("kontor/v1/merkle-node" || l
-|| r)` for interior nodes **(P-27)**.
+|| r)` for interior nodes **(D-214)**.
 
 ## Manifests and chains
 
@@ -144,7 +144,7 @@ domain || keyspace || partition || author_id || seq || epoch
 signature)`. The submitter signs, with context `submit`, `statement_hash ||
 H("kontor/v1/manifest" || "log" || manifest fields)`. The submitter
 statement lives in the manifest, not in the pages, because the manifest
-lists the pages' hashes **(P-28)**.
+lists the pages' hashes **(D-215)**.
 
 **Log link** (D-149, D-173): `position u64 || log_time u64 || control_pos
 u64 || manifest_hash (D) || prev (D)`. The chain hash is

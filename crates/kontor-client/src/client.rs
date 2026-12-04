@@ -721,7 +721,7 @@ where
     }
 
     /// [`Client::prepare`]; `own`: the author will submit it itself, so
-    /// the statement is not signed on its own (P-39).
+    /// the statement is not signed on its own (D-226).
     async fn prepare_as(
         &mut self,
         author: &Signer<S>,

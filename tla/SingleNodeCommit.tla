@@ -253,7 +253,7 @@ RecoverStart ==
                     Cardinality({c \in kept : c.kind = "commit" /\ c.p = p})]
         /\ applied' = kept
         /\ dropped' = dropped \cup ({pr[2] : pr \in sc.pairs} \ kept)
-        \* Scrub copies are synced before the open returns (P-36).
+        \* Scrub copies are synced before the open returns (D-223).
         /\ disk' = [m \in Mirrors |->
                     disk[m] \cup {x \in seen : x.f \in seq /\ x \notin vol[m]}]
         /\ status' = "recovering"

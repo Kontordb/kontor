@@ -82,7 +82,7 @@ pub fn commit_and_sign<'a, S: CipherSuite, E: Entropy>(
 
 /// Commits to records with fresh blinds for a transaction its author will
 /// submit itself: the statement is not signed on its own, since the
-/// author's submitter statement will cover it (P-39). Saves a signature
+/// author's submitter statement will cover it (D-226). Saves a signature
 /// and its verification per transaction.
 pub fn commit_own<'a, S: CipherSuite, E: Entropy>(
     meta: &TxMeta,
@@ -233,7 +233,7 @@ pub fn assemble<S: CipherSuite, E: Entropy>(
 /// re-sealed entries keep their lengths, so every entry keeps its page and
 /// record address. `carried` is what the replaced manifest carries for
 /// its envelope ([`SignedLogManifest::carry`]): a self-submitted envelope
-/// keeps its author's submitter statement (P-39).
+/// keeps its author's submitter statement (D-226).
 #[expect(
     clippy::too_many_arguments,
     reason = "every input is a distinct part of the transaction"
