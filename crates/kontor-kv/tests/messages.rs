@@ -76,6 +76,24 @@ struct Wire {
 
 type Forge = Box<dyn FnMut(&[u8], &mut Vec<u8>)>;
 
+/// The first log frame of this kind in the answer to request 10. Each is an
+/// id, a kind, a length and a payload.
+fn frame_of<'a>(request: &[u8], answer: &'a mut [u8], kind: u8) -> Option<&'a mut [u8]> {
+    if request.first() != Some(&10) {
+        return None;
+    }
+    let mut rest = answer.get_mut(1..)?;
+    loop {
+        let len = rest.get(9..13)?.try_into().unwrap();
+        let len = usize::try_from(u32::from_be_bytes(len)).unwrap();
+        let (frame, more) = rest.split_at_mut_checked(len.checked_add(13)?)?;
+        if frame.get(8) == Some(&kind) {
+            return Some(frame);
+        }
+        rest = more;
+    }
+}
+
 /// Flips a bit, cuts the end off, or adds to it.
 fn mangle(rng: &mut SimRng, b: &mut Vec<u8>) {
     match rng.below(4) {
@@ -671,8 +689,7 @@ fn a_forging_node_is_caught() {
         put(&mut c, p, &w.dave, b"a", b"2").await;
         drop(c);
 
-        // Request 10 reads a frame, whose answer starts with its id and kind;
-        // request 2 reads a page.
+        // Request 10 reads frames; request 2 reads a page.
         let kinds = [F_CONTROL, F_COMMIT, F_REWRITE, F_RECERT, F_ACCEPT];
         for kind in kinds.into_iter().map(Some).chain([None]) {
             for part in [2, 3, 5] {
@@ -680,13 +697,13 @@ fn a_forging_node_is_caught() {
                 let count = Rc::clone(&seen);
                 *w.wire.forge.borrow_mut() = Some(Box::new(move |request, answer| {
                     let hit = match kind {
-                        Some(k) => request.first() == Some(&10) && answer.get(9) == Some(&k),
-                        None => request.first() == Some(&2),
+                        Some(k) => frame_of(request, answer, k),
+                        None => (request.first() == Some(&2)).then_some(&mut answer[..]),
                     };
-                    if hit {
+                    if let Some(bytes) = hit {
                         count.set(count.get() + 1);
-                        let at = answer.len() / part;
-                        *answer.get_mut(at).unwrap() ^= 4;
+                        let at = bytes.len() / part;
+                        *bytes.get_mut(at).unwrap() ^= 4;
                     }
                 }));
                 let r = match w.newcomer(w.wire.share()).await {
@@ -703,6 +720,28 @@ fn a_forging_node_is_caught() {
             }
         }
         *w.wire.forge.borrow_mut() = None;
+    });
+}
+
+/// Reading the log does not take a round trip for each entry.
+#[test]
+fn a_log_is_read_in_batches() {
+    run(19, |mut w| async move {
+        let mut c = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            put(&mut c, p, &w.dave, b"a", b"1").await;
+        }
+        drop(c);
+        w.wire.sent.borrow_mut().clear();
+        let o = w.newcomer(w.wire.share()).await.unwrap();
+        o.finish().await.unwrap();
+        let sent = w.wire.sent.borrow();
+        assert!(sent.iter().filter(|r| r.first() == Some(&10)).count() < 10);
     });
 }
 
@@ -1574,8 +1613,8 @@ fn reads_are_audited() {
 
         // The node cannot change its receipts afterwards.
         w.wire.forge.replace(Some(Box::new(|r, answer| {
-            if r.first() == Some(&10) && answer.get(9) == Some(&F_RECEIPTS) {
-                *answer.last_mut().unwrap() ^= 1;
+            if let Some(f) = frame_of(r, answer, F_RECEIPTS) {
+                *f.last_mut().unwrap() ^= 1;
             }
         })));
         let r = a.audit(Some(&auditor)).await;

@@ -10,6 +10,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
@@ -38,6 +39,10 @@ const PUT_REWRITES: u8 = 7;
 const RECERTIFY: u8 = 8;
 const RECLAIM: u8 = 9;
 const FRAME: u8 = 10;
+
+/// Log frames are sent until they have this many bytes, so that reading a log
+/// does not take a round trip for each.
+const FRAMES: usize = 1 << 20;
 
 /// Errors a client acts on, by code from 1. Any other arrives as `Corrupt`.
 const ERRORS: [KvError; 14] = [
@@ -72,6 +77,10 @@ pub trait Transport {
 pub struct Remote<S, T> {
     transport: T,
     page_size: PageSize,
+    /// Log frames received along with one that was asked for, and the
+    /// position they start at.
+    ahead: VecDeque<Frame>,
+    ahead_from: u64,
     suite: PhantomData<S>,
 }
 
@@ -85,6 +94,8 @@ impl<S: CipherSuite, T: Transport> Remote<S, T> {
         Ok(Self {
             transport,
             page_size,
+            ahead: VecDeque::new(),
+            ahead_from: 0,
             suite: PhantomData,
         })
     }
@@ -344,18 +355,24 @@ impl<S: CipherSuite, T: Transport> NodeApi<S> for Remote<S, T> {
     }
 
     async fn frame(&mut self, from: u64) -> Result<Option<Frame>, KvError> {
-        let mut w = request(FRAME);
-        w.put(&from.to_be_bytes());
-        let answer = self.call(w).await?;
-        if answer.is_empty() {
-            return Ok(None);
+        if from != self.ahead_from || self.ahead.is_empty() {
+            self.ahead.clear();
+            let mut w = request(FRAME);
+            w.put(&from.to_be_bytes());
+            let answer = self.call(w).await?;
+            let mut r = Reader::new(&answer);
+            while r.remaining() > 0 {
+                let id = u64::from_be_bytes(r.array()?);
+                let kind = r.u8()?;
+                let payload = r.bytes32()?.to_vec();
+                self.ahead.push_back(Frame { id, kind, payload });
+            }
         }
-        let mut r = Reader::new(&answer);
-        let id = u64::from_be_bytes(r.array()?);
-        let kind = r.u8()?;
-        let payload = r.bytes32()?.to_vec();
-        r.finish()?;
-        Ok(Some(Frame { id, kind, payload }))
+        let f = self.ahead.pop_front();
+        if let Some(f) = &f {
+            self.ahead_from = f.id.checked_add(1).ok_or(KvError::Corrupt)?;
+        }
+        Ok(f)
     }
 }
 
@@ -476,9 +493,12 @@ where
             Box::pin(node.reclaim(&dead)).await?;
         }
         FRAME => {
-            let from = u64::from_be_bytes(r.array()?);
+            let mut from = u64::from_be_bytes(r.array()?);
             r.finish()?;
-            if let Some(f) = Box::pin(node.frame(from)).await? {
+            let mut sent = 0usize;
+            while sent < FRAMES
+                && let Some(f) = Box::pin(node.frame(from)).await?
+            {
                 // Reading receipts would otherwise make more of them.
                 if f.kind != F_RECEIPTS {
                     node.served_frame(reader, f.id).await?;
@@ -486,6 +506,8 @@ where
                 out.put(&f.id.to_be_bytes())
                     .u8(f.kind)
                     .bytes32(&f.payload)?;
+                sent = sent.saturating_add(f.payload.len());
+                from = f.id.checked_add(1).ok_or(KvError::TooLarge)?;
             }
         }
         _ => return Err(KvError::Corrupt),
