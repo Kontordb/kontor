@@ -1,0 +1,455 @@
+//! `kontor`: a domain of one's own, on a storage node that is not trusted.
+//!
+//! ```text
+//! kontor key     --dir <directory> --log <name>
+//! kontor init    --dir <directory> --node <identity>@<address>
+//!                (--witness <name>=<identity>@<address> | --no-witness)
+//! kontor sql     --dir <directory> [<statement>]
+//! kontor forget  --dir <directory> <data subject>
+//! kontor tend    --dir <directory>
+//! kontor recover (as init)
+//! ```
+//!
+//! `key` makes the device's keys and prints what the node and the witness have
+//! to be started with. `init` creates the domain and prints its recovery code:
+//! whoever has the code can read everything. `recover` asks for it on standard
+//! input, on a new device that used `key` with the same log name.
+//!
+//! `sql` reads statements from standard input unless it is given one. Each ends
+//! with a semicolon at the end of a line. `forget` makes a person's rows
+//! unreadable, which `tend` completes. Run `tend` daily.
+//!
+//! The witness shows whether the node hides anything (D-125). To do without one
+//! has to be asked for.
+
+#![cfg(unix)]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use core::net::SocketAddr;
+use std::io::{BufRead as _, Write as _};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use kontor_caps::{Entropy as _, PeerIdentity, SecretStore as _};
+use kontor_client::database::{Answer, Database, subject};
+use kontor_client::keytree::Custody;
+use kontor_client::{Client, Opening, Signer};
+use kontor_crypto::{HolderKey, V1Aes, kem};
+use kontor_exec::{Executor, Fifo};
+use kontor_host_std::{FileBlockStore, FileSecrets, OsEntropy, TlsDialer, TransportKey};
+use kontor_ir::{Statement, Value};
+use kontor_log::KvError;
+use kontor_log::check::PageSource as _;
+use kontor_log::control::Role;
+use kontor_log::recovery::{Holder, Kind, Plan};
+use kontor_mls::MlsMember;
+use kontor_server::{hex, key_bytes};
+use kontor_types::DomainId;
+use kontor_wire::{Dialed, Remote, RemoteWitness};
+use kontor_witness::note::{NoteKey, Verifier};
+use zeroize::Zeroizing;
+
+type S = V1Aes;
+type Node = Remote<S, Dialed<TlsDialer>>;
+type Me = Client<S, Node, FileBlockStore, OsEntropy>;
+
+/// Pages per segment file.
+const SLOTS: u64 = 4096;
+/// Milliseconds.
+const DAY: u64 = 86_400_000;
+
+type Failure = Box<dyn core::error::Error>;
+
+/// A machine to reach.
+#[derive(Clone, Copy)]
+struct Peer {
+    identity: PeerIdentity,
+    address: SocketAddr,
+}
+
+impl Peer {
+    fn read(s: &str) -> Option<Self> {
+        let (id, address) = s.split_once('@')?;
+        Some(Self {
+            identity: PeerIdentity::from_bytes(key_bytes(id)?),
+            address: address.parse().ok()?,
+        })
+    }
+}
+
+struct Options {
+    dir: PathBuf,
+    /// Options by name, for `init` to keep.
+    set: BTreeMap<String, String>,
+    words: Vec<String>,
+}
+
+fn options(args: impl Iterator<Item = String>) -> Result<Options, Failure> {
+    let (mut set, mut words) = (BTreeMap::new(), Vec::new());
+    let mut args = args.skip(1);
+    while let Some(a) = args.next() {
+        match a.strip_prefix("--") {
+            None => words.push(a),
+            Some("no-witness") => {
+                set.insert("no-witness".into(), String::new());
+            }
+            Some(name @ ("dir" | "log" | "node" | "witness")) => {
+                let v = args.next().ok_or(format!("{a} needs a value"))?;
+                set.insert(name.into(), v);
+            }
+            Some(_) => return Err(format!("unknown option {a}").into()),
+        }
+    }
+    let dir = set.remove("dir").ok_or("--dir is required")?;
+    Ok(Options {
+        dir: dir.into(),
+        set,
+        words,
+    })
+}
+
+/// This device's keys, and how to reach the others.
+struct Device {
+    dir: PathBuf,
+    transport: [u8; 32],
+    log: NoteKey,
+    me: Signer<S>,
+    /// Rebuilds are checked by a second principal. With one device, it is the
+    /// same one.
+    second: Signer<S>,
+    node: Option<Peer>,
+    witness: Option<(Verifier, Peer)>,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the composition root keeps its own settings (D-66)"
+)]
+impl Device {
+    /// Makes the device's keys.
+    fn create(o: &Options) -> Result<(), Failure> {
+        std::fs::create_dir_all(&o.dir)?;
+        let mut store = FileSecrets::new(o.dir.join("device"));
+        if !store.load()?.is_empty() {
+            return Err("there is a device already".into());
+        }
+        let mut e = OsEntropy::open()?;
+        let mut secrets = Zeroizing::new(vec![0; 64]);
+        secrets.reserve_exact(140);
+        e.fill(&mut secrets)?;
+        for _ in 0..2 {
+            let (_, code) = HolderKey::<S>::generate(&mut e)?;
+            secrets.extend_from_slice(code.as_bytes());
+        }
+        store.replace(&secrets)?;
+        Self::keep(&o.dir, &o.set)
+    }
+
+    fn keep(dir: &std::path::Path, set: &BTreeMap<String, String>) -> Result<(), Failure> {
+        let lines: Vec<String> = set.iter().map(|(k, v)| format!("{k} {v}\n")).collect();
+        std::fs::write(dir.join("settings"), lines.concat())?;
+        Ok(())
+    }
+
+    /// The device, with settings from before and those in `o`.
+    fn load(o: &Options) -> Result<Self, Failure> {
+        let mut store = FileSecrets::new(o.dir.join("device"));
+        let secrets = Zeroizing::new(store.load()?);
+        let damaged = || "no device here: run `kontor key`";
+        let (transport, rest) = secrets.split_first_chunk().ok_or_else(damaged)?;
+        let (log, codes) = rest.split_first_chunk().ok_or_else(damaged)?;
+        let codes = str::from_utf8(codes)?;
+        let half = codes.len().checked_div(2).unwrap_or(0);
+        let (a, b) = codes.split_at_checked(half).ok_or_else(damaged)?;
+        let signer = |code| HolderKey::<S>::from_code(code).map(|k| Signer::new(k.sign));
+
+        let text = std::fs::read_to_string(o.dir.join("settings"))?;
+        let mut set: BTreeMap<String, String> = text
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        set.extend(o.set.clone());
+        Self::keep(&o.dir, &set)?;
+        let name = set.get("log").ok_or("--log is required")?;
+        let node = set.get("node").map(|n| Peer::read(n).ok_or("--node"));
+        let witness = set.get("witness").map(|w| {
+            let (name, peer) = w.split_once('=').ok_or("--witness")?;
+            let peer = Peer::read(peer).ok_or("--witness")?;
+            let known = Verifier::witness(name, &peer.identity.to_bytes());
+            Ok::<_, &str>((known.ok_or("--witness")?, peer))
+        });
+        let witness = witness.transpose()?;
+        if node.is_some() && witness.is_none() && !set.contains_key("no-witness") {
+            return Err("--witness or --no-witness is required".into());
+        }
+        Ok(Self {
+            dir: o.dir.clone(),
+            transport: *transport,
+            log: NoteKey::log(name, log).ok_or("--log: not a usable name")?,
+            me: signer(a)?,
+            second: signer(b)?,
+            node: node.transpose()?,
+            witness,
+        })
+    }
+
+    fn key(&self) -> Result<TransportKey, Failure> {
+        Ok(TransportKey::from_seed(&self.transport)?)
+    }
+
+    fn dial(&self, to: Peer) -> Result<Dialed<TlsDialer>, Failure> {
+        let known = BTreeMap::from([(to.identity, to.address)]);
+        let dialer = TlsDialer::new(self.key()?, known);
+        Ok(Dialed::new(dialer, to.identity))
+    }
+
+    /// A connection to the node, and this client's own storage.
+    async fn parts(&self) -> Result<(Node, Vec<FileBlockStore>, Custody<S>), Failure> {
+        let to = self.node.ok_or("--node is required")?;
+        let node = Remote::connect(self.dial(to)?).await?;
+        let home = FileBlockStore::open(&self.dir.join("data"), node.page_size(), SLOTS)?;
+        let roots = FileSecrets::new(self.dir.join("roots"));
+        Ok((node, vec![home], Custody::stored(Box::new(roots))?))
+    }
+
+    /// Checks with the witness that the node hides nothing.
+    async fn attest(&self, c: &mut Me) -> Result<(), Failure> {
+        if let Some((known, at)) = &self.witness {
+            let mut w = RemoteWitness(self.dial(*at)?);
+            let r = Box::pin(c.attest(&mut w, known, &self.log)).await;
+            r.map_err(distrust)?;
+        }
+        Ok(())
+    }
+
+    async fn check(
+        &self,
+        o: &mut Opening<S, Node, FileBlockStore, OsEntropy>,
+    ) -> Result<(), Failure> {
+        Box::pin(o.catch_up()).await?;
+        if let Some((known, at)) = &self.witness {
+            let mut w = RemoteWitness(self.dial(*at)?);
+            let r = Box::pin(o.attest(&mut w, known, &self.log)).await;
+            r.map_err(distrust)?;
+        }
+        Ok(o.check(None)?)
+    }
+
+    async fn open(&self) -> Result<Me, Failure> {
+        let (node, home, custody) = self.parts().await?;
+        let mut o = Opening::new(node, home, OsEntropy::open()?, custody).await?;
+        let saved = o.stored_group()?.ok_or("the domain was not set up")?;
+        let group = MlsMember::load(saved, OsEntropy::open()?)?;
+        o.join(Box::new(group))?;
+        self.check(&mut o).await?;
+        Ok(Box::pin(o.finish()).await?)
+    }
+
+    async fn init(&self) -> Result<(), Failure> {
+        let mut e = OsEntropy::open()?;
+        let mut domain = [0; 16];
+        e.fill(&mut domain)?;
+        let domain = DomainId::from_bytes(domain);
+        let (code, text) = HolderKey::<S>::generate(&mut e)?;
+        let (node, home, custody) = self.parts().await?;
+        let admins = [&self.me, &self.second];
+        let c = Client::create(node, home, e, custody, domain, &admins, 1);
+        let mut c = Box::pin(c).await?;
+        let group = MlsMember::found(domain, self.me.id(), OsEntropy::open()?)?;
+        c.found_group(Box::new(group)).await?;
+        c.grant_shred(&self.me, self.me.id()).await?;
+        let plan = Plan::new(1, vec![Holder::new(Kind::Code, &code)?]);
+        Box::pin(c.set_recovery(&self.me, plan, Vec::new())).await?;
+        let present = Box::pin(c.check_holder(&code)).await?;
+        c.confirm_holder(&self.me, present).await?;
+        self.attest(&mut c).await?;
+        say(&format!("recovery code: {}", text.as_str()))
+    }
+
+    async fn recover(&self) -> Result<(), Failure> {
+        let mut line = Zeroizing::new(String::new());
+        std::io::stdin().lock().read_line(&mut line)?;
+        let code = HolderKey::<S>::from_code(line.trim())?;
+        let mut e = OsEntropy::open()?;
+        let (secret, public) = kem::generate(&mut e)?;
+        let (node, home, custody) = self.parts().await?;
+        let mut o = Opening::guest(node, home, e, custody).await?;
+        self.check(&mut o).await?;
+        let mut c = Box::pin(o.finish()).await?;
+        let device = self.me.verifying_key();
+        let shares = Box::pin(c.approve_recovery(&code, &device, &public)).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let lost: Vec<_> = c.control().admins().iter().map(|(id, _)| *id).collect();
+        let group = MlsMember::found(domain, self.me.id(), OsEntropy::open()?)?;
+        let shares = [shares];
+        let c = c.recover(&self.me, &secret, &shares, Box::new(group));
+        let mut c = Box::pin(c).await?;
+        c.add_principal(&self.me, self.second.verifying_key(), Role::Admin)
+            .await?;
+        for id in lost {
+            c.revoke(&self.me, id).await?;
+        }
+        c.grant_shred(&self.me, self.me.id()).await?;
+        self.attest(&mut c).await
+    }
+
+    /// What has to be done daily.
+    async fn tend(&self) -> Result<(), Failure> {
+        let mut c = Box::pin(self.open()).await?;
+        Box::pin(c.refresh(&self.me, DAY)).await?;
+        let all: Vec<_> = c.control().partitions().map(|(p, _)| *p).collect();
+        for p in all {
+            let a = Box::pin(c.rebuild(p, &self.me)).await?;
+            let b = Box::pin(c.rebuild(p, &self.second)).await?;
+            Box::pin(c.accept(p, a, b)).await?;
+            Box::pin(c.complete_shreds(&self.me, p)).await?;
+        }
+        Box::pin(c.renew_recovery(&self.me)).await?;
+        self.attest(&mut c).await
+    }
+
+    async fn forget(&self, who: &str) -> Result<(), Failure> {
+        let mut c = Box::pin(self.open()).await?;
+        let mut names = vec![subject(&Value::Text(who.into()))];
+        names.extend(who.parse().ok().map(|n| subject(&Value::Int(n))));
+        let all: Vec<_> = c.control().partitions().map(|(p, _)| *p).collect();
+        for p in all {
+            for n in &names {
+                Box::pin(c.shred(&self.me, p, n)).await?;
+            }
+        }
+        self.attest(&mut c).await
+    }
+
+    async fn sql(&self, given: Option<&str>) -> Result<(), Failure> {
+        let c = Box::pin(self.open()).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let mut db = Database::new(c)?;
+        if let Some(s) = given {
+            self.execute(&mut db, s).await?;
+        } else {
+            let mut s = String::new();
+            for line in std::io::stdin().lock().lines() {
+                s.push_str(&line?);
+                s.push('\n');
+                if s.trim_end().ends_with(';') {
+                    self.execute(&mut db, &s).await?;
+                    s.clear();
+                }
+            }
+            if !s.trim().is_empty() {
+                self.execute(&mut db, &s).await?;
+            }
+        }
+        self.attest(db.client(domain)?).await
+    }
+
+    async fn execute(
+        &self,
+        db: &mut Database<S, Node, FileBlockStore, OsEntropy>,
+        s: &str,
+    ) -> Result<(), Failure> {
+        let s = s.trim().trim_end_matches(';');
+        match s.to_ascii_lowercase().as_str() {
+            "begin" => return Ok(db.begin().await?),
+            "commit" => return Ok(Box::pin(db.commit(&self.me)).await?),
+            "rollback" => {
+                db.roll_back();
+                return Ok(());
+            }
+            _ => {}
+        }
+        let s = kontor_sql::parse(s)?;
+        match s {
+            Statement::Select(_)
+            | Statement::Insert(..)
+            | Statement::Update(..)
+            | Statement::Delete(..) => print(&Box::pin(db.run(&self.me, &s, &[])).await?),
+            _ => Ok(Box::pin(db.define(&self.me, [&self.me, &self.second], &s)).await?),
+        }
+    }
+}
+
+/// Says what the witness found.
+fn distrust(e: KvError) -> Failure {
+    match e {
+        KvError::Rollback => "the node hides commits that the witness knows".into(),
+        KvError::Fork => "the node shows another history than the witness knows".into(),
+        e => format!("the witness does not confirm this: {e}").into(),
+    }
+}
+
+fn say(line: &str) -> Result<(), Failure> {
+    Ok(writeln!(std::io::stdout(), "{line}")?)
+}
+
+/// Prints columns separated by tabs.
+fn print(a: &Answer) -> Result<(), Failure> {
+    if a.columns.is_empty() {
+        return say(&format!("{} changed", a.changed));
+    }
+    say(&a.columns.join("\t"))?;
+    for r in &a.rows {
+        let row: Vec<String> = r.iter().map(text).collect();
+        say(&row.join("\t"))?;
+    }
+    Ok(())
+}
+
+fn text(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::Text(s) => s.clone(),
+        Value::Bytes(b) => hex(b),
+    }
+}
+
+async fn run(o: Options) -> Result<(), Failure> {
+    let mut words = o.words.iter().map(String::as_str);
+    let command = words.next();
+    let word = words.next();
+    if command == Some("key") {
+        Device::create(&o)?;
+    }
+    let d = Device::load(&o)?;
+    match (command, word) {
+        (Some("key"), None) => {
+            say(&format!(
+                "--client {}",
+                hex(&d.key()?.identity().to_bytes())
+            ))?;
+            let name = d.log.verifier().name();
+            say(&format!("--log {name}={}", hex(&d.log.to_bytes())))
+        }
+        (Some("init"), None) => d.init().await,
+        (Some("recover"), None) => d.recover().await,
+        (Some("tend"), None) => d.tend().await,
+        (Some("forget"), Some(who)) => d.forget(who).await,
+        (Some("sql"), s) => d.sql(s).await,
+        _ => Err("use: key, init, sql, forget, tend or recover".into()),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    clippy::print_stderr,
+    reason = "the composition root reads its arguments and reports why it stops"
+)]
+fn main() -> ExitCode {
+    let r = options(std::env::args()).and_then(|o| {
+        let r = Executor::new(Fifo).run(run(o));
+        r.ok().flatten().unwrap_or(Err("stalled".into()))
+    });
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("kontor: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

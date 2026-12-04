@@ -8,9 +8,41 @@ This repository is the code. The specification lives in
 [Kontordb/spec](https://github.com/Kontordb/spec); commits reference its
 decision IDs (`D-n`).
 
-Status: milestone **M0** (foundations, internal), following
-[spec doc 13](https://github.com/Kontordb/spec/blob/master/docs/13-m0-plan.md).
-Nothing here is usable yet.
+Status: milestone **M1** (a secure single node, as a preview), following
+[spec doc 15](https://github.com/Kontordb/spec/blob/master/docs/15-m1-plan.md).
+**Do not trust it with data you need:** nothing has been reviewed by others, and
+formats still change.
+
+## Trying it
+
+`kontor` is a client for one person, `kontor-server` a storage node or a witness.
+The witness notices when the node hides or rewrites history, so it should be on
+another machine.
+
+```
+cargo build --release -p kontor-server
+export PATH=$PWD/target/release:$PATH
+kontor key --dir me --log example.com/me
+```
+
+This prints what the two others need to know about you:
+
+```
+kontor-server --listen 127.0.0.1:7001 --key node.key --data a --data b --client <identity>
+kontor-server --listen 127.0.0.1:7002 --key witness.key --data heads \
+              --witness example.com/witness --client <identity> --log <log>
+```
+
+Each says its own identity and address:
+
+```
+kontor init --dir me --node <identity>@127.0.0.1:7001 \
+            --witness example.com/witness=<identity>@127.0.0.1:7002
+kontor sql --dir me
+```
+
+`init` prints a recovery code. Keep it: it is the only way back if `me` is lost,
+and whoever has it can read everything. Run `kontor tend` daily.
 
 ## Crates
 
@@ -32,7 +64,7 @@ Nothing here is usable yet.
 | `kontor-client` | `no_std` | Client: keys, encryption, verified reads, deterministic cross-checked rebuilds, subjects and shreds, offline writes, re-keying (spec docs 04, 14, 15 §9) |
 | `kontor-kv` | `no_std` | Single-process engine: a client and a storage node in one, with crash recovery (`ENGINE.md`) |
 | `kontor-host-std` | `std` | Capabilities on a Unix host: file-backed `BlockStore` with `fsync` durability, OS entropy, system clocks; the composition root's building blocks (D-67) |
-| `kontor-server` | `std` | The storage node as a program, reached over TLS 1.3 with a hybrid post-quantum key exchange |
+| `kontor-server` | `std` | The programs: `kontor-server`, reached over TLS 1.3 with a hybrid post-quantum key exchange, and `kontor` |
 | `kontor-sim` | `std` | Deterministic simulator: seeded schedule, virtual time, fault-injecting disk (D-36) |
 | `kontor-bench` | `std` | M0 benchmarks: leaf encoding experiments (Q-10.1) and engine costs (Q-14.1); results in `BENCHMARKS.md` |
 | `xtask` | `std` | CI helpers: Defended Rust checks |

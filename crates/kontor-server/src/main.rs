@@ -32,7 +32,6 @@ extern crate alloc;
 mod heads;
 
 use alloc::collections::BTreeSet;
-use core::fmt::Write as _;
 use core::net::SocketAddr;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -45,6 +44,7 @@ use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{FileBlockStore, OsEntropy, SystemWallClock, TlsServer, TransportKey};
 use kontor_log::store::Store;
 use kontor_node::Node;
+use kontor_server::{hex, key_bytes};
 use kontor_types::PageSize;
 use kontor_witness::Witness;
 use kontor_witness::note::{NoteKey, Verifier};
@@ -117,27 +117,6 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
         logs,
         passes,
     })
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-/// A public key as 64 hexadecimal digits.
-fn key_bytes(hex: &str) -> Option<[u8; 32]> {
-    let mut key = [0u8; 32];
-    if hex.len() != 64 || !hex.is_ascii() {
-        return None;
-    }
-    for (i, b) in key.iter_mut().enumerate() {
-        let at = i.checked_mul(2)?;
-        *b = u8::from_str_radix(hex.get(at..at.checked_add(2)?)?, 16).ok()?;
-    }
-    Some(key)
 }
 
 /// Reads the key file, or creates it, readable only by its owner.

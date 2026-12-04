@@ -1347,6 +1347,8 @@ fn lost_keys_are_recovered() {
         a.rotate_epoch(&w.alice, p).await.unwrap();
         put_for(&mut a, p, &w.alice, b"c", b"grace").await;
         drop(a);
+        let again = w.restarted().await;
+        w.wire.node.set(Some(again));
 
         let mut d = Device::new(3);
         let (secret, public) = kem::generate(&mut e).unwrap();

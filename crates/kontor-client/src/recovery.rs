@@ -15,6 +15,7 @@ use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::Body;
 use kontor_log::log::NodeApi;
 use kontor_log::recovery::{Act, Approval, Plan, Recovery, Rule, Slot};
+use kontor_page::header::MAGIC;
 use kontor_page::page::page_hash;
 use kontor_types::LogTime;
 
@@ -188,7 +189,9 @@ where
             let (next, inbox, slot) = self.local.make_slot(now)?;
             let size = self.node.page_size();
             let size = size.to_usize().map_err(|_| KvError::Config)?;
-            let mut pages: Vec<Vec<u8>> = slot.chunks(size).map(<[u8]>::to_vec).collect();
+            // A node that restarts finds its pages by how they begin.
+            let room = size.checked_sub(MAGIC.len()).ok_or(KvError::Config)?;
+            let mut pages: Vec<Vec<u8>> = slot.chunks(room).map(|c| [&MAGIC, c].concat()).collect();
             for p in &mut pages {
                 p.resize(size, 0);
             }
@@ -234,7 +237,7 @@ where
             if page_hash::<S>(&page) != *h {
                 return Err(KvError::Corrupt);
             }
-            bytes.extend(page);
+            bytes.extend_from_slice(page.get(MAGIC.len()..).ok_or(KvError::Corrupt)?);
         }
         let mut r = Reader::new(&bytes);
         let mut shares = Vec::new();

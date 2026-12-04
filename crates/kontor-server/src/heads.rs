@@ -5,10 +5,9 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 use kontor_caps::IoError;
+use kontor_server::hex;
 use kontor_witness::Heads;
 use kontor_witness::tree::{Hash, leaf};
-
-use crate::hex;
 
 pub(crate) struct FileHeads {
     dir: PathBuf,

@@ -1,6 +1,7 @@
 [package]
 name = "kontor-server"
-description = "A Kontor storage node as a program (spec doc 15 §4, W2)."
+description = "Kontor's programs: the storage node, and a client for one person."
+default-run = "kontor-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,17 +11,19 @@ publish.workspace = true
 
 [dependencies]
 kontor-caps = { path = "../kontor-caps" }
+kontor-client = { path = "../kontor-client" }
 kontor-crypto = { path = "../kontor-crypto" }
 kontor-exec = { path = "../kontor-exec" }
 kontor-host-std = { path = "../kontor-host-std" }
+kontor-ir = { path = "../kontor-ir" }
 kontor-log = { path = "../kontor-log" }
+kontor-mls = { path = "../kontor-mls" }
 kontor-node = { path = "../kontor-node" }
+kontor-sql = { path = "../kontor-sql" }
 kontor-types = { path = "../kontor-types" }
 kontor-wire = { path = "../kontor-wire" }
 kontor-witness = { path = "../kontor-witness" }
-
-[dev-dependencies]
-kontor-client = { path = "../kontor-client" }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true

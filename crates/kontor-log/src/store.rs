@@ -160,6 +160,10 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
     /// Stores a page on every mirror.
     pub async fn put_page(&mut self, bytes: &[u8]) -> Result<S::Digest, KvError> {
+        // Recovery would not find it.
+        if !bytes.starts_with(&MAGIC) {
+            return Err(KvError::Corrupt);
+        }
         let h = page_hash::<S>(bytes);
         // Always written, even if the page is already indexed: that happens
         // when a save a crash interrupted is repeated, and the copies it

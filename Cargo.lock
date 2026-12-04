@@ -808,11 +808,15 @@ dependencies = [
  "kontor-crypto",
  "kontor-exec",
  "kontor-host-std",
+ "kontor-ir",
  "kontor-log",
+ "kontor-mls",
  "kontor-node",
+ "kontor-sql",
  "kontor-types",
  "kontor-wire",
  "kontor-witness",
+ "zeroize",
 ]
 
 [[package]]
