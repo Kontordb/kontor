@@ -20,9 +20,13 @@ roots and shreds. It is a function of the verified entries applied, so
 the client applies every entry the node appends and reads only its own
 copy. An entry that does not extend the log the client has followed is
 refused. Manifests and accepted roots are shared between the two copies
-while both run in one process. The client still reaches the node's page
-and frame storage directly (tree pages through `tree::Pages`), and its
-key tree is still stored on the node's mirrors.
+while both run in one process. The client asks the node for pages
+(`PageSource`) and verifies what it gets.
+
+The client has mirrors of its own (`Mirrors::client`) for its wrapped key
+tree, which a storage node never holds. Recovery reads the newest tree a
+root in custody opens, and custody keeps every root until recovery has
+succeeded, so a failed open never costs the keys.
 
 - **Pages** are content-addressed by their page hash (doc 10). A read
   checks the hash. A copy that fails the check, or cannot be found, is
@@ -85,7 +89,7 @@ key tree is still stored on the node's mirrors.
 | 1 control | A signed control-log entry |
 | 2 commit | Partition, log link, signed log manifest, then the log pages (count, then each page with its trailing zeros trimmed) |
 | 3 accept | Partition, rebuild manifest, two rebuild signatures |
-| 4 key tree | The wrapped key-deletion tree, by version |
+| 4 key tree | The wrapped key-deletion tree, by version (client's mirrors only) |
 | 5 rewrite | Partition, new log link, new signed manifest (re-key) |
 | 6 recert | Partition, signed re-certification, new rebuild manifest, two signatures |
 | 7 tombstone | Page hashes reclaimed (D-121) |

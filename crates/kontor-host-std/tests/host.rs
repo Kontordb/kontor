@@ -21,7 +21,7 @@ use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{FileBlockStore, OsEntropy, SystemMonotonicClock, SystemWallClock};
 use kontor_kv::control::{Mode, Role};
 use kontor_kv::keytree::Custody;
-use kontor_kv::{Engine, Signer, Value};
+use kontor_kv::{Engine, Mirrors, Signer, Value};
 use kontor_types::{DomainId, KeyspaceId, PageSize};
 
 const SIZE: PageSize = PageSize::MIN;
@@ -134,10 +134,11 @@ fn engine_on_files() {
         type S = V1Aes;
         type Kv = Engine<S, FileBlockStore, SystemWallClock, OsEntropy>;
         let mirrors = || {
-            vec![
-                FileBlockStore::open(&d.join("a"), SIZE, 256).unwrap(),
-                FileBlockStore::open(&d.join("b"), SIZE, 256).unwrap(),
-            ]
+            let open = |name| FileBlockStore::open(&d.join(name), SIZE, 256).unwrap();
+            Mirrors {
+                node: vec![open("a"), open("b")],
+                client: vec![open("home-a"), open("home-b")],
+            }
         };
         let mut e = OsEntropy::open().unwrap();
         let mut signer = || Signer::new(sig::generate::<S, _>(&mut e).unwrap());

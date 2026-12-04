@@ -13,7 +13,7 @@ use core::future::Future;
 use kontor_crypto::{V1Chacha, sig};
 use kontor_kv::control::{Mode, Role};
 use kontor_kv::keytree::Custody;
-use kontor_kv::{Engine, KvError, Op, ShredStatus, Signer, Value};
+use kontor_kv::{Engine, KvError, Mirrors, Op, ShredStatus, Signer, Value};
 use kontor_sim::{ClockFaults, DiskFaults, Sim, SimBlockStore, SimDisk, SimEntropy, SimWallClock};
 use kontor_types::{DomainId, KeyspaceId, PageSize, Version};
 
@@ -27,6 +27,7 @@ const KS: KeyspaceId = KeyspaceId::from_bytes([9; 16]);
 /// Everything a scenario needs, outside the engine.
 struct World {
     disks: Vec<SimDisk>,
+    home: Vec<SimDisk>,
     wall: SimWallClock,
     entropy: Vec<SimEntropy>,
     custody: Custody<S>,
@@ -39,6 +40,7 @@ struct World {
 impl World {
     fn new(sim: &mut Sim, faults: DiskFaults) -> Self {
         let disks = (0..2).map(|_| sim.disk(SIZE, 64, faults)).collect();
+        let home = (0..2).map(|_| sim.disk(SIZE, 64, faults)).collect();
         let wall = SimWallClock::new(
             sim.clock(),
             1_800_000_000_000,
@@ -51,6 +53,7 @@ impl World {
         let entropy = (0..16).map(|_| sim.entropy()).collect();
         Self {
             disks,
+            home,
             wall,
             entropy,
             custody: Custody::new(),
@@ -61,8 +64,11 @@ impl World {
         }
     }
 
-    fn stores(&self) -> Vec<SimBlockStore> {
-        self.disks.iter().map(SimDisk::store).collect()
+    fn stores(&self) -> Mirrors<SimBlockStore> {
+        Mirrors {
+            node: self.disks.iter().map(SimDisk::store).collect(),
+            client: self.home.iter().map(SimDisk::store).collect(),
+        }
     }
 
     fn clocks(&self) -> Vec<SimWallClock> {
@@ -530,6 +536,11 @@ fn rollback_is_detected() {
         let e = w.take_entropy();
         let r = Kv::open(w.stores(), SIZE, w.clocks(), e, Custody::new(), None).await;
         assert_eq!(r.err(), Some(KvError::KeyCustody));
+        // Failed opens cost nothing: the root is still in custody.
+        let e = w.take_entropy();
+        let r = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
+        let (mut kv, _) = r.unwrap();
+        assert_eq!(kv.get(p, b"a", None).await.unwrap(), bytes(b"1"));
     });
 }
 

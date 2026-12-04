@@ -48,7 +48,7 @@ use kontor_crypto::CryptoError;
 use kontor_page::FormatError;
 
 pub use engine::{
-    Ack, Checkpoint, Engine, Flag, Op, Prepared, Recovery, ShredStatus, Signer, Txn, Value,
+    Ack, Checkpoint, Engine, Flag, Mirrors, Op, Prepared, Recovery, ShredStatus, Signer, Txn, Value,
 };
 pub use rebuild::Rebuilt;
 

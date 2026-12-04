@@ -10,7 +10,7 @@ use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{FileBlockStore, OsEntropy, SystemWallClock};
 use kontor_kv::control::{Mode as PartMode, Role};
 use kontor_kv::keytree::Custody;
-use kontor_kv::{Engine, Signer, Value};
+use kontor_kv::{Engine, Mirrors, Signer, Value};
 use kontor_sim::{DiskFaults, Sim, SimDisk};
 use kontor_types::{DomainId, KeyspaceId, PageSize};
 
@@ -19,7 +19,7 @@ use crate::{Measured, Mode, Res, SCAN, TXN, Workload, du, fresh};
 type S = V1Chacha;
 const PAGE: PageSize = PageSize::DEFAULT;
 
-async fn scenario<B: BlockStore>(stores: Vec<B>, w: &Workload) -> Result<Measured, String> {
+async fn scenario<B: BlockStore>(stores: Mirrors<B>, w: &Workload) -> Result<Measured, String> {
     let e = |e: kontor_kv::KvError| format!("{e:?}");
     let mut ent = OsEntropy::open().map_err(|e| format!("{e:?}"))?;
     let mut signer = || -> Result<Signer<S>, String> {
@@ -90,9 +90,15 @@ pub fn run(dir: &Path, mode: Mode, w: &Workload, mirrors: usize) -> Res<Measured
     match mode {
         Mode::Durable => {
             let d = fresh(dir, &format!("kontor{mirrors}"))?;
-            let stores = (0..mirrors)
-                .map(|i| FileBlockStore::open(&d.join(format!("m{i}")), PAGE, 1024))
-                .collect::<Result<Vec<_>, _>>()?;
+            let open = |name: &str| {
+                (0..mirrors)
+                    .map(|i| FileBlockStore::open(&d.join(format!("{name}{i}")), PAGE, 1024))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let stores = Mirrors {
+                node: open("m")?,
+                client: open("home")?,
+            };
             let w: &'static Workload = Box::leak(Box::new(Workload {
                 rows: w.rows.clone(),
                 reads: w.reads.clone(),
@@ -109,10 +115,14 @@ pub fn run(dir: &Path, mode: Mode, w: &Workload, mirrors: usize) -> Res<Measured
         Mode::Memory => {
             let mut sim = Sim::new(1);
             sim.set_step_limit(u64::MAX);
-            let disks: Vec<SimDisk> = (0..mirrors)
+            let disks: Vec<SimDisk> = (0..2 * mirrors)
                 .map(|_| sim.disk(PAGE, 4096, DiskFaults::NONE))
                 .collect();
-            let stores = disks.iter().map(SimDisk::store).collect();
+            let (node, client) = disks.split_at(mirrors);
+            let stores = Mirrors {
+                node: node.iter().map(SimDisk::store).collect(),
+                client: client.iter().map(SimDisk::store).collect(),
+            };
             let w: &'static Workload = Box::leak(Box::new(Workload {
                 rows: w.rows.clone(),
                 reads: w.reads.clone(),

@@ -509,6 +509,17 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     }
 
     /// Appends a frame: the next id, split over slots.
+    /// Voids the frame ids from `first` to `last`, which recovery could not
+    /// use: later frames are numbered past every id seen, and a durable
+    /// void marker records the range so a later scan skips it.
+    pub(crate) async fn void(&mut self, first: u64, last: u64) -> Result<(), KvError> {
+        self.next_frame = last.saturating_add(1);
+        let mut range = first.to_be_bytes().to_vec();
+        range.extend_from_slice(&last.to_be_bytes());
+        self.put_frame(F_VOID, &range).await?;
+        self.sync().await
+    }
+
     pub(crate) async fn put_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
         self.append_frame(kind, payload).await.map(|_| ())
     }
@@ -567,11 +578,6 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         }
         self.next_frame = self.next_frame.checked_add(1).ok_or(KvError::TooLarge)?;
         Ok((id, slots))
-    }
-
-    /// Numbers later frames from `id`.
-    pub(crate) const fn set_next_frame(&mut self, id: u64) {
-        self.next_frame = id;
     }
 
     /// A durability barrier on every mirror. Succeeds only if each

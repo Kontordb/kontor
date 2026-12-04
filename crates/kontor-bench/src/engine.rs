@@ -15,7 +15,7 @@ use kontor_crypto::{V1Chacha, sig};
 use kontor_host_std::SystemMonotonicClock;
 use kontor_kv::control::{Mode, Role};
 use kontor_kv::keytree::Custody;
-use kontor_kv::{Engine, Signer};
+use kontor_kv::{Engine, Mirrors, Signer};
 use kontor_sim::{
     ClockFaults, DiskFaults, Sim, SimBlockStore, SimDisk, SimEntropy, SimRng, SimWallClock,
 };
@@ -87,6 +87,7 @@ fn per(total: u64, n: usize) -> u64 {
 async fn scenario(
     rows: usize,
     disks: Vec<SimDisk>,
+    home: Vec<SimDisk>,
     wall: SimWallClock,
     mut entropy: SimEntropy,
 ) -> Result<Measured, BenchError> {
@@ -99,7 +100,10 @@ async fn scenario(
     };
     let (alice, bob, carol, dave) = (signer()?, signer()?, signer()?, signer()?);
     let custody = Custody::<S>::new();
-    let stores: Vec<SimBlockStore> = disks.iter().map(SimDisk::store).collect();
+    let stores = Mirrors {
+        node: disks.iter().map(SimDisk::store).collect(),
+        client: home.iter().map(SimDisk::store).collect(),
+    };
     let mut kv = Kv::create(
         stores,
         PAGE,
@@ -212,9 +216,12 @@ async fn scenario(
 fn measure(rows: usize) -> Result<Measured, BenchError> {
     let mut sim = Sim::new(1);
     sim.set_step_limit(u64::MAX);
-    let disks = (0..2)
-        .map(|_| sim.disk(PAGE, 4096, DiskFaults::NONE))
-        .collect();
+    let mut pair = || {
+        (0..2)
+            .map(|_| sim.disk(PAGE, 4096, DiskFaults::NONE))
+            .collect()
+    };
+    let (disks, home) = (pair(), pair());
     let wall = SimWallClock::new(
         sim.clock(),
         1_800_000_000_000,
@@ -222,7 +229,7 @@ fn measure(rows: usize) -> Result<Measured, BenchError> {
         SimRng::from_seed(1),
     );
     let entropy = sim.entropy();
-    sim.run(scenario(rows, disks, wall, entropy))
+    sim.run(scenario(rows, disks, home, wall, entropy))
         .map_err(|_| BenchError::Engine)?
         .completed()
         .ok_or(BenchError::Engine)?

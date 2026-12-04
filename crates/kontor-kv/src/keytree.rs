@@ -141,8 +141,24 @@ impl<S: CipherSuite> Custody<S> {
         self.with(|m| m.retain(|v, _| *v == version));
     }
 
-    pub(crate) fn take(&self, version: u64) -> Option<WrapKey<S>> {
-        self.with(|m| m.remove(&version)).flatten()
+    /// A copy of the root for `version`. Custody keeps its own: recovery can
+    /// fail at any point after this, and the root may be the only one that
+    /// opens the stored tree.
+    pub(crate) fn copy(
+        &self,
+        version: u64,
+        entropy: &mut impl Entropy,
+    ) -> Result<Option<WrapKey<S>>, KvError> {
+        // Keys are never cloned: wrap and unwrap under a throwaway key.
+        let t = WrapKey::<S>::generate(entropy)?;
+        let wrapped = self
+            .with(|m| m.get(&version).map(|root| t.wrap(b"custody", root)))
+            .flatten()
+            .transpose()?;
+        Ok(match wrapped {
+            Some(w) => Some(t.unwrap(b"custody", &w)?),
+            None => None,
+        })
     }
 }
 

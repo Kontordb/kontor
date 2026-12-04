@@ -22,7 +22,7 @@ use kontor_types::{
 };
 
 use crate::KvError;
-use crate::codec::{Reader, Writer};
+use crate::codec::Reader;
 use crate::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
 use crate::keys::Keys;
 use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
@@ -40,7 +40,7 @@ pub(crate) const F_KEYTREE: u8 = 4;
 pub(crate) const F_REWRITE: u8 = 5;
 pub(crate) const F_RECERT: u8 = 6;
 pub(crate) const F_TOMBSTONE: u8 = 7;
-pub(crate) use crate::store::F_VOID;
+use crate::store::F_VOID;
 
 /// Verified, decrypted transactions kept per partition for reads and
 /// rebuilds: 4,096, a few KiB each (the hybrid signature dominates).
@@ -321,17 +321,29 @@ impl<S: CipherSuite> Part<S> {
     }
 }
 
+/// The devices an engine stores on. Each list is a set of mirrors: every
+/// write goes to all of them.
+pub struct Mirrors<B> {
+    /// The storage node's: logs and pages, all encrypted.
+    pub node: Vec<B>,
+    /// The client's own: its wrapped key tree.
+    pub client: Vec<B>,
+}
+
 /// The engine for one domain: a storage node and a client in one process
 /// (spec doc 15 §9). The node holds no keys; the client holds the keys and
 /// everything that needs them.
 pub struct Engine<S: CipherSuite, B, W, E> {
     pub(crate) node: Node<S, B, W>,
-    pub(crate) client: Client<S, E>,
+    pub(crate) client: Client<S, B, E>,
 }
 
 /// The client's state: key custody, the key tree, entropy, sequence
 /// numbers and the offline queue.
-pub(crate) struct Client<S: CipherSuite, E> {
+pub(crate) struct Client<S: CipherSuite, B, E> {
+    /// The client's own storage, for its key tree. A storage node never
+    /// holds it, even wrapped (spec doc 15 §9.1).
+    pub(crate) home: Store<S, B>,
     pub(crate) entropy: E,
     pub(crate) custody: Custody<S>,
     pub(crate) keys: KeyTree<S>,
@@ -398,9 +410,10 @@ impl<S: CipherSuite> Default for PartCache<S> {
     }
 }
 
-impl<S: CipherSuite, E> Client<S, E> {
-    fn new(entropy: E, custody: Custody<S>, keys: KeyTree<S>) -> Self {
+impl<S: CipherSuite, B, E> Client<S, B, E> {
+    fn new(home: Store<S, B>, entropy: E, custody: Custody<S>, keys: KeyTree<S>) -> Self {
         Self {
+            home,
             entropy,
             custody,
             keys,
@@ -502,8 +515,8 @@ where
             .deposit(&self.client.custody, &mut self.client.entropy)?;
         let snap = self.client.keys.snapshot()?;
         let r = async {
-            self.node.store.put_frame(F_KEYTREE, &snap).await?;
-            self.node.store.sync().await
+            self.client.home.put_frame(F_KEYTREE, &snap).await?;
+            self.client.home.sync().await
         }
         .await;
         self.poison(r)?;
@@ -558,7 +571,7 @@ where
         reason = "the capabilities and the domain's founding facts"
     )]
     pub async fn create(
-        mirrors: Vec<B>,
+        mirrors: Mirrors<B>,
         page_size: PageSize,
         clocks: Vec<W>,
         mut entropy: E,
@@ -569,8 +582,13 @@ where
     ) -> Result<Self, KvError> {
         let keys = KeyTree::new(&mut entropy)?;
         let mut e = Self {
-            node: Node::new(Store::new(mirrors, page_size)?, clocks),
-            client: Client::new(entropy, custody, keys),
+            node: Node::new(Store::new(mirrors.node, page_size)?, clocks),
+            client: Client::new(
+                Store::new(mirrors.client, page_size)?,
+                entropy,
+                custody,
+                keys,
+            ),
         };
         e.persist_keys().await?;
         let first = admins.first().ok_or(KvError::Config)?;
@@ -1478,37 +1496,37 @@ where
     /// Opens a domain from storage: re-verifies every frame, page,
     /// signature, and chain, and checks the result against `checkpoint`.
     pub async fn open(
-        mirrors: Vec<B>,
+        mirrors: Mirrors<B>,
         page_size: PageSize,
         clocks: Vec<W>,
-        entropy: E,
+        mut entropy: E,
         custody: Custody<S>,
         checkpoint: Option<&Checkpoint<S::Digest>>,
     ) -> Result<(Self, Recovery), KvError> {
-        let mut store = Store::new(mirrors, page_size)?;
-        let scan = store.scan().await?;
+        let mut store = Store::new(mirrors.node, page_size)?;
+        let mut home = Store::new(mirrors.client, page_size)?;
+        let kept = home.scan().await?;
         // Keys first: the newest stored tree whose root custody still holds.
+        // A tree its root does not open was replaced before it was durable.
         let held = custody.versions();
         let mut keys = None;
-        for f in scan.frames.iter().rev().filter(|f| f.kind == F_KEYTREE) {
+        for f in kept.frames.iter().rev().filter(|f| f.kind == F_KEYTREE) {
             let mut r = Reader::new(&f.payload);
             let v = u64::from_be_bytes(r.array()?);
             if held.contains(&v)
-                && let Some(root) = custody.take(v)
+                && let Some(root) = custody.copy(v, &mut entropy)?
+                && let Ok(tree) = KeyTree::open(&f.payload, root)
             {
-                keys = Some(KeyTree::open(&f.payload, root)?);
+                keys = Some(tree);
                 break;
             }
         }
         let keys = keys.ok_or(KvError::KeyCustody)?;
+        let scan = store.scan().await?;
         let mut e = Self {
             node: Node::new(store, clocks),
-            client: Client::new(entropy, custody, keys),
+            client: Client::new(home, entropy, custody, keys),
         };
-        e.client
-            .keys
-            .deposit(&e.client.custody, &mut e.client.entropy)?;
-        e.client.custody.keep_only(e.client.keys.version());
         let total = scan.frames.len();
         let mut applied = 0usize;
         let mut first = scan.end;
@@ -1533,13 +1551,8 @@ where
             e.check_checkpoint(cp)?;
         }
         if let Some(max) = scan.max_id.filter(|m| *m >= first) {
-            // Frames from the first unusable one on are void: later frames
-            // are numbered past every id seen, and a void marker records
-            // the range so a later scan skips it.
-            let mut w = Writer::new();
-            w.put(&first.to_be_bytes()).put(&max.to_be_bytes());
-            e.node.store.set_next_frame(max.saturating_add(1));
-            e.write_frame(F_VOID, &w.finish()).await?;
+            let r = e.node.store.void(first, max).await;
+            e.poison(r)?;
         }
         // Scrub: every page the recovered state references gets a copy on
         // each mirror.
@@ -1566,8 +1579,16 @@ where
                 Err(err) => return Err(err),
             }
         }
+        // Only now is it certain which tree is in use: older roots go.
+        e.client.custody.keep_only(e.client.keys.version());
+        if let Some(max) = kept.max_id.filter(|m| *m >= kept.end) {
+            let r = e.client.home.void(kept.end, max).await;
+            e.poison(r)?;
+        }
         // Scrub copies count only once durable.
         let r = e.node.store.sync_repairs().await;
+        e.poison(r)?;
+        let r = e.client.home.sync_repairs().await;
         e.poison(r)?;
         let ids: Vec<PartitionId> = e.client.log.parts.keys().copied().collect();
         for p in &ids {
@@ -1598,7 +1619,6 @@ where
             }
             F_COMMIT => self.replay_commit(id, payload).await,
             F_ACCEPT => self.replay_accept(payload),
-            F_KEYTREE => Ok(()),
             F_REWRITE => self.replay_rewrite(payload),
             F_RECERT => self.replay_recert(payload).await,
             F_TOMBSTONE => self.node.replay_tombstone(payload),

@@ -37,7 +37,7 @@ use kontor_caps::Share as _;
 use kontor_crypto::{V1Chacha, sig};
 use kontor_kv::control::{Mode, Role};
 use kontor_kv::keytree::Custody;
-use kontor_kv::{Engine, KvError, Op, Signer, Value};
+use kontor_kv::{Engine, KvError, Mirrors, Op, Signer, Value};
 use kontor_sim::{
     ClockFaults, DiskFaults, FaultEvent, PerMillion, SimBlockStore, SimDisk, SimEntropy, SimRng,
     SimWallClock, check_seeds,
@@ -105,6 +105,7 @@ impl Model {
 }
 
 struct Ctx {
+    /// The storage node's mirrors, then the client's own.
     disks: Vec<SimDisk>,
     clocks: Vec<SimWallClock>,
     entropy: SimEntropy,
@@ -290,11 +291,15 @@ impl TraceLog {
     }
 }
 
-/// A mirror that records frame writes in the trace.
+/// Mirrors in each set: the storage node's and the client's.
+const MIRRORS: usize = 2;
+
+/// A mirror that records frame writes in the trace. Only the storage
+/// node's mirrors have one.
 struct Traced {
     inner: SimBlockStore,
     mirror: usize,
-    log: Rc<RefCell<TraceLog>>,
+    log: Option<Rc<RefCell<TraceLog>>>,
 }
 
 impl BlockReader for Traced {
@@ -306,15 +311,17 @@ impl BlockReader for Traced {
 impl BlockStore for Traced {
     async fn append(&self, page: &PageBuf) -> Result<SegmentPos, IoError> {
         let r = self.inner.append(page).await;
-        if r.is_ok() {
-            self.log.borrow_mut().append(self.mirror, page.as_bytes());
+        if let (Ok(_), Some(log)) = (&r, &self.log) {
+            log.borrow_mut().append(self.mirror, page.as_bytes());
         }
         r
     }
 
     async fn sync(&self) -> Result<Synced, IoError> {
         let r = self.inner.sync().await;
-        self.log.borrow_mut().sync(self.mirror, r.is_ok());
+        if let Some(log) = &self.log {
+            log.borrow_mut().sync(self.mirror, r.is_ok());
+        }
         r
     }
 }
@@ -335,32 +342,42 @@ impl Ctx {
         self.disks.iter().map(|d| d.faults().len()).collect()
     }
 
-    /// Whether every mirror has had a copy damaged (bit rot or a
+    /// Whether every mirror of a set has had a copy damaged (bit rot or a
     /// misdirected write) since `since`, normally [`Ctx::whole`]. Two
     /// mirrors survive one damaged copy of each page; damage to both
     /// before a scrub restores them is beyond the fault model, and the
     /// engine must report it, not hide it.
     fn double_fault(&self, since: &[usize]) -> bool {
-        self.disks.iter().zip(since).all(|(d, n)| {
-            d.faults().iter().skip(*n).any(|f| {
-                matches!(
-                    f,
-                    FaultEvent::BitRot { .. } | FaultEvent::Misdirected { .. }
-                )
+        self.disks
+            .chunks(MIRRORS)
+            .zip(since.chunks(MIRRORS))
+            .any(|(disks, since)| {
+                disks.iter().zip(since).all(|(d, n)| {
+                    d.faults().iter().skip(*n).any(|f| {
+                        matches!(
+                            f,
+                            FaultEvent::BitRot { .. } | FaultEvent::Misdirected { .. }
+                        )
+                    })
+                })
             })
-        })
     }
 
-    fn stores(&self) -> Vec<Traced> {
-        self.disks
-            .iter()
-            .enumerate()
-            .map(|(mirror, d)| Traced {
-                inner: d.store(),
-                mirror,
-                log: Rc::clone(&self.trace),
-            })
-            .collect()
+    fn stores(&self) -> Mirrors<Traced> {
+        let (node, client) = self.disks.split_at(MIRRORS);
+        let traced = |(mirror, d): (usize, &SimDisk), log| Traced {
+            inner: d.store(),
+            mirror,
+            log,
+        };
+        Mirrors {
+            node: node
+                .iter()
+                .enumerate()
+                .map(|d| traced(d, Some(Rc::clone(&self.trace))))
+                .collect(),
+            client: client.iter().enumerate().map(|d| traced(d, None)).collect(),
+        }
     }
 
     fn clocks(&self) -> Vec<SimWallClock> {
@@ -794,11 +811,13 @@ fn model_under_faults() {
 /// stale read during the scan hid the only surviving slot of a frame
 /// abandoned in a crash, so recovery reused its id and the next open found
 /// that frame garbled and voided seven acknowledged commits; the scan now
-/// reads again positions that look like a transient fault.
+/// reads again positions that look like a transient fault. 181: recovery
+/// took the key tree's root out of custody, then hit an I/O error, and the
+/// keys were gone; custody now keeps the root until recovery succeeds.
 #[test]
 fn seeds_that_found_bugs() {
     for seed in [
-        25, 27, 42, 586, 663, 1582, 1931, 2260, 2616, 2895, 1_000_132, 1_000_673, 1_002_716,
+        25, 27, 42, 181, 586, 663, 1582, 1931, 2260, 2616, 2895, 1_000_132, 1_000_673, 1_002_716,
         2_001_752,
     ] {
         assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
@@ -807,7 +826,9 @@ fn seeds_that_found_bugs() {
 
 fn run_seeds(seeds: core::ops::Range<u64>) -> Result<(), kontor_sim::SeedFailure> {
     check_seeds(seeds, |sim| {
-        let disks = (0..2).map(|_| sim.disk(SIZE, 64, FAULTS)).collect();
+        let disks = (0..2 * MIRRORS)
+            .map(|_| sim.disk(SIZE, 64, FAULTS))
+            .collect();
         let mut rng = SimRng::from_seed(sim.seed() ^ 0x5eed);
         let clocks = (0..3)
             .map(|_| SimWallClock::new(sim.clock(), 1_800_000_000_000, CLOCKS, rng.fork()))
@@ -825,9 +846,9 @@ fn run_seeds(seeds: core::ops::Range<u64>) -> Result<(), kontor_sim::SeedFailure
             signers,
             crashes: 0,
             trail: String::new(),
-            trace: Rc::new(RefCell::new(TraceLog::new(2))),
+            trace: Rc::new(RefCell::new(TraceLog::new(MIRRORS))),
             seed: sim.seed(),
-            whole: vec![0; 2],
+            whole: vec![0; 2 * MIRRORS],
         };
         let _ = &ctx.entropy;
         match sim.run(scenario(ctx, 80)) {
