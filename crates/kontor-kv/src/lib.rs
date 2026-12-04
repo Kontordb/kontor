@@ -32,6 +32,7 @@ mod engine;
 mod keys;
 pub mod keytree;
 mod lru;
+mod node;
 mod rebuild;
 mod rekey;
 mod replay;

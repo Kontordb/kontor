@@ -13,13 +13,11 @@ use kontor_page::log::{BlindId, SignedStatement, StatementRecords, TxKind, Verif
 use kontor_page::manifest::{
     AcceptedRoot, LogLink, SignedLogManifest, Verdict, VerifiedLogManifest,
 };
-use kontor_page::page::RawPage;
 use kontor_page::txn::{
     BuiltTx, Committed, RecordSpec, TxMeta, assemble, commit_and_sign, commit_own,
 };
 use kontor_types::{
-    AuthorId, ControlPos, DomainId, Epoch, KeyspaceId, LogTime, PageIndex, PageSize, PartitionId,
-    Seq, Version,
+    AuthorId, ControlPos, DomainId, Epoch, KeyspaceId, LogTime, PageSize, PartitionId, Seq, Version,
 };
 
 use crate::KvError;
@@ -27,6 +25,7 @@ use crate::codec::{Reader, Writer};
 use crate::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
 use crate::keys::Keys;
 use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
+use crate::node::{Node, check_tx};
 use crate::replay::{Checked, RecordContent, TxRecord, open_entries};
 use crate::resolver::Resolver;
 use crate::store::Store;
@@ -40,9 +39,6 @@ pub(crate) const F_REWRITE: u8 = 5;
 pub(crate) const F_RECERT: u8 = 6;
 pub(crate) const F_TOMBSTONE: u8 = 7;
 pub(crate) use crate::store::F_VOID;
-
-/// Clocks may disagree by this much before it is counted (D-131).
-const CLOCK_BOUND_MS: u64 = 5_000;
 
 /// Verified, decrypted transactions kept per partition for reads and
 /// rebuilds: 4,096, a few KiB each (the hybrid signature dominates).
@@ -326,19 +322,6 @@ pub struct Engine<S: CipherSuite, B, W, E> {
     pub(crate) client: Client<S, E>,
 }
 
-/// The storage node's state: the mirrors, the control log, each
-/// partition's log, resolver and accepted roots, and log time.
-pub(crate) struct Node<S: CipherSuite, B, W> {
-    pub(crate) store: Store<S, B>,
-    pub(crate) clocks: Vec<W>,
-    pub(crate) control: Control<S>,
-    pub(crate) control_heads: Vec<S::Digest>,
-    pub(crate) parts: BTreeMap<PartitionId, Part<S>>,
-    pub(crate) last_time: LogTime,
-    pub(crate) clock_disagreements: u64,
-    pub(crate) poisoned: bool,
-}
-
 /// The client's state: key custody, the key tree, entropy, sequence
 /// numbers and the offline queue.
 pub(crate) struct Client<S: CipherSuite, E> {
@@ -377,21 +360,6 @@ impl<S: CipherSuite> Default for PartCache<S> {
             views: crate::lru::Lru::new(VIEWS),
             statements: crate::lru::Lru::new(STATEMENTS),
             verdicts: BTreeMap::new(),
-        }
-    }
-}
-
-impl<S: CipherSuite, B, W> Node<S, B, W> {
-    fn new(store: Store<S, B>, clocks: Vec<W>) -> Self {
-        Self {
-            store,
-            clocks,
-            control: Control::new(),
-            control_heads: Vec::new(),
-            parts: BTreeMap::new(),
-            last_time: LogTime::ZERO,
-            clock_disagreements: 0,
-            poisoned: false,
         }
     }
 }
@@ -440,35 +408,6 @@ impl<S: CipherSuite> Default for Pending<S> {
     }
 }
 
-fn median(mut v: Vec<u64>) -> Option<u64> {
-    v.sort_unstable();
-    v.get(v.len().checked_div(2)?).copied()
-}
-
-/// Checks a transaction from its page bytes, without storage or keys:
-/// what a storage node does before ordering.
-pub(crate) fn check_tx<S: CipherSuite>(
-    manifest: &VerifiedLogManifest<S>,
-    pages: Vec<Vec<u8>>,
-    page_size: PageSize,
-    control: &Control<S>,
-    limits: &Limits,
-) -> Result<Checked<S>, KvError> {
-    let mut verified = Vec::with_capacity(pages.len());
-    for (i, bytes) in pages.into_iter().enumerate() {
-        let index = PageIndex::from_u32(u32::try_from(i).map_err(|_| KvError::TooLarge)?);
-        verified.push(RawPage::new(bytes, page_size)?.verify_log(manifest, index)?);
-    }
-    let tx = kontor_page::page::read_transaction(manifest, &verified, limits)?;
-    let author = tx.envelope.statement().author;
-    let key = &control.principal(&author).ok_or(KvError::Unauthorized)?.key;
-    let statement = tx.envelope.verify_with(key, manifest)?;
-    Ok(Checked {
-        statement,
-        entries: tx.entries,
-    })
-}
-
 impl<S, B, W, E> Engine<S, B, W, E>
 where
     S: CipherSuite,
@@ -477,42 +416,15 @@ where
     E: Entropy,
 {
     pub(crate) fn live(&self) -> Result<(), KvError> {
-        if self.node.poisoned {
-            Err(KvError::Poisoned)
-        } else {
-            Ok(())
-        }
+        self.node.live()
     }
 
-    /// Runs a storage write; any failure poisons the engine (crash-only:
-    /// no retry after a failed write or sync without re-verifying, doc 03
-    /// §3).
     pub(crate) fn poison<T>(&mut self, r: Result<T, KvError>) -> Result<T, KvError> {
-        if let Err(KvError::Io(_)) = &r {
-            self.node.poisoned = true;
-        }
-        r
+        self.node.poison(r)
     }
 
-    /// Log time now: the median of the readable clocks (the node's own and
-    /// any witnesses), never below the last log time (D-131).
     pub(crate) fn log_time(&mut self) -> LogTime {
-        let readings: Vec<u64> = self
-            .node
-            .clocks
-            .iter()
-            .filter_map(|c| c.now().ok())
-            .map(|t| t.to_millis())
-            .collect();
-        if let (Some(lo), Some(hi)) = (readings.iter().min(), readings.iter().max())
-            && hi.saturating_sub(*lo) > CLOCK_BOUND_MS
-        {
-            self.node.clock_disagreements = self.node.clock_disagreements.saturating_add(1);
-        }
-        let floor = self.node.last_time.max(self.node.control.log_time());
-        let t = median(readings).map_or(floor, |m| LogTime::from_u64(m).max(floor));
-        self.node.last_time = t;
-        t
+        self.node.log_time()
     }
 
     /// Whether a storage error poisoned the engine; it must be reopened.
@@ -536,11 +448,11 @@ where
     }
 
     pub(crate) fn part(&self, p: &PartitionId) -> Result<&Part<S>, KvError> {
-        self.node.parts.get(p).ok_or(KvError::Missing)
+        self.node.part(p)
     }
 
     pub(crate) fn part_mut(&mut self, p: &PartitionId) -> Result<&mut Part<S>, KvError> {
-        self.node.parts.get_mut(p).ok_or(KvError::Missing)
+        self.node.part_mut(p)
     }
 
     // ----- persistence -----
@@ -563,67 +475,27 @@ where
     }
 
     pub(crate) async fn write_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
-        let r = async {
-            self.node.store.put_frame(kind, payload).await?;
-            self.node.store.sync().await
-        }
-        .await;
-        self.poison(r)
+        self.node.write_frame(kind, payload).await
     }
 
     pub(crate) async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<(), KvError> {
-        let bytes = entry.encode()?;
-        self.write_frame(F_CONTROL, &bytes).await?;
-        self.apply_control(&entry)
+        self.node.append_control(&entry).await?;
+        self.after_control(&entry);
+        Ok(())
     }
 
     pub(crate) fn apply_control(&mut self, e: &ControlEntry<S>) -> Result<(), KvError> {
-        self.node.control.apply(e)?;
-        self.node.control_heads.push(*self.node.control.head());
-        match &e.body {
-            Body::Partition {
-                keyspace,
-                partition,
-                mode,
-                page_size,
-            } => {
-                let domain = self.node.control.domain().ok_or(KvError::Corrupt)?;
-                let location = Location {
-                    domain,
-                    keyspace: *keyspace,
-                    partition: *partition,
-                };
-                self.node.parts.insert(
-                    *partition,
-                    Part {
-                        location,
-                        limits: Limits::new(*page_size)?,
-                        mode: *mode,
-                        commits: Vec::new(),
-                        by_tx: BTreeMap::new(),
-                        resolver: Resolver::default(),
-                        accepted: Vec::new(),
-                        generations: BTreeMap::new(),
-                        shreds: Vec::new(),
-                        progress: BTreeMap::new(),
-                        flags: Vec::new(),
-                        rekeys: 0,
-                    },
-                );
-            }
-            Body::ShredComplete {
-                partition,
-                position,
-            } => {
-                let part = self.part_mut(partition)?;
-                for s in part.shreds.iter_mut().filter(|s| s.position == *position) {
-                    s.status = ShredStatus::Complete;
-                }
-                self.client.forget_views(*partition);
-            }
-            _ => {}
-        }
+        self.node.apply_control(e)?;
+        self.after_control(e);
         Ok(())
+    }
+
+    /// The client's side of a control entry: a completed shred makes the
+    /// partition's decrypted transactions stale.
+    fn after_control(&mut self, e: &ControlEntry<S>) {
+        if let Body::ShredComplete { partition, .. } = &e.body {
+            self.client.forget_views(*partition);
+        }
     }
 
     async fn sign_control(&mut self, admin: &Signer<S>, body: Body<S>) -> Result<(), KvError> {
@@ -1229,70 +1101,18 @@ where
     /// Orders a built transaction: the storage-node checks, conflict
     /// resolution, then durable append (doc 04 §2–§3, D-185, D-191).
     pub async fn order(&mut self, built: BuiltTx<S>) -> Result<Ack<S::Digest>, KvError> {
-        self.live()?;
-        let submitter = built.manifest.submitter();
-        let key = self.node.control.writer(&submitter)?;
-        let manifest = built.manifest.verify(key)?;
-        let p = manifest.manifest().location.partition;
-        let pages: Vec<Vec<u8>> = built.pages.into_iter().map(|(b, _)| b).collect();
-        let checked = {
-            let part = self.part(&p)?;
-            check_tx(
-                &manifest,
-                pages.clone(),
-                self.node.store.page_size(),
-                &self.node.control,
-                &part.limits,
-            )?
-        };
-        let position = self.part(&p)?.head().next()?;
-        self.admit(p, &manifest, &checked.statement, position, true)?;
-        let link = LogLink {
-            position,
-            log_time: self.log_time(),
-            control: self.node.control.next(),
-            manifest: *manifest.hash(),
-            prev: self.part(&p)?.chain_at(self.part(&p)?.head()),
-        };
-        let mut frame = Writer::new();
-        frame
-            .put(&p.to_bytes())
-            .bytes32(&link.encode())?
-            .bytes32(&manifest.signed().encode()?)?
-            .len16(pages.len())?;
-        for page in &pages {
-            frame.bytes32(trimmed(page))?;
-        }
-        let frame = frame.finish();
-        let embedded: Vec<(S::Digest, usize, usize)> = manifest
-            .manifest()
-            .pages
-            .iter()
-            .copied()
-            .zip(CommitFrame::<S>::decode(&frame)?.pages)
-            .map(|(h, (offset, len))| (h, offset, len))
-            .collect();
-        let r = async {
-            self.node
-                .store
-                .put_frame_with_pages(F_COMMIT, &frame, &embedded)
-                .await?;
-            self.node.store.sync().await
-        }
-        .await;
-        self.poison(r)?;
-        self.apply_commit(p, link, manifest, checked)?;
-        self.resolve_shreds(p).await?;
-        let chain = self.part(&p)?.chain_at(position);
-        Ok(Ack {
-            partition: p,
-            position,
-            chain,
-        })
+        let (ack, statement) = self.node.order(built).await?;
+        // The statement was just verified (signatures, pages, chain), so
+        // reads of the transaction's rows from the tree can check them
+        // against it without loading and verifying the transaction again.
+        self.client
+            .cache(ack.partition)
+            .statements
+            .put(ack.position, statement.records());
+        self.resolve_shreds(ack.partition).await?;
+        Ok(ack)
     }
 
-    /// The ordering checks. `fresh` is false during recovery, when the
-    /// epoch may since have rotated.
     pub(crate) fn admit(
         &self,
         p: PartitionId,
@@ -1301,43 +1121,7 @@ where
         position: Version,
         fresh: bool,
     ) -> Result<(), KvError> {
-        let part = self.part(&p)?;
-        let config = self.node.control.partition(&p).ok_or(KvError::Missing)?;
-        let m = manifest.manifest();
-        let s = statement.statement();
-        if m.location != part.location {
-            return Err(KvError::Unauthorized);
-        }
-        if fresh && m.epoch != config.epoch {
-            return Err(KvError::RetiredEpoch);
-        }
-        self.node.control.writer(&manifest.signed().submitter())?;
-        match s.kind {
-            TxKind::Shred => {
-                self.node.control.shredder(&s.author)?;
-            }
-            _ => {
-                self.node.control.writer(&s.author)?;
-            }
-        }
-        if manifest.signed().submitter() != s.author && s.kind != TxKind::Mergeable {
-            return Err(KvError::Unauthorized);
-        }
-        match (part.mode, s.kind) {
-            (Mode::Serializable, TxKind::Serializable | TxKind::Shred)
-            | (Mode::Mergeable, TxKind::Mergeable | TxKind::Shred) => {}
-            _ => return Err(KvError::Unauthorized),
-        }
-        if part.resolver.is_used(s.author, s.seq) {
-            return Err(KvError::Duplicate);
-        }
-        if s.read_version >= position {
-            return Err(KvError::Corrupt);
-        }
-        if s.kind == TxKind::Serializable {
-            part.resolver.check(&s.read_set, s.read_version)?;
-        }
-        Ok(())
+        self.node.admit(p, manifest, statement, position, fresh)
     }
 
     pub(crate) fn apply_commit(
@@ -1347,26 +1131,9 @@ where
         manifest: VerifiedLogManifest<S>,
         checked: Checked<S>,
     ) -> Result<(), KvError> {
-        let s = checked.statement.statement().clone();
-        let part = self.part_mut(&p)?;
-        if link.position != part.head().next()? || link.prev != part.chain_at(part.head()) {
-            return Err(KvError::Corrupt);
-        }
-        part.resolver
-            .record(s.author, s.seq, &s.write_set, link.position);
-        part.by_tx.insert((s.author, s.seq), link.position);
-        if s.kind == TxKind::Shred {
-            part.shreds.push(ShredRec {
-                position: link.position,
-                target: None,
-                status: ShredStatus::Pending,
-            });
-        }
         let position = link.position;
-        part.commits.push(Commit { link, manifest });
-        // The statement was just verified (signatures, pages, chain), so
-        // reads of the transaction's rows from the tree can check them
-        // against it without loading and verifying the transaction again.
+        self.node
+            .apply_commit(p, link, manifest, &checked.statement)?;
         self.client
             .cache(p)
             .statements
@@ -1753,23 +1520,7 @@ where
     }
 
     fn check_checkpoint(&self, cp: &Checkpoint<S::Digest>) -> Result<(), KvError> {
-        let (pos, head) = cp.control;
-        if pos != ControlPos::ZERO {
-            let i = usize::try_from(pos.to_u64())
-                .map_err(|_| KvError::Rollback)?
-                .checked_sub(1)
-                .ok_or(KvError::Rollback)?;
-            if self.node.control_heads.get(i) != Some(&head) {
-                return Err(KvError::Rollback);
-            }
-        }
-        for (p, v, chain) in &cp.logs {
-            let part = self.node.parts.get(p).ok_or(KvError::Rollback)?;
-            if *v > part.head() || part.chain_at(*v) != *chain {
-                return Err(KvError::Rollback);
-            }
-        }
-        Ok(())
+        self.node.check_checkpoint(cp)
     }
 
     async fn replay_frame(&mut self, id: u64, kind: u8, payload: &[u8]) -> Result<(), KvError> {
@@ -1912,7 +1663,7 @@ pub(crate) fn apply_tx<S: CipherSuite>(
 /// A page with its trailing zero bytes dropped: how a commit frame embeds
 /// its log pages, whose bodies end in zero padding (P-39). Reading pads
 /// them back to the page size, and the page hash is checked as usual.
-fn trimmed(page: &[u8]) -> &[u8] {
+pub(crate) fn trimmed(page: &[u8]) -> &[u8] {
     let n = page
         .iter()
         .rposition(|b| *b != 0)
@@ -1922,17 +1673,17 @@ fn trimmed(page: &[u8]) -> &[u8] {
 
 /// A commit frame's payload: partition, log link, signed log manifest,
 /// then the transaction's log pages, trimmed (ENGINE.md).
-struct CommitFrame<S: CipherSuite> {
-    partition: PartitionId,
-    link: LogLink<S::Digest>,
-    signed: SignedLogManifest<S>,
+pub(crate) struct CommitFrame<S: CipherSuite> {
+    pub(crate) partition: PartitionId,
+    pub(crate) link: LogLink<S::Digest>,
+    pub(crate) signed: SignedLogManifest<S>,
     /// Each embedded page's offset and length in the payload, in page
     /// order. Empty: the pages are stored on their own.
-    pages: Vec<(usize, usize)>,
+    pub(crate) pages: Vec<(usize, usize)>,
 }
 
 impl<S: CipherSuite> CommitFrame<S> {
-    fn decode(payload: &[u8]) -> Result<Self, KvError> {
+    pub(crate) fn decode(payload: &[u8]) -> Result<Self, KvError> {
         let mut r = Reader::new(payload);
         let partition = PartitionId::from_bytes(r.array()?);
         let link = LogLink::decode(r.bytes32()?)?;

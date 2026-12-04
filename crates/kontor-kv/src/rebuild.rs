@@ -15,12 +15,10 @@ use kontor_page::tree::{LeafValue, RecordAddr};
 use kontor_types::{AuthorId, Epoch, PageNo, PartitionId, Version};
 
 use crate::KvError;
-use crate::codec::{Reader, Writer};
-use crate::engine::{
-    Client, Engine, F_ACCEPT, Flag, Node, Row, ShredStatus, Signer, TxView, Value,
-};
+use crate::engine::{Client, Engine, Row, ShredStatus, Signer, TxView, Value};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
+use crate::node::Node;
 use crate::replay::RecordContent;
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
 
@@ -585,121 +583,15 @@ where
         a: Rebuilt<S>,
         b: Rebuilt<S>,
     ) -> Result<(), KvError> {
-        self.live()?;
-        if a.manifest != b.manifest {
-            return Err(KvError::Mismatch);
-        }
-        for ((n, bytes, h), (m, mh)) in a.pages.iter().zip(&a.manifest.pages) {
-            if n != m || h != mh || kontor_page::page::page_hash::<S>(bytes) != *h {
-                return Err(KvError::Corrupt);
-            }
-        }
-        let accepted = self.verify_accept(p, a.manifest.clone(), &a.signature, &b.signature)?;
-        let mut w = Writer::new();
-        w.put(&p.to_bytes())
-            .bytes32(&a.manifest.encode()?)?
-            .bytes32(&a.signature.encode())?
-            .bytes32(&b.signature.encode())?;
-        let frame = w.finish();
-        let r = async {
-            for (_, bytes, _) in &a.pages {
-                self.node.store.put_page(bytes).await?;
-            }
-            self.node.store.put_frame(F_ACCEPT, &frame).await?;
-            self.node.store.sync().await
-        }
-        .await;
-        self.poison(r)?;
-        self.apply_accept(p, accepted, [a.signature.rebuilder, b.signature.rebuilder])
-    }
-
-    fn verify_accept(
-        &self,
-        p: PartitionId,
-        manifest: RebuildManifest<S::Digest>,
-        a: &RebuildSignature<S>,
-        b: &RebuildSignature<S>,
-    ) -> Result<AcceptedRoot<S>, KvError> {
-        let ka = self.node.control.rebuilder(&a.rebuilder)?;
-        let kb = self.node.control.rebuilder(&b.rebuilder)?;
-        let acc = AcceptedRoot::accept(manifest, [(a, ka), (b, kb)])?;
-        let part = self.part(&p)?;
-        let m = acc.manifest();
-        let (prev, prev_end) = part
-            .accepted
-            .last()
-            .map_or((S::Digest::ZERO, Version::ZERO), |x| {
-                (*x.hash(), x.manifest().end)
-            });
-        let mut want = Vec::new();
-        let mut v = m.start;
-        while v < m.end {
-            v = v.next()?;
-            want.push(v);
-        }
-        let got: Vec<Version> = m.verdicts.iter().map(|(v, _)| *v).collect();
-        if m.location != part.location
-            || m.prev != prev
-            || m.start != prev_end
-            || m.end > part.head()
-            || m.chain != part.chain_at(m.end)
-            || m.epoch != part.epoch_at(m.end)
-            || m.root.is_none()
-            || got != want
-        {
-            return Err(KvError::Corrupt);
-        }
-        Ok(acc)
-    }
-
-    pub(crate) fn apply_accept(
-        &mut self,
-        p: PartitionId,
-        acc: AcceptedRoot<S>,
-        rebuilders: [AuthorId; 2],
-    ) -> Result<(), KvError> {
-        let part = self.part_mut(&p)?;
-        let m = acc.manifest();
-        part.resolver.split(&m.lineage);
-        for (v, d) in &m.verdicts {
-            if *d == Verdict::Mismatch {
-                let author = part
-                    .commit(*v)
-                    .ok_or(KvError::Corrupt)?
-                    .manifest
-                    .manifest()
-                    .author;
-                part.flags.push(Flag {
-                    position: *v,
-                    author,
-                });
-            }
-        }
-        for r in rebuilders {
-            part.progress.insert(r, m.end);
-        }
-        let end = m.end;
-        part.accepted.push(acc);
+        let end = self.node.accept(p, a, b).await?;
         self.client.cache(p).verdicts.retain(|v, _| *v > end);
         Ok(())
     }
 
     pub(crate) fn replay_accept(&mut self, payload: &[u8]) -> Result<(), KvError> {
-        let mut r = Reader::new(payload);
-        let p = PartitionId::from_bytes(r.array()?);
-        let manifest = RebuildManifest::decode(r.bytes32()?)?;
-        let a = RebuildSignature::decode(r.bytes32()?)?;
-        let b = RebuildSignature::decode(r.bytes32()?)?;
-        r.finish()?;
-        if !manifest
-            .pages
-            .iter()
-            .all(|(_, h)| self.node.store.has_page(h))
-        {
-            return Err(KvError::DataLoss);
-        }
-        let acc = self.verify_accept(p, manifest, &a, &b)?;
-        self.apply_accept(p, acc, [a.rebuilder, b.rebuilder])
+        let (p, end) = self.node.replay_accept(payload)?;
+        self.client.cache(p).verdicts.retain(|v, _| *v > end);
+        Ok(())
     }
 
     /// Appends a shred of `subject`'s current key generation (D-182), as an

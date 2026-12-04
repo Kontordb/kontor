@@ -26,9 +26,10 @@ use kontor_types::{Epoch, PartitionId, Version};
 
 use crate::KvError;
 use crate::codec::{Reader, Writer};
-use crate::engine::{Client, Commit, Engine, F_RECERT, F_REWRITE, F_TOMBSTONE, Node, Signer};
+use crate::engine::{Client, Commit, Engine, F_RECERT, F_REWRITE, F_TOMBSTONE, Signer};
 use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel};
+use crate::node::Node;
 use crate::rebuild::{KeySrc, Plan};
 use crate::replay::{RecordContent, check_pages};
 use crate::tree::{Pages, Tree, leaf_id};
