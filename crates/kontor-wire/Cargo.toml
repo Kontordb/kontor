@@ -14,6 +14,7 @@ kontor-crypto = { path = "../kontor-crypto" }
 kontor-log = { path = "../kontor-log" }
 kontor-page = { path = "../kontor-page" }
 kontor-types = { path = "../kontor-types" }
+kontor-witness = { path = "../kontor-witness" }
 
 [lints]
 workspace = true

@@ -18,6 +18,7 @@ use kontor_crypto::{CipherSuite, DigestBytes};
 use kontor_page::manifest::{RebuildManifest, RebuildSignature, SignedLogManifest};
 use kontor_page::page::page_hash;
 use kontor_types::{LogTime, PageNo, PageSize, PartitionId};
+use kontor_witness::{Cosigner, Response};
 
 use kontor_log::KvError;
 use kontor_log::check::PageSource;
@@ -142,6 +143,29 @@ impl<D: Dialer> Transport for Dialed<D> {
         self.link = Some(link);
         Ok(answer)
     }
+}
+
+/// A witness reached over a transport. The transport must authenticate the
+/// witness: an old answer, replayed, would look like a fresh one.
+pub struct RemoteWitness<T>(pub T);
+
+impl<T: Transport> Cosigner for RemoteWitness<T> {
+    async fn add_checkpoint(&mut self, request: &str) -> Result<Response, IoError> {
+        let answer = self.0.call(request.as_bytes()).await;
+        let answer = answer.map_err(|_| IoError::Device)?;
+        let decoded = answer.split_first_chunk().and_then(|(status, body)| {
+            Some(Response {
+                status: u16::from_be_bytes(*status),
+                body: str::from_utf8(body).ok()?.into(),
+            })
+        });
+        decoded.ok_or(IoError::Device)
+    }
+}
+
+/// A witness's answer as [`RemoteWitness`] reads it.
+pub fn encode_response(r: &Response) -> Vec<u8> {
+    [&r.status.to_be_bytes()[..], r.body.as_bytes()].concat()
 }
 
 /// Sends a request until it is answered. Also returns whether the connection

@@ -736,6 +736,7 @@ dependencies = [
  "kontor-node",
  "kontor-types",
  "kontor-wire",
+ "kontor-witness",
 ]
 
 [[package]]
@@ -760,6 +761,7 @@ dependencies = [
  "kontor-log",
  "kontor-page",
  "kontor-types",
+ "kontor-witness",
 ]
 
 [[package]]

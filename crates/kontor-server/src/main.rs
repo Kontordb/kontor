@@ -1,14 +1,22 @@
-//! `kontor-server`: a storage node.
+//! `kontor-server`: a storage node, or a witness.
 //!
 //! ```text
 //! kontor-server --listen <address> --key <file> --data <directory>...
 //!               --client <identity>... [--suite aes|chacha|fips]
 //!               [--page-size <bytes>]
+//! kontor-server --listen <address> --key <file> --data <directory>
+//!               --client <identity>... --witness <name>
+//!               --log <origin>=<key>...
 //! ```
 //!
-//! Each `--data` directory is a mirror; give two or more, on different disks.
-//! The key file is created if it does not exist. Once the node answers, it
-//! prints `<identity> <address>`: what clients need to reach it.
+//! Each `--data` directory of a node is a mirror; give two or more, on
+//! different disks. The key file is created if it does not exist. Once it
+//! answers, it prints `<identity> <address>`: what clients need to reach it.
+//!
+//! With `--witness`, it keeps an eye on storage nodes instead (D-125): run it
+//! where they have no power over it. `--log` names a log and the public key
+//! its clients sign with. A witness signs with the key it identifies itself
+//! with.
 //!
 //! The node holds no keys to the data. After a storage error it exits, and
 //! recovers when started again (crash-only, D-217).
@@ -16,6 +24,8 @@
 #![cfg(unix)]
 
 extern crate alloc;
+
+mod heads;
 
 use alloc::collections::BTreeSet;
 use core::fmt::Write as _;
@@ -25,13 +35,17 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use kontor_caps::{Entropy as _, PeerIdentity};
+use kontor_caps::{Entropy as _, PeerIdentity, WallClock as _};
 use kontor_crypto::{CipherSuite, V1Aes, V1Chacha, V1Fips};
 use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{FileBlockStore, OsEntropy, SystemWallClock, TlsServer, TransportKey};
 use kontor_log::store::Store;
 use kontor_node::Node;
 use kontor_types::PageSize;
+use kontor_witness::Witness;
+use kontor_witness::note::{NoteKey, Verifier};
+
+use heads::FileHeads;
 
 /// Pages per segment file.
 const SLOTS: u64 = 4096;
@@ -43,11 +57,14 @@ struct Options {
     clients: BTreeSet<PeerIdentity>,
     suite: String,
     page_size: PageSize,
+    witness: Option<String>,
+    logs: Vec<Verifier>,
 }
 
 fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let (mut listen, mut key, mut data) = (None, None, Vec::new());
     let mut clients = BTreeSet::new();
+    let (mut witness, mut logs) = (None, Vec::new());
     let (mut suite, mut page_size) = ("aes".to_owned(), PageSize::DEFAULT);
     let mut args = args.skip(1);
     while let Some(name) = args.next() {
@@ -58,7 +75,15 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--key" => key = Some(value.into()),
             "--data" => data.push(value.into()),
             "--client" => {
-                clients.insert(identity(&value).ok_or_else(bad)?);
+                let key = key_bytes(&value).ok_or_else(bad)?;
+                clients.insert(PeerIdentity::from_bytes(key));
+            }
+            "--witness" => witness = Some(value),
+            "--log" => {
+                let log = value
+                    .split_once('=')
+                    .and_then(|(origin, key)| Verifier::log(origin, &key_bytes(key)?));
+                logs.push(log.ok_or_else(bad)?);
             }
             "--suite" => suite = value,
             "--page-size" => {
@@ -78,11 +103,21 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
         clients,
         suite,
         page_size,
+        witness,
+        logs,
     })
 }
 
-/// An identity as 64 hexadecimal digits.
-fn identity(hex: &str) -> Option<PeerIdentity> {
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// A public key as 64 hexadecimal digits.
+fn key_bytes(hex: &str) -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
     if hex.len() != 64 || !hex.is_ascii() {
         return None;
@@ -91,7 +126,7 @@ fn identity(hex: &str) -> Option<PeerIdentity> {
         let at = i.checked_mul(2)?;
         *b = u8::from_str_radix(hex.get(at..at.checked_add(2)?)?, 16).ok()?;
     }
-    Some(PeerIdentity::from_bytes(key))
+    Some(key)
 }
 
 /// Reads the key file, or creates it, readable only by its owner.
@@ -100,7 +135,7 @@ fn identity(hex: &str) -> Option<PeerIdentity> {
     clippy::disallowed_methods,
     reason = "the composition root reads its own key (D-66)"
 )]
-fn transport_key(path: &Path) -> Result<TransportKey, String> {
+fn secret(path: &Path) -> Result<[u8; 32], String> {
     let mut seed = [0u8; 32];
     let fail = |e| format!("{}: {e}", path.display());
     if path.exists() {
@@ -119,15 +154,22 @@ fn transport_key(path: &Path) -> Result<TransportKey, String> {
             .and_then(|mut f| f.write_all(&seed).and_then(|()| f.sync_all()))
             .map_err(fail)?;
     }
-    TransportKey::from_seed(&seed).map_err(|e| e.to_string())
+    Ok(seed)
 }
 
 #[expect(
     clippy::print_stdout,
-    reason = "how a supervisor learns that the node is ready, and where"
+    reason = "how a supervisor learns that it is ready, and where"
 )]
-async fn run<S: CipherSuite>(o: Options) -> Result<(), String> {
-    let key = transport_key(&o.key)?;
+fn listen(o: &Options, seed: &[u8; 32]) -> Result<TlsServer, String> {
+    let key = TransportKey::from_seed(seed).map_err(|e| e.to_string())?;
+    let server = TlsServer::listen(o.listen, &key, o.clients.clone()).map_err(|e| e.to_string())?;
+    println!("{} {}", hex(&key.identity().to_bytes()), server.address());
+    Ok(server)
+}
+
+async fn node<S: CipherSuite>(o: Options) -> Result<(), String> {
+    let seed = secret(&o.key)?;
     let mut mirrors = Vec::new();
     for d in &o.data {
         let m = FileBlockStore::open(d, o.page_size, SLOTS);
@@ -137,18 +179,32 @@ async fn run<S: CipherSuite>(o: Options) -> Result<(), String> {
     let (mut node, _) = Node::<S, _, _>::open(store, vec![SystemWallClock])
         .await
         .map_err(|e| format!("recovery: {e:?}"))?;
-    let server = TlsServer::listen(o.listen, &key, o.clients).map_err(|e| e.to_string())?;
-    let mut name = String::new();
-    for b in key.identity().to_bytes() {
-        let _ = write!(name, "{b:02x}");
-    }
-    println!("{name} {}", server.address());
+    let server = listen(&o, &seed)?;
     while let Some(request) = server.next() {
         let answer = kontor_wire::serve::<S, _>(&mut node, &request.message).await;
         request.answer(answer);
         if node.poisoned() {
             return Err("storage failed".into());
         }
+    }
+    Err("no longer listening".into())
+}
+
+async fn witness(o: Options, name: String) -> Result<(), String> {
+    let seed = secret(&o.key)?;
+    let key = NoteKey::witness(&name, &seed).ok_or("--witness: not a usable name")?;
+    let [dir] = o.data.as_slice() else {
+        return Err("a witness has one --data directory".into());
+    };
+    let heads = FileHeads::open(dir.clone()).map_err(|e| e.to_string())?;
+    let mut witness = Witness::new(key, o.logs.clone(), heads);
+    let server = listen(&o, &seed)?;
+    while let Some(request) = server.next() {
+        let now = SystemWallClock.now().map_err(|_| "no clock")?;
+        let seconds = now.to_millis().checked_div(1000).unwrap_or(0);
+        let text = str::from_utf8(&request.message).unwrap_or("");
+        let answer = witness.add_checkpoint(text, seconds).await;
+        request.answer(kontor_wire::encode_response(&answer));
     }
     Err("no longer listening".into())
 }
@@ -161,13 +217,14 @@ async fn run<S: CipherSuite>(o: Options) -> Result<(), String> {
 fn main() -> ExitCode {
     let r = options(std::env::args()).and_then(|o| {
         let mut exec = Executor::new(Fifo);
-        let r = match o.suite.as_str() {
-            "aes" => exec.run(run::<V1Aes>(o)),
-            "chacha" => exec.run(run::<V1Chacha>(o)),
-            "fips" => exec.run(run::<V1Fips>(o)),
-            other => return Err(format!("unknown suite {other}")),
+        let r = match (o.witness.clone(), o.suite.as_str()) {
+            (Some(name), _) => exec.run(witness(o, name)),
+            (None, "aes") => exec.run(node::<V1Aes>(o)),
+            (None, "chacha") => exec.run(node::<V1Chacha>(o)),
+            (None, "fips") => exec.run(node::<V1Fips>(o)),
+            (None, other) => return Err(format!("unknown suite {other}")),
         };
-        r.ok().flatten().unwrap_or(Err("the node stalled".into()))
+        r.ok().flatten().unwrap_or(Err("stalled".into()))
     });
     match r {
         Ok(()) => ExitCode::SUCCESS,

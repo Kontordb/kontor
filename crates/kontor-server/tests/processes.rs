@@ -25,7 +25,8 @@ use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{FileBlockStore, OsEntropy, TlsDialer, TransportKey};
 use kontor_log::control::{Mode, Role};
 use kontor_types::{DomainId, KeyspaceId, PageSize};
-use kontor_wire::{Dialed, Remote};
+use kontor_wire::{Dialed, Remote, RemoteWitness};
+use kontor_witness::note::{NoteKey, Verifier};
 
 type S = V1Aes;
 
@@ -49,16 +50,37 @@ fn hex(id: PeerIdentity) -> String {
     id.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn start(dir: &Path, listen: &str, client: PeerIdentity) -> Server {
+fn node(dir: &Path, listen: &str, client: PeerIdentity) -> Server {
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    let mirrors = ["--data", a.to_str().unwrap(), "--data", b.to_str().unwrap()];
+    let more = [&["--page-size", "4096"], &mirrors[..]].concat();
+    start(&dir.join("node.key"), listen, client, &more)
+}
+
+fn witness(dir: &Path, listen: &str, client: PeerIdentity, log: &NoteKey) -> Server {
+    let log = format!(
+        "{}={}",
+        log.verifier().name(),
+        hex(PeerIdentity::from_bytes(log.to_bytes()))
+    );
+    let data = dir.join("heads");
+    let more = [
+        "--witness",
+        "witness.test",
+        "--log",
+        &log,
+        "--data",
+        data.to_str().unwrap(),
+    ];
+    start(&dir.join("witness.key"), listen, client, &more)
+}
+
+fn start(key: &Path, listen: &str, client: PeerIdentity, more: &[&str]) -> Server {
     let mut process = Command::new(env!("CARGO_BIN_EXE_kontor-server"))
-        .args(["--listen", listen, "--page-size", "4096"])
-        .args(["--client", &hex(client)])
+        .args(["--listen", listen, "--client", &hex(client)])
         .arg("--key")
-        .arg(dir.join("node.key"))
-        .arg("--data")
-        .arg(dir.join("a"))
-        .arg("--data")
-        .arg(dir.join("b"))
+        .arg(key)
+        .args(more)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -87,11 +109,11 @@ fn a_client_outlives_its_node() {
 
     Executor::new(Fifo)
         .run(async move {
-            let mut server = start(&dir, "127.0.0.1:0", me().identity());
-            let (node, address) = (server.identity, server.address);
+            let mut server = node(&dir, "127.0.0.1:0", me().identity());
+            let (node_id, address) = (server.identity, server.address);
             let connect = || {
-                let dialer = TlsDialer::new(me(), BTreeMap::from([(node, address)]));
-                Remote::<S, _>::connect(Dialed::new(dialer, node))
+                let dialer = TlsDialer::new(me(), BTreeMap::from([(node_id, address)]));
+                Remote::<S, _>::connect(Dialed::new(dialer, node_id))
             };
             let home = || vec![FileBlockStore::open(&dir.join("client"), SIZE, 64).unwrap()];
             let mut e = OsEntropy::open().unwrap();
@@ -117,14 +139,28 @@ fn a_client_outlives_its_node() {
                 .await
                 .unwrap();
 
-            // The node dies between commits. The client reconnects.
+            let log = NoteKey::log("kontor.test/log", &[3; 32]).unwrap();
+            let mut notary = witness(&dir, "127.0.0.1:0", me().identity(), &log);
+            let (known, at) = (notary.identity, notary.address);
+            let key = Verifier::witness("witness.test", &known.to_bytes()).unwrap();
+            let ask = || {
+                let dialer = TlsDialer::new(me(), BTreeMap::from([(known, at)]));
+                RemoteWitness(Dialed::new(dialer, known))
+            };
+            assert!(c.attest(&mut ask(), &key, &log).await.is_ok());
+
+            // The node dies between commits, and so does the witness. The
+            // client reconnects.
             for i in 0..4u8 {
                 let mut t = c.begin(p).unwrap();
                 t.put(&[i], &[i; 100]);
                 c.commit(t, &bob).await.unwrap();
                 drop(server);
-                server = start(&dir, &address.to_string(), me().identity());
-                assert_eq!(server.identity, node);
+                server = node(&dir, &address.to_string(), me().identity());
+                assert_eq!(server.identity, node_id);
+                drop(notary);
+                notary = witness(&dir, &at.to_string(), me().identity(), &log);
+                assert!(c.attest(&mut ask(), &key, &log).await.is_ok());
             }
             drop(c);
 
@@ -134,12 +170,13 @@ fn a_client_outlives_its_node() {
                 .unwrap();
             o.catch_up().await.unwrap();
             o.check(None).unwrap();
+            assert!(o.attest(&mut ask(), &key, &log).await.is_ok());
             let mut c = o.finish().await.unwrap();
             for i in 0..4u8 {
                 let want = Some(Value::Bytes(vec![i; 100]));
                 assert_eq!(c.get(p, &[i], None).await, Ok(want));
             }
-            drop(server);
+            drop((server, notary));
         })
         .unwrap()
         .unwrap();

@@ -17,6 +17,7 @@ kontor-log = { path = "../kontor-log" }
 kontor-node = { path = "../kontor-node" }
 kontor-types = { path = "../kontor-types" }
 kontor-wire = { path = "../kontor-wire" }
+kontor-witness = { path = "../kontor-witness" }
 
 [dev-dependencies]
 kontor-client = { path = "../kontor-client" }
