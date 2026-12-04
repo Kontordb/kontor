@@ -27,6 +27,7 @@ Nothing here is usable yet.
 | `kontor-client` | `no_std` | Client: keys, encryption, verified reads, deterministic cross-checked rebuilds, subjects and shreds, offline writes, re-keying (spec docs 04, 14, 15 §9) |
 | `kontor-kv` | `no_std` | Single-process engine: a client and a storage node in one, with crash recovery (`ENGINE.md`) |
 | `kontor-host-std` | `std` | Capabilities on a Unix host: file-backed `BlockStore` with `fsync` durability, OS entropy, system clocks; the composition root's building blocks (D-67) |
+| `kontor-server` | `std` | The storage node as a program, reached over TLS 1.3 with a hybrid post-quantum key exchange |
 | `kontor-sim` | `std` | Deterministic simulator: seeded schedule, virtual time, fault-injecting disk (D-36) |
 | `kontor-bench` | `std` | M0 benchmarks: leaf encoding experiments (Q-10.1) and engine costs (Q-14.1); results in `BENCHMARKS.md` |
 | `xtask` | `std` | CI helpers: Defended Rust checks |

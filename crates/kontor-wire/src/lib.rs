@@ -13,7 +13,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
-use kontor_caps::IoError;
+use kontor_caps::{Dialer, IoError, PeerIdentity, PeerLink};
 use kontor_crypto::{CipherSuite, DigestBytes};
 use kontor_page::manifest::{RebuildManifest, RebuildSignature, SignedLogManifest};
 use kontor_page::page::page_hash;
@@ -110,6 +110,38 @@ fn request(tag: u8) -> Writer {
     let mut w = Writer::new();
     w.u8(tag);
     w
+}
+
+/// Calls one storage node over links from a dialer, connecting when needed.
+pub struct Dialed<D: Dialer> {
+    dialer: D,
+    node: PeerIdentity,
+    link: Option<D::Link>,
+}
+
+impl<D: Dialer> Dialed<D> {
+    /// Calls `node`.
+    pub const fn new(dialer: D, node: PeerIdentity) -> Self {
+        Self {
+            dialer,
+            node,
+            link: None,
+        }
+    }
+}
+
+impl<D: Dialer> Transport for Dialed<D> {
+    async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
+        // A link that fails is dropped here, not put back.
+        let mut link = match self.link.take() {
+            Some(l) => l,
+            None => self.dialer.dial(self.node).await.map_err(KvError::Io)?,
+        };
+        link.send(request).await.map_err(KvError::Io)?;
+        let answer = link.recv().await.map_err(KvError::Io)?;
+        self.link = Some(link);
+        Ok(answer)
+    }
 }
 
 /// Sends a request until it is answered. Also returns whether the connection

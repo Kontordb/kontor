@@ -1,0 +1,25 @@
+[package]
+name = "kontor-server"
+description = "A Kontor storage node as a program (spec doc 15 §4, W2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-crypto = { path = "../kontor-crypto" }
+kontor-exec = { path = "../kontor-exec" }
+kontor-host-std = { path = "../kontor-host-std" }
+kontor-log = { path = "../kontor-log" }
+kontor-node = { path = "../kontor-node" }
+kontor-types = { path = "../kontor-types" }
+kontor-wire = { path = "../kontor-wire" }
+
+[dev-dependencies]
+kontor-client = { path = "../kontor-client" }
+
+[lints]
+workspace = true

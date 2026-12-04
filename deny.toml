@@ -29,6 +29,8 @@ allow = [
     "MIT",
     # curve25519-dalek, ed25519-dalek, subtle.
     "BSD-3-Clause",
+    # rustls-webpki, untrusted and aws-lc, for the TLS links (D-197).
+    "ISC",
     # unicode-ident, a build-time dependency of proc-macro crates.
     "Unicode-3.0",
 ]

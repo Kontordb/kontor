@@ -46,6 +46,9 @@ criteria = ["safe-to-deploy", "no-ambient-authority"]
 [policy.kontor-page]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
+[policy.kontor-server]
+criteria = "safe-to-deploy"
+
 [policy.kontor-types]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
@@ -86,6 +89,16 @@ notes = "Not reviewed. A vector with fixed capacity, backed by an array (it can 
 version = "1.5.1"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.aws-lc-rs]]
+version = "1.19.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. aws-lc-rs is a cryptographic library using AWS-LC for its cryptographic operations. This library strives to be API-compatible with the popular Rust library named ring. Linked into the storage node program, through rustls, rustls-webpki. Published by justsmth."
+
+[[exemptions.aws-lc-sys]]
+version = "0.47.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. AWS-LC is a general-purpose cryptographic library maintained by the AWS Cryptography team for AWS and their customers. It is based on code from the Google BoringSSL project and the OpenSSL project. Linked into the storage node program, through aws-lc-rs. Published by justsmth."
 
 [[exemptions.bindgen]]
 version = "0.73.2"
@@ -146,6 +159,11 @@ notes = "Not reviewed. Traits for describing block ciphers and stream ciphers. L
 version = "1.9.1"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.cmake]]
+version = "0.1.58"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. A build dependency for running `cmake` to build a native library. Used at build time, through aws-lc-sys. Published by rust-lang-owner."
 
 [[exemptions.cmov]]
 version = "0.5.4"
@@ -212,6 +230,11 @@ version = "0.11.3"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Not reviewed. Traits for cryptographic hash functions and message authentication codes. Linked into the engine, through curve25519-dalek, hmac, sha2. Published by github:RustCrypto/traits."
 
+[[exemptions.dunce]]
+version = "1.0.5"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Normalize Windows paths to the most compatible format, avoiding UNC where possible. Used at build time, through aws-lc-sys."
+
 [[exemptions.ed25519]]
 version = "3.0.0"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
@@ -231,6 +254,11 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 version = "0.1.16"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Not reviewed. Find windows-specific tools, read MSVC versions from the registry and from COM interfaces. Used at build time, through cc. Published by github:rust-lang/cc-rs."
+
+[[exemptions.fs_extra]]
+version = "1.3.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Expanding std::fs and std::io. Recursively copy folders with information about process and much more. Used at build time, through aws-lc-sys. Published by webdesus."
 
 [[exemptions.futures-core]]
 version = "0.3.34"
@@ -261,6 +289,11 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 version = "0.2.2"
 criteria = "safe-to-deploy"
 notes = "Base for imported audits of newer versions. Not itself used."
+
+[[exemptions.getrandom]]
+version = "0.2.17"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.getrandom]]
 version = "0.4.3"
@@ -331,6 +364,11 @@ notes = "Not reviewed. Custom reference types for code generic over in-place and
 version = "1.0.19"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Not reviewed. Fast integer primitive to string conversion. Used by tests or tools, through serde_json. Published by dtolnay."
+
+[[exemptions.jobserver]]
+version = "0.1.35"
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+notes = "Not reviewed. An implementation of the GNU Make jobserver for Rust. Used at build time, through cc. Published by rust-lang-owner."
 
 [[exemptions.js-sys]]
 version = "0.3.107"
@@ -422,6 +460,11 @@ version = "0.2.19"
 criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
+[[exemptions.once_cell]]
+version = "1.21.4"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Single assignment cells and lazy values. Linked into the storage node program, through rustls."
+
 [[exemptions.pastey]]
 version = "0.2.3"
 criteria = "no-ambient-authority"
@@ -507,6 +550,11 @@ version = "0.8.12"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
+[[exemptions.ring]]
+version = "0.17.14"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
 [[exemptions.rustc-hash]]
 version = "2.1.3"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
@@ -516,6 +564,21 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 version = "0.4.1"
 criteria = "no-ambient-authority"
 notes = "Not reviewed. A library for querying the version of a installed rustc compiler. Used at build time, through curve25519-dalek. Published by djc."
+
+[[exemptions.rustls]]
+version = "0.23.48"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Rustls is a modern TLS library written in Rust. Linked into the storage node program, through kontor-host-std. Published by ctz."
+
+[[exemptions.rustls-pki-types]]
+version = "1.16.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Shared types for the rustls PKI ecosystem. Linked into the storage node program, through rustls, rustls-webpki. Published by ctz."
+
+[[exemptions.rustls-webpki]]
+version = "0.103.17"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Web PKI X.509 Certificate Verification. Linked into the storage node program, through rustls. Published by cpu."
 
 [[exemptions.rustversion]]
 version = "1.0.23"
@@ -597,9 +660,19 @@ version = "0.6.1"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Not reviewed. Traits which describe the functionality of universal hash functions (UHFs). Linked into the engine, through poly1305, polyval. Published by github:RustCrypto/traits."
 
+[[exemptions.untrusted]]
+version = "0.9.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Safe, fast, zero-panic, zero-crashing, zero-allocation parsing of untrusted inputs in Rust. Linked into the storage node program, through ring, rustls-webpki."
+
 [[exemptions.uuid]]
 version = "1.29.3"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.wasi]]
+version = "0.11.1+wasi-snapshot-preview1"
+criteria = "safe-to-deploy"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.wasm-bindgen]]
@@ -625,6 +698,56 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 [[exemptions.windows-link]]
 version = "0.2.1"
 criteria = "no-ambient-authority"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows-sys]]
+version = "0.52.0"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows-targets]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows_aarch64_gnullvm]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows_aarch64_msvc]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows_i686_gnu]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows_i686_gnullvm]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows_i686_msvc]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows_x86_64_gnu]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows_x86_64_gnullvm]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.windows_x86_64_msvc]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.zeroize]]

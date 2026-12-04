@@ -1,0 +1,526 @@
+//! Links over TLS 1.3 (D-197).
+//!
+//! The key exchange is X25519MLKEM768 and nothing else. Each end proves it
+//! holds an Ed25519 key (raw public keys, RFC 7250), and each accepts only
+//! peers it knows: the client the node it dials, the node the clients it was
+//! given. There are no certificates and no session resumption.
+//!
+//! Messages are a 4-byte length and that many bytes.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
+use core::net::SocketAddr;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
+use std::io::{self, Read, Write};
+use std::net::ToSocketAddrs;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+use kontor_caps::{Dialer, IoError, MonoDuration, MonoInstant, MonotonicClock as _};
+use kontor_caps::{PeerIdentity, PeerLink};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls13_signature_with_raw_key};
+use rustls::pki_types::{
+    CertificateDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
+};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::sign::CertifiedKey;
+use rustls::{
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName,
+    Error, ServerConfig, ServerConnection, SignatureScheme, StreamOwned,
+};
+
+use crate::SystemMonotonicClock;
+
+/// The longest message accepted.
+const MAX_MESSAGE: u32 = 256 << 20;
+
+/// How long connecting and the handshake may take.
+const CONNECT: Duration = Duration::from_secs(3);
+
+/// How long one read or write may take once connected. Clients reconnect
+/// when they need to.
+const IDLE: Duration = Duration::from_secs(600);
+
+/// Connections a node keeps at once, including those still connecting.
+const MAX_LINKS: usize = 1024;
+
+/// What precedes an Ed25519 key in PKCS #8 and in SubjectPublicKeyInfo
+/// (RFC 8410).
+const PKCS8: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+const SPKI: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "this module implements the PeerLink capability (D-66)"
+)]
+type Tcp = std::net::TcpStream;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "this module implements the PeerLink capability (D-66)"
+)]
+type TcpListener = std::net::TcpListener;
+
+/// The key this machine identifies itself with to its peers.
+pub struct TransportKey {
+    key: Arc<CertifiedKey>,
+    identity: PeerIdentity,
+}
+
+impl TransportKey {
+    /// The key derived from `seed`, which must be secret and random.
+    pub fn from_seed(seed: &[u8; 32]) -> io::Result<Self> {
+        let mut der = zeroize::Zeroizing::new([0u8; 48]);
+        for (to, from) in der.iter_mut().zip(PKCS8.iter().chain(seed)) {
+            *to = *from;
+        }
+        let key = aws_lc_rs::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(&der[..]))
+            .map_err(io::Error::other)?;
+        let spki = key.public_key().ok_or(io::ErrorKind::InvalidData)?;
+        let identity = identity(&spki).ok_or(io::ErrorKind::InvalidData)?;
+        let cert = CertificateDer::from(spki.to_vec());
+        Ok(Self {
+            key: Arc::new(CertifiedKey::new(vec![cert], key)),
+            identity,
+        })
+    }
+
+    /// How peers know this machine.
+    pub const fn identity(&self) -> PeerIdentity {
+        self.identity
+    }
+}
+
+/// The identity in a raw public key.
+fn identity(spki: &[u8]) -> Option<PeerIdentity> {
+    let key = spki.strip_prefix(&SPKI)?;
+    Some(PeerIdentity::from_bytes(key.try_into().ok()?))
+}
+
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    })
+}
+
+/// Accepts peers on a list, whichever end they are at.
+#[derive(Debug)]
+struct Known {
+    peers: BTreeSet<PeerIdentity>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl Known {
+    fn check(&self, cert: &CertificateDer<'_>) -> Result<(), Error> {
+        identity(cert)
+            .filter(|i| self.peers.contains(i))
+            .map(|_| ())
+            .ok_or(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
+    }
+
+    fn signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature_with_raw_key(
+            message,
+            &SubjectPublicKeyInfoDer::from(cert.as_ref()),
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+}
+
+/// Only TLS 1.3 is enabled, so this is never asked.
+fn tls12() -> Result<HandshakeSignatureValid, Error> {
+    Err(Error::General("TLS 1.2 is not supported".into()))
+}
+
+impl ServerCertVerifier for Known {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.check(end_entity)
+            .map(|()| ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        tls12()
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+impl ClientCertVerifier for Known {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        self.check(end_entity)
+            .map(|()| ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        tls12()
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+/// A socket whose reads and writes end by a deadline while connecting, so a
+/// peer cannot hold a connection open by sending a byte at a time.
+struct Timed {
+    tcp: Tcp,
+    clock: SystemMonotonicClock,
+    until: Option<MonoInstant>,
+}
+
+impl Timed {
+    fn new(tcp: Tcp) -> io::Result<Self> {
+        tcp.set_nodelay(true)?;
+        let clock = SystemMonotonicClock::new();
+        let wait = u64::try_from(CONNECT.as_nanos()).map_err(io::Error::other)?;
+        let until = clock.now().checked_add(MonoDuration::from_nanos(wait)).ok();
+        Ok(Self { tcp, clock, until })
+    }
+
+    /// Ends the deadline: the handshake is done.
+    fn connected(&mut self) -> io::Result<()> {
+        self.until = None;
+        self.tcp.set_read_timeout(Some(IDLE))?;
+        self.tcp.set_write_timeout(Some(IDLE))
+    }
+
+    fn arm(&self) -> io::Result<()> {
+        let Some(until) = self.until else {
+            return Ok(());
+        };
+        let left = until.saturating_since(self.clock.now()).to_nanos();
+        if left == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let left = Some(Duration::from_nanos(left));
+        self.tcp.set_read_timeout(left)?;
+        self.tcp.set_write_timeout(left)
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+fn write_message(w: &mut impl Write, message: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(message.len()).map_err(io::Error::other)?;
+    if len > MAX_MESSAGE {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    w.write_all(&len.to_be_bytes())?;
+    w.write_all(message)?;
+    w.flush()
+}
+
+fn read_message(r: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len);
+    if len > MAX_MESSAGE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // Memory is taken as the bytes arrive, not as the length promises.
+    let mut message = Vec::new();
+    r.take(u64::from(len)).read_to_end(&mut message)?;
+    if u32::try_from(message.len()).ok() != Some(len) {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(message)
+}
+
+/// Connects to the nodes it was given addresses for.
+pub struct TlsDialer {
+    key: TransportKey,
+    addresses: BTreeMap<PeerIdentity, SocketAddr>,
+}
+
+impl TlsDialer {
+    /// The authority to connect to `addresses`, as the holder of `key`.
+    pub const fn new(key: TransportKey, addresses: BTreeMap<PeerIdentity, SocketAddr>) -> Self {
+        Self { key, addresses }
+    }
+
+    fn connect(&self, peer: PeerIdentity) -> io::Result<TlsLink> {
+        let address = self.addresses.get(&peer).ok_or(io::ErrorKind::NotFound)?;
+        let provider = provider();
+        let known = Known {
+            peers: BTreeSet::from([peer]),
+            provider: Arc::clone(&provider),
+        };
+        let resolver =
+            rustls::client::AlwaysResolvesClientRawPublicKeys::new(Arc::clone(&self.key.key));
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(known))
+            .with_client_cert_resolver(Arc::new(resolver));
+        config.enable_sni = false;
+        config.resumption = rustls::client::Resumption::disabled();
+        let name = ServerName::try_from("kontor").map_err(io::Error::other)?;
+        let mut tls = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+        let mut tcp = Timed::new(reach(address)?)?;
+        while tls.is_handshaking() {
+            tls.complete_io(&mut tcp)?;
+        }
+        tcp.connected()?;
+        Ok(TlsLink {
+            peer,
+            stream: StreamOwned::new(tls, tcp),
+        })
+    }
+}
+
+/// Connects, waiting a little for a node that is restarting.
+fn reach(address: &SocketAddr) -> io::Result<Tcp> {
+    let clock = SystemMonotonicClock::new();
+    loop {
+        match Tcp::connect_timeout(address, CONNECT) {
+            Err(e)
+                if e.kind() == io::ErrorKind::ConnectionRefused
+                    && u128::from(clock.now().to_nanos()) < CONNECT.as_nanos() =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+impl Dialer for TlsDialer {
+    type Link = TlsLink;
+
+    async fn dial(&self, peer: PeerIdentity) -> Result<TlsLink, IoError> {
+        self.connect(peer).map_err(|_| IoError::Device)
+    }
+}
+
+/// A connection to a node.
+pub struct TlsLink {
+    peer: PeerIdentity,
+    stream: StreamOwned<ClientConnection, Timed>,
+}
+
+impl PeerLink for TlsLink {
+    fn peer(&self) -> PeerIdentity {
+        self.peer
+    }
+
+    async fn send(&mut self, message: &[u8]) -> Result<(), IoError> {
+        write_message(&mut self.stream, message).map_err(|_| IoError::Device)
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>, IoError> {
+        read_message(&mut self.stream).map_err(|_| IoError::Device)
+    }
+}
+
+/// A request from a client.
+pub struct Request {
+    /// Who sent it.
+    pub peer: PeerIdentity,
+    /// What it says.
+    pub message: Vec<u8>,
+    answer: SyncSender<Vec<u8>>,
+}
+
+impl Request {
+    /// Answers the request. The client may be gone by now.
+    pub fn answer(self, answer: Vec<u8>) {
+        let _ = self.answer.send(answer);
+    }
+}
+
+/// Accepts connections from the clients it was given, and hands over their
+/// requests one at a time. Each connection has a thread that does its
+/// encryption, so a slow client holds up no one else.
+pub struct TlsServer {
+    requests: Receiver<Request>,
+    address: SocketAddr,
+}
+
+impl TlsServer {
+    /// Listens on `address`, as the holder of `key`, for `clients`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this module implements the PeerLink capability (D-66)"
+    )]
+    pub fn listen(
+        address: impl ToSocketAddrs,
+        key: &TransportKey,
+        clients: BTreeSet<PeerIdentity>,
+    ) -> io::Result<Self> {
+        let provider = provider();
+        let known = Known {
+            peers: clients,
+            provider: Arc::clone(&provider),
+        };
+        let resolver = rustls::server::AlwaysResolvesServerRawPublicKeys::new(Arc::clone(&key.key));
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .with_client_cert_verifier(Arc::new(known))
+            .with_cert_resolver(Arc::new(resolver));
+        config.send_tls13_tickets = 0;
+        let config = Arc::new(config);
+
+        let listener = TcpListener::bind(address)?;
+        let address = listener.local_addr()?;
+        let (to_node, requests) = sync_channel(0);
+        let links = Arc::new(AtomicUsize::new(0));
+        std::thread::Builder::new().spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(tcp) = tcp else {
+                    // Out of file descriptors, most likely: let some close.
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
+                let slot = Slot::take(&links);
+                let (config, to_node) = (Arc::clone(&config), to_node.clone());
+                if let Some(slot) = slot {
+                    // No thread, no connection: it is closed.
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        let _ = attend(tcp, config, &to_node);
+                        drop(slot);
+                    });
+                }
+            }
+        })?;
+        Ok(Self { requests, address })
+    }
+
+    /// The address it listens on.
+    pub const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Waits for the next request. `None` means it no longer listens.
+    pub fn next(&self) -> Option<Request> {
+        self.requests.recv().ok()
+    }
+}
+
+/// One of the connections a node may have.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(links: &Arc<AtomicUsize>) -> Option<Self> {
+        let slot = Self(Arc::clone(links));
+        (links.fetch_add(1, Ordering::Relaxed) < MAX_LINKS).then_some(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Serves one connection until it breaks.
+fn attend(tcp: Tcp, config: Arc<ServerConfig>, to_node: &SyncSender<Request>) -> io::Result<()> {
+    let mut tcp = Timed::new(tcp)?;
+    let mut tls = ServerConnection::new(config).map_err(io::Error::other)?;
+    while tls.is_handshaking() {
+        tls.complete_io(&mut tcp)?;
+    }
+    tcp.connected()?;
+    let peer = tls
+        .peer_certificates()
+        .and_then(|c| identity(c.first()?))
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    let mut stream = StreamOwned::new(tls, tcp);
+    loop {
+        let message = read_message(&mut stream)?;
+        let (answer, answered) = sync_channel(1);
+        let request = Request {
+            peer,
+            message,
+            answer,
+        };
+        to_node.send(request).map_err(io::Error::other)?;
+        let answer = answered.recv().map_err(io::Error::other)?;
+        write_message(&mut stream, &answer)?;
+    }
+}

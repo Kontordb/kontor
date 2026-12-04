@@ -24,9 +24,8 @@
 //! - **No `Send` bounds (D-114).** Each core runs its own single-threaded
 //!   executor, so futures and capabilities stay on one thread.
 //!
-//! Network capabilities (`PeerLink`, `Dialer`, `Listener`) arrive with
-//! clustering in M1. `WallClock` and `TrustedTime` wait for the time units
-//! to be specified (spec Q-12.1).
+//! `Listener` (spec doc 11 §2.4) waits for a component that accepts links;
+//! so far only the composition root does.
 
 #![no_std]
 #![expect(
@@ -41,6 +40,7 @@ extern crate std;
 
 mod entropy;
 mod memory;
+mod net;
 mod revoke;
 mod share;
 mod storage;
@@ -50,6 +50,7 @@ mod time;
 
 pub use entropy::{Entropy, EntropyError};
 pub use memory::{FixedBudget, MemoryBudget, OutOfBudget, Reservation};
+pub use net::{Dialer, PeerIdentity, PeerLink};
 pub use revoke::{Revocable, Revoker, revocable};
 pub use share::Share;
 pub use storage::{BlockReader, BlockStore, IoError, PageBuf, ReadOnly, SegmentPos, Synced};

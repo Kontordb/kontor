@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 kontor-caps = { path = "../kontor-caps" }
 kontor-types = { path = "../kontor-types" }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+zeroize = { version = "=1.9.2", default-features = false }
 
 [dev-dependencies]
 kontor-crypto = { path = "../kontor-crypto" }
