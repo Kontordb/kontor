@@ -26,10 +26,9 @@ use kontor_types::{Epoch, PartitionId, Version};
 
 use crate::KvError;
 use crate::codec::{Reader, Writer};
-use crate::engine::{Client, Commit, Engine, F_RECERT, F_REWRITE, F_TOMBSTONE, Signer};
+use crate::engine::{Client, Commit, Engine, F_RECERT, F_TOMBSTONE, Signer};
 use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel};
-use crate::node::Node;
 use crate::rebuild::{KeySrc, Plan};
 use crate::replay::{RecordContent, check_pages};
 use crate::state::LogState;
@@ -95,14 +94,14 @@ where
             .collect();
         let base = part.accepted.len().checked_sub(1);
         let old_leaves = {
-            let Node { store, .. } = &mut self.node;
+            let node = &mut self.node;
             let Client {
                 keys,
                 opened,
                 log: LogState { parts, .. },
                 ..
             } = &mut self.client;
-            let mut src = Pages { store, opened };
+            let mut src = Pages { node, opened };
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let k = Keys::new(keys);
             let mut tree = match base.and_then(|i| part.accepted.get(i)) {
@@ -129,7 +128,7 @@ where
             v = v.next()?;
             let view = self.view(p, v).await?;
             let (checked, old_link, old_hash, m_epoch, prior) = {
-                let Node { store, .. } = &mut self.node;
+                let node = &mut self.node;
                 let Client {
                     log: LogState { parts, control, .. },
                     ..
@@ -137,7 +136,7 @@ where
                 let part = parts.get(&p).ok_or(KvError::Missing)?;
                 let c = part.commit(v).ok_or(KvError::Corrupt)?;
                 old_pages.extend(c.manifest.manifest().pages.iter().copied());
-                let checked = check_pages(store, &c.manifest, control, &limits).await?;
+                let checked = check_pages(node, &c.manifest, control, &limits).await?;
                 (
                     checked,
                     c.link,
@@ -246,22 +245,11 @@ where
             w.put(&p.to_bytes()).bytes32(&link.encode())?.bytes32(m)?;
             frames.push(w.finish());
         }
-        let r = async {
-            for (_, _, pages) in &rewrites {
-                for (bytes, _) in pages {
-                    self.node.store.put_page(bytes).await?;
-                }
-            }
-            for (_, bytes, _) in &a.pages {
-                self.node.store.put_page(bytes).await?;
-            }
-            for f in &frames {
-                self.node.store.put_frame(F_REWRITE, f).await?;
-            }
-            self.node.store.sync().await
-        }
-        .await;
-        self.poison(r)?;
+        let pages = rewrites
+            .iter()
+            .flat_map(|(_, _, pages)| pages.iter().map(|(bytes, _)| bytes))
+            .chain(a.pages.iter().map(|(_, bytes, _)| bytes));
+        self.node.put_rewrites(pages, &frames).await?;
         for f in &frames {
             self.replay_rewrite(f)?;
         }
@@ -302,7 +290,7 @@ where
             }
             let frame = w.finish();
             self.write_frame(F_TOMBSTONE, &frame).await?;
-            self.replay_tombstone(&frame)?;
+            self.node.replay_tombstone(&frame)?;
         }
         self.clean_keys().await
     }
@@ -318,18 +306,6 @@ where
             .pending
             .rewrites
             .push((p, link.position, link, m));
-        Ok(())
-    }
-
-    pub(crate) fn replay_tombstone(&mut self, payload: &[u8]) -> Result<(), KvError> {
-        let len = <S::Digest as DigestBytes>::LEN;
-        if len == 0 || payload.len().checked_rem(len) != Some(0) {
-            return Err(KvError::Corrupt);
-        }
-        for c in payload.chunks(len) {
-            let h = S::Digest::from_slice(c).ok_or(KvError::Corrupt)?;
-            self.node.store.forget(&h);
-        }
         Ok(())
     }
 
@@ -375,7 +351,7 @@ where
             let signed_m = SignedLogManifest::<S>::decode(&m)?;
             let key = self.client.log.control.writer(&signed_m.submitter())?;
             let vm = signed_m.verify(key)?;
-            let Node { store, .. } = &mut self.node;
+            let node = &mut self.node;
             let Client {
                 log: LogState { parts, control, .. },
                 ..
@@ -395,7 +371,7 @@ where
             {
                 return Err(KvError::Corrupt);
             }
-            check_pages(store, &vm, control, &limits).await?;
+            check_pages(node, &vm, control, &limits).await?;
             prev = link.chain::<S>();
             commits.push(Commit {
                 link,
@@ -423,7 +399,7 @@ where
             || m.root.is_none()
             || positions != want
             || rec.roots != [(old_root, *acc.hash())]
-            || !m.pages.iter().all(|(_, h)| self.node.store.has_page(h))
+            || !m.pages.iter().all(|(_, h)| self.node.has_page(h))
         {
             return Err(KvError::Corrupt);
         }

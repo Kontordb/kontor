@@ -6,7 +6,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, WallClock};
-use kontor_crypto::CipherSuite;
+use kontor_crypto::{CipherSuite, DigestBytes};
 use kontor_page::entry::Limits;
 use kontor_page::log::VerifiedStatement;
 use kontor_page::manifest::VerifiedLogManifest;
@@ -18,14 +18,44 @@ use kontor_types::{AuthorId, LogTime, PageIndex, PageSize, PartitionId};
 use crate::KvError;
 use crate::codec::{Reader, Writer};
 use crate::control::{Control, Entry as ControlEntry};
-use crate::engine::{Commit, CommitFrame, F_ACCEPT, F_COMMIT, F_CONTROL, trimmed};
+use crate::engine::{Commit, CommitFrame, F_ACCEPT, F_COMMIT, F_CONTROL, F_REWRITE, trimmed};
 use crate::rebuild::Rebuilt;
-use crate::replay::Checked;
+use crate::replay::{Checked, check_pages};
 use crate::state::LogState;
 use crate::store::Store;
 
 /// Clocks may disagree by this much before it is counted (D-131).
 const CLOCK_BOUND_MS: u64 = 5_000;
+
+/// Where pages come from, by hash. The caller verifies what it gets: a
+/// storage node is not trusted to return the right bytes.
+pub(crate) trait PageSource<S: CipherSuite> {
+    /// The bytes of the page with hash `h`.
+    async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError>;
+
+    /// The size of every page.
+    fn page_size(&self) -> PageSize;
+}
+
+impl<S: CipherSuite, B: BlockStore> PageSource<S> for Store<S, B> {
+    async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
+        self.get_page(h).await
+    }
+
+    fn page_size(&self) -> PageSize {
+        Self::page_size(self)
+    }
+}
+
+impl<S: CipherSuite, B: BlockStore, W> PageSource<S> for Node<S, B, W> {
+    async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
+        self.store.get_page(h).await
+    }
+
+    fn page_size(&self) -> PageSize {
+        self.store.page_size()
+    }
+}
 
 /// A rebuild the node accepted, and the two members who made it.
 pub(crate) struct Acceptance<S: CipherSuite> {
@@ -251,6 +281,105 @@ where
             root: acc,
             by,
         })
+    }
+
+    /// Whether the node holds the page with hash `h`.
+    pub(crate) fn has_page(&self, h: &S::Digest) -> bool {
+        self.store.has_page(h)
+    }
+
+    /// Stores a re-key's new pages and rewrite frames durably. They take
+    /// effect only with the re-certification that follows.
+    pub(crate) async fn put_rewrites<'a>(
+        &mut self,
+        pages: impl Iterator<Item = &'a Vec<u8>>,
+        frames: &[Vec<u8>],
+    ) -> Result<(), KvError> {
+        let r = async {
+            for bytes in pages {
+                self.store.put_page(bytes).await?;
+            }
+            for f in frames {
+                self.store.put_frame(F_REWRITE, f).await?;
+            }
+            self.store.sync().await
+        }
+        .await;
+        self.poison(r)
+    }
+
+    pub(crate) fn replay_tombstone(&mut self, payload: &[u8]) -> Result<(), KvError> {
+        let len = <S::Digest as DigestBytes>::LEN;
+        if len == 0 || payload.len().checked_rem(len) != Some(0) {
+            return Err(KvError::Corrupt);
+        }
+        for c in payload.chunks(len) {
+            let h = S::Digest::from_slice(c).ok_or(KvError::Corrupt)?;
+            self.store.forget(&h);
+        }
+        Ok(())
+    }
+
+    /// Replays a commit frame read back from storage; returns what it
+    /// appended, for the client to follow.
+    pub(crate) async fn replay_commit(
+        &mut self,
+        id: u64,
+        payload: &[u8],
+    ) -> Result<(PartitionId, Commit<S>, VerifiedStatement<S>), KvError> {
+        let CommitFrame {
+            partition: p,
+            link,
+            signed,
+            pages,
+        } = CommitFrame::<S>::decode(payload)?;
+        let control = &self.state.control;
+        let key = &control
+            .principal(&signed.submitter())
+            .ok_or(KvError::Unauthorized)?
+            .key;
+        let manifest = signed.verify(key)?;
+        if link.manifest != *manifest.hash() {
+            return Err(KvError::Corrupt);
+        }
+        let limits = &self.state.part(&p)?.limits;
+        let checked = if pages.is_empty() {
+            check_pages(&mut self.store, &manifest, control, limits).await?
+        } else {
+            let page_size = self.store.page_size();
+            let len = page_size.to_usize().map_err(|_| KvError::Config)?;
+            let bytes = pages
+                .iter()
+                .map(|(offset, n)| {
+                    let mut b = payload
+                        .get(*offset..offset.saturating_add(*n))
+                        .ok_or(KvError::Corrupt)?
+                        .to_vec();
+                    if b.len() > len {
+                        return Err(KvError::Corrupt);
+                    }
+                    b.resize(len, 0);
+                    Ok(b)
+                })
+                .collect::<Result<Vec<_>, KvError>>()?;
+            check_tx(&manifest, bytes, page_size, control, limits)?
+        };
+        self.state
+            .admit(p, &manifest, &checked.statement, link.position, false)?;
+        if link.control > self.state.control.next() {
+            return Err(KvError::Corrupt);
+        }
+        let hashes = manifest.manifest().pages.clone();
+        let commit = Commit {
+            link,
+            manifest: Rc::new(manifest),
+        };
+        self.state
+            .apply_commit(p, commit.clone(), &checked.statement)?;
+        for (h, (offset, n)) in hashes.into_iter().zip(pages) {
+            self.store.embed(h, id, offset, n);
+        }
+        Ok((p, commit, checked.statement))
     }
 }
 

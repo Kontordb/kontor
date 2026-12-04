@@ -26,7 +26,7 @@ use crate::codec::{Reader, Writer};
 use crate::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
 use crate::keys::Keys;
 use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
-use crate::node::{Node, check_tx};
+use crate::node::{Node, PageSource as _};
 use crate::replay::{RecordContent, TxRecord, open_entries};
 use crate::resolver::Resolver;
 use crate::state::LogState;
@@ -647,7 +647,7 @@ where
             &mut self.client.entropy,
         )?;
         self.persist_keys().await?;
-        let page_size = self.node.store.page_size();
+        let page_size = self.node.page_size();
         self.sign_control(
             admin,
             Body::Partition {
@@ -818,14 +818,14 @@ where
         lo: &[u8],
         hi: Option<&[u8]>,
     ) -> Result<Vec<kontor_types::PageNo>, KvError> {
-        let Node { store, .. } = &mut self.node;
+        let node = &mut self.node;
         let Client {
             keys,
             opened,
             log: LogState { parts, .. },
             ..
         } = &mut self.client;
-        let mut src = Pages { store, opened };
+        let mut src = Pages { node, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let Some(acc) = part
             .accepted_at(at)
@@ -1071,14 +1071,14 @@ where
         at: Version,
         keys_iter: impl Iterator<Item = &'k [u8]>,
     ) -> Result<Vec<BlindId>, KvError> {
-        let Node { store, .. } = &mut self.node;
+        let node = &mut self.node;
         let Client {
             keys,
             opened,
             log: LogState { parts, .. },
             ..
         } = &mut self.client;
-        let mut src = Pages { store, opened };
+        let mut src = Pages { node, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let k = Keys::new(keys);
         let b = k.blinding(p).ok_or(KvError::KeyCustody)?;
@@ -1244,7 +1244,7 @@ where
         if let Some(v) = self.client.cache(p).views.get(&position) {
             return Ok(v);
         }
-        let Node { store, .. } = &mut self.node;
+        let node = &mut self.node;
         let Client {
             keys,
             log: LogState { parts, control, .. },
@@ -1253,7 +1253,7 @@ where
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let commit = part.commit(position).ok_or(KvError::Missing)?;
         let checked =
-            crate::replay::check_pages(store, &commit.manifest, control, &part.limits).await?;
+            crate::replay::check_pages(node, &commit.manifest, control, &part.limits).await?;
         let (statement, records) = open_entries(checked, p, &Keys::new(keys))?;
         let view = Rc::new(TxView {
             position,
@@ -1344,14 +1344,14 @@ where
     ) -> Result<(BTreeMap<Vec<u8>, Row>, Version), KvError> {
         let mut rows = BTreeMap::new();
         let (entries, end) = {
-            let Node { store, .. } = &mut self.node;
+            let node = &mut self.node;
             let Client {
                 keys,
                 opened,
                 log: LogState { parts, .. },
                 ..
             } = &mut self.client;
-            let mut src = Pages { store, opened };
+            let mut src = Pages { node, opened };
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let Some(acc) = part.accepted_at(at) else {
                 return Ok((rows, Version::ZERO));
@@ -1601,77 +1601,15 @@ where
             F_KEYTREE => Ok(()),
             F_REWRITE => self.replay_rewrite(payload),
             F_RECERT => self.replay_recert(payload).await,
-            F_TOMBSTONE => self.replay_tombstone(payload),
+            F_TOMBSTONE => self.node.replay_tombstone(payload),
             F_VOID => Ok(()),
             _ => Err(KvError::Corrupt),
         }
     }
 
     async fn replay_commit(&mut self, id: u64, payload: &[u8]) -> Result<(), KvError> {
-        let CommitFrame {
-            partition: p,
-            link,
-            signed,
-            pages,
-        } = CommitFrame::<S>::decode(payload)?;
-        let key = &self
-            .client
-            .log
-            .control
-            .principal(&signed.submitter())
-            .ok_or(KvError::Unauthorized)?
-            .key;
-        let manifest = signed.verify(key)?;
-        if link.manifest != *manifest.hash() {
-            return Err(KvError::Corrupt);
-        }
-        let checked = {
-            let Node { store, .. } = &mut self.node;
-            let Client {
-                log: LogState { parts, control, .. },
-                ..
-            } = &mut self.client;
-            let part = parts.get(&p).ok_or(KvError::Missing)?;
-            if pages.is_empty() {
-                crate::replay::check_pages(store, &manifest, control, &part.limits).await?
-            } else {
-                let len = store.page_size().to_usize().map_err(|_| KvError::Config)?;
-                let bytes = pages
-                    .iter()
-                    .map(|(offset, n)| {
-                        let mut b = payload
-                            .get(*offset..offset.saturating_add(*n))
-                            .ok_or(KvError::Corrupt)?
-                            .to_vec();
-                        if b.len() > len {
-                            return Err(KvError::Corrupt);
-                        }
-                        b.resize(len, 0);
-                        Ok(b)
-                    })
-                    .collect::<Result<Vec<_>, KvError>>()?;
-                check_tx(&manifest, bytes, store.page_size(), control, &part.limits)?
-            }
-        };
-        self.node
-            .state
-            .admit(p, &manifest, &checked.statement, link.position, false)?;
-        if link.control > self.client.log.control.next() {
-            return Err(KvError::Corrupt);
-        }
-        let hashes = manifest.manifest().pages.clone();
-        let commit = Commit {
-            link,
-            manifest: Rc::new(manifest),
-        };
-        self.node
-            .state
-            .apply_commit(p, commit.clone(), &checked.statement)?;
-        self.follow_commit(p, commit, &checked.statement)?;
-        for (h, (offset, n)) in hashes.into_iter().zip(pages) {
-            self.node.store.embed(h, id, offset, n);
-        }
-        Ok(())
+        let (p, commit, statement) = self.node.replay_commit(id, payload).await?;
+        self.follow_commit(p, commit, &statement)
     }
 }
 

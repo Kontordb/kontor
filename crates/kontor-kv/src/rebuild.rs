@@ -19,7 +19,7 @@ use crate::KvError;
 use crate::engine::{Client, Engine, Row, ShredStatus, Signer, TxView, Value};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
-use crate::node::{Acceptance, Node};
+use crate::node::Acceptance;
 use crate::replay::RecordContent;
 use crate::state::LogState;
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
@@ -175,14 +175,14 @@ where
     }
 
     async fn open_base(&mut self, p: PartitionId, base: Option<usize>) -> Result<Tree<S>, KvError> {
-        let Node { store, .. } = &mut self.node;
+        let node = &mut self.node;
         let Client {
             keys,
             opened,
             log: LogState { parts, .. },
             ..
         } = &mut self.client;
-        let mut src = Pages { store, opened };
+        let mut src = Pages { node, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         match base {
             None => Ok(Tree::empty()),
@@ -194,9 +194,9 @@ where
     }
 
     async fn leaf_of(&mut self, tree: &mut Tree<S>, key: &[u8]) -> Result<Option<PageNo>, KvError> {
-        let Node { store, .. } = &mut self.node;
+        let node = &mut self.node;
         let Client { keys, opened, .. } = &mut self.client;
-        let mut src = Pages { store, opened };
+        let mut src = Pages { node, opened };
         tree.leaf_for(&mut src, &Keys::new(keys), key).await
     }
 
@@ -306,9 +306,9 @@ where
         p: PartitionId,
         tree: &mut Tree<S>,
     ) -> Result<BTreeMap<Vec<u8>, Option<SubjectRef>>, KvError> {
-        let Node { store, .. } = &mut self.node;
+        let node = &mut self.node;
         let Client { keys, opened, .. } = &mut self.client;
-        let mut src = Pages { store, opened };
+        let mut src = Pages { node, opened };
         let k = Keys::new(keys);
         let mut out = BTreeMap::new();
         for (_, entries) in tree.leaves(&mut src, &k, &[], None).await? {
@@ -336,9 +336,9 @@ where
         key: &[u8],
     ) -> Result<i64, KvError> {
         let entry = {
-            let Node { store, .. } = &mut self.node;
+            let node = &mut self.node;
             let Client { keys, opened, .. } = &mut self.client;
-            let mut src = Pages { store, opened };
+            let mut src = Pages { node, opened };
             tree.get(&mut src, &Keys::new(keys), key).await?
         };
         let Some(entry) = entry else { return Ok(0) };

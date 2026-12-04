@@ -14,7 +14,6 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-use kontor_caps::BlockStore;
 use kontor_crypto::{Blind, BlindingKey, CipherSuite, StructureKey};
 use kontor_page::entry::{Entry, Limits, Sealed};
 use kontor_page::header::{Header, Location, PageKind, TreePageId};
@@ -26,7 +25,7 @@ use kontor_types::{Epoch, PageNo, Version};
 
 use crate::KvError;
 use crate::keys::Keys;
-use crate::store::Store;
+use crate::node::PageSource;
 
 /// A tree being read: the pages opened so far, from one accepted root.
 pub struct Tree<S: CipherSuite> {
@@ -42,8 +41,8 @@ pub(crate) type Shared<S> = Rc<Page<Opened<S>>>;
 
 /// How a client reads tree pages: fetched from the storage node, checked
 /// against their hashes, and kept opened in the client's cache.
-pub(crate) struct Pages<'a, S: CipherSuite, B> {
-    pub(crate) store: &'a mut Store<S, B>,
+pub(crate) struct Pages<'a, S: CipherSuite, N> {
+    pub(crate) node: &'a mut N,
     pub(crate) opened: &'a mut crate::lru::Lru<CacheKey<S::Digest>, Shared<S>>,
 }
 
@@ -84,8 +83,8 @@ impl<S: CipherSuite> Tree<S> {
     }
 
     /// Opens the root of `accepted`.
-    pub async fn open<B: BlockStore>(
-        src: &mut Pages<'_, S, B>,
+    pub async fn open<N: PageSource<S>>(
+        src: &mut Pages<'_, S, N>,
         keys: &Keys<'_, S>,
         accepted: &AcceptedRoot<S>,
     ) -> Result<Self, KvError> {
@@ -97,8 +96,8 @@ impl<S: CipherSuite> Tree<S> {
                 let page = match src.opened.get(&(r.hash, r.hash)) {
                     Some(p) if p.is_root_of(accepted) => p,
                     _ => {
-                        let bytes = src.store.get_page(&r.hash).await?;
-                        let raw = RawPage::new(bytes, src.store.page_size())?;
+                        let bytes = src.node.page(&r.hash).await?;
+                        let raw = RawPage::new(bytes, src.node.page_size())?;
                         let p = Rc::new(open_page(keys, &location, raw, |raw| {
                             raw.verify_root(accepted)
                         })?);
@@ -117,9 +116,9 @@ impl<S: CipherSuite> Tree<S> {
         self.pages.get(&p).map(|p| p.node()).ok_or(KvError::Corrupt)
     }
 
-    async fn load_child<B: BlockStore>(
+    async fn load_child<N: PageSource<S>>(
         &mut self,
-        src: &mut Pages<'_, S, B>,
+        src: &mut Pages<'_, S, N>,
         keys: &Keys<'_, S>,
         parent: PageNo,
         child: ChildRef<S::Digest>,
@@ -135,8 +134,8 @@ impl<S: CipherSuite> Tree<S> {
             self.pages.insert(child.page_no, page);
             return Ok(());
         }
-        let bytes = src.store.get_page(&child.hash).await?;
-        let raw = RawPage::new(bytes, src.store.page_size())?;
+        let bytes = src.node.page(&child.hash).await?;
+        let raw = RawPage::new(bytes, src.node.page_size())?;
         let location = p.header().location;
         let page = Rc::new(open_page(keys, &location, raw, |raw| {
             raw.verify_child(p, &child)
@@ -148,9 +147,9 @@ impl<S: CipherSuite> Tree<S> {
 
     /// Loads the path to the leaf holding `key` and returns the leaf's page
     /// number.
-    pub async fn leaf_for<B: BlockStore>(
+    pub async fn leaf_for<N: PageSource<S>>(
         &mut self,
-        src: &mut Pages<'_, S, B>,
+        src: &mut Pages<'_, S, N>,
         keys: &Keys<'_, S>,
         key: &[u8],
     ) -> Result<Option<PageNo>, KvError> {
@@ -171,9 +170,9 @@ impl<S: CipherSuite> Tree<S> {
     }
 
     /// The sealed entry for `key`, if the tree holds one.
-    pub async fn get<B: BlockStore>(
+    pub async fn get<N: PageSource<S>>(
         &mut self,
-        src: &mut Pages<'_, S, B>,
+        src: &mut Pages<'_, S, N>,
         keys: &Keys<'_, S>,
         key: &[u8],
     ) -> Result<Option<Entry<Sealed<S>>>, KvError> {
@@ -189,9 +188,9 @@ impl<S: CipherSuite> Tree<S> {
 
     /// Every leaf whose range meets `[lo, hi)` (`hi = None`: unbounded),
     /// in key order, with its sealed entries.
-    pub async fn leaves<B: BlockStore>(
+    pub async fn leaves<N: PageSource<S>>(
         &mut self,
-        src: &mut Pages<'_, S, B>,
+        src: &mut Pages<'_, S, N>,
         keys: &Keys<'_, S>,
         lo: &[u8],
         hi: Option<&[u8]>,

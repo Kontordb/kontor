@@ -4,7 +4,6 @@
 
 use alloc::vec::Vec;
 
-use kontor_caps::BlockStore;
 use kontor_crypto::CipherSuite;
 use kontor_page::entry::{Ciphertext, Content, Entry, Limits, Origin, Record, Sealed, SubjectRef};
 use kontor_page::log::VerifiedStatement;
@@ -16,7 +15,7 @@ use kontor_types::{PageIndex, PartitionId};
 use crate::KvError;
 use crate::control::Control;
 use crate::keys::Keys;
-use crate::store::Store;
+use crate::node::PageSource;
 
 /// A transaction's pages, verified, with its verified statement: what a
 /// storage node can check without keys.
@@ -29,8 +28,8 @@ pub struct Checked<S: CipherSuite> {
 
 /// Reads and checks every page of the transaction `manifest` describes, and
 /// its author statement. `author_ok` decides whether the author may write.
-pub async fn check_pages<S: CipherSuite, B: BlockStore>(
-    store: &mut Store<S, B>,
+pub(crate) async fn check_pages<S: CipherSuite, N: PageSource<S>>(
+    node: &mut N,
     manifest: &VerifiedLogManifest<S>,
     control: &Control<S>,
     limits: &Limits,
@@ -38,9 +37,9 @@ pub async fn check_pages<S: CipherSuite, B: BlockStore>(
     let m = manifest.manifest();
     let mut pages = Vec::with_capacity(m.pages.len());
     for (i, h) in m.pages.iter().enumerate() {
-        let bytes = store.get_page(h).await?;
+        let bytes = node.page(h).await?;
         let index = PageIndex::from_u32(u32::try_from(i).map_err(|_| KvError::TooLarge)?);
-        pages.push(RawPage::new(bytes, store.page_size())?.verify_log(manifest, index)?);
+        pages.push(RawPage::new(bytes, node.page_size())?.verify_log(manifest, index)?);
     }
     let tx = read_transaction(manifest, &pages, limits)?;
     let author = tx.envelope.statement().author;
