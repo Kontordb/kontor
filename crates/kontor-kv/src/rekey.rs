@@ -284,6 +284,29 @@ where
         self.clean_keys().await
     }
 
+    /// Refuses a log older than the keys this client holds. Keys of a later
+    /// re-key than the log records are leftovers of one that never took
+    /// effect only if the keys the log does need are still here. If they are
+    /// not, the re-key did take effect and the node is hiding it, and
+    /// [`Self::clean_keys`] would destroy the only keys left.
+    pub(crate) fn check_keys(&self) -> Result<(), KvError> {
+        let keys = &self.client.keys;
+        for (l, _) in keys.iter() {
+            let LeafLabel::RekeyedEntry(p, e, m) = *l else {
+                continue;
+            };
+            let n = self.client.log.parts.get(&p).map_or(0, |x| x.rekeys);
+            let needed = match n {
+                0 => LeafLabel::Epoch(p, e),
+                n => LeafLabel::RekeyedEntry(p, e, n),
+            };
+            if m > n && keys.get(&needed).is_none() {
+                return Err(KvError::Rollback);
+            }
+        }
+        Ok(())
+    }
+
     /// Destroys keys no partition needs: re-keyed keys from an
     /// uncommitted or superseded re-key, and epoch keys replaced by a
     /// committed one.

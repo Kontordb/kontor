@@ -10,11 +10,14 @@
 
 use core::future::Future;
 
+use kontor_caps::{BlockReader as _, BlockStore as _, PageBuf, SegmentPos};
 use kontor_crypto::{V1Chacha, sig};
 use kontor_kv::control::{Mode, Role};
 use kontor_kv::keytree::Custody;
 use kontor_kv::{Engine, KvError, Mirrors, Op, ShredStatus, Signer, Value};
-use kontor_sim::{ClockFaults, DiskFaults, Sim, SimBlockStore, SimDisk, SimEntropy, SimWallClock};
+use kontor_sim::{
+    ClockFaults, DiskFaults, Sim, SimBlockStore, SimDisk, SimEntropy, SimRng, SimWallClock,
+};
 use kontor_types::{DomainId, KeyspaceId, PageSize, Version};
 
 type S = V1Chacha;
@@ -502,6 +505,55 @@ fn rekey_after_member_removal() {
         let mut after = before.clone();
         after.insert(0, (b"after".to_vec(), Value::Bytes(b"rekey".to_vec())));
         assert_eq!(kv.scan(p, b"", None, None).await.unwrap(), after);
+    });
+}
+
+/// A copy of a disk as it is now.
+async fn copy(d: &SimDisk) -> SimDisk {
+    let new = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(3));
+    let (from, to) = (d.store(), new.store());
+    for i in 0..u64::try_from(d.len()).unwrap() {
+        let mut page = PageBuf::zeroed(SIZE).unwrap();
+        let at = SegmentPos::new(i / 64, i % 64);
+        from.read(at, &mut page).await.unwrap();
+        to.append(&page).await.unwrap();
+    }
+    let _synced = to.sync().await.unwrap();
+    new
+}
+
+/// A storage node that serves the log as it was before a re-key must not
+/// make the client take its new keys for leftovers and destroy them: the old
+/// keys are gone already.
+#[test]
+fn a_rolled_back_node_does_not_cost_the_keys() {
+    run(9, |mut w| async move {
+        use kontor_caps::Share as _;
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"a", b"1");
+        kv.commit(t, &w.dave).await.unwrap();
+        rebuild(&mut kv, &w, p).await;
+        let old = vec![copy(&w.disks[0]).await, copy(&w.disks[1]).await];
+        kv.rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice, &w.carol])
+            .await
+            .unwrap();
+        drop(kv);
+
+        let now = core::mem::replace(&mut w.disks, old);
+        let e = w.take_entropy();
+        let r = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
+        assert_eq!(r.err(), Some(KvError::Rollback));
+
+        w.disks = now;
+        let e = w.take_entropy();
+        let r = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
+        let (mut kv, _) = r.unwrap();
+        assert_eq!(kv.get(p, b"a", None).await.unwrap(), bytes(b"1"));
     });
 }
 

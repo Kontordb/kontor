@@ -26,7 +26,9 @@ while both run in one process. The client asks the node for pages
 The client has mirrors of its own (`Mirrors::client`) for its wrapped key
 tree, which a storage node never holds. Recovery reads the newest tree a
 root in custody opens, and custody keeps every root until recovery has
-succeeded, so a failed open never costs the keys.
+succeeded, so a failed open never costs the keys. It also refuses, as a
+rollback, a log older than the keys held: one that does not record a
+re-key whose old keys are already destroyed.
 
 - **Pages** are content-addressed by their page hash (doc 10). A read
   checks the hash. A copy that fails the check, or cannot be found, is

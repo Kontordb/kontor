@@ -1535,6 +1535,7 @@ where
         if let Some(cp) = checkpoint {
             e.check_checkpoint(cp)?;
         }
+        e.check_keys()?;
         e.node.finish_recovery(first, scan.max_id).await?;
         // Only now is it certain which tree is in use: older roots go.
         e.client.custody.keep_only(e.client.keys.version());
