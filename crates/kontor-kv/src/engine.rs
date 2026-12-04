@@ -266,13 +266,6 @@ pub(crate) struct Part<S: CipherSuite> {
     pub(crate) shreds: Vec<ShredRec>,
     pub(crate) progress: BTreeMap<AuthorId, Version>,
     pub(crate) flags: Vec<Flag>,
-    /// Transactions read and verified, decrypted, most recently used kept.
-    pub(crate) views: crate::lru::Lru<Version, Rc<TxView<S>>>,
-    /// What each verified transaction's statement vouches for, which is
-    /// all a read checks a leaf record against: far smaller than a view,
-    /// so many more are kept.
-    pub(crate) statements: crate::lru::Lru<Version, StatementRecords<S::Digest>>,
-    pub(crate) verdict_cache: BTreeMap<Version, Verdict>,
     /// Re-keys applied (doc 14 §7).
     pub(crate) rekeys: u32,
 }
@@ -354,6 +347,32 @@ pub(crate) struct Client<S: CipherSuite, E> {
     pub(crate) keys: KeyTree<S>,
     pub(crate) next_seq: BTreeMap<AuthorId, Seq>,
     pub(crate) pending: Pending<S>,
+    /// Per-partition caches of what this client has decrypted and verified.
+    pub(crate) caches: BTreeMap<PartitionId, PartCache<S>>,
+}
+
+/// What a client keeps per partition so it need not decrypt and verify
+/// again. Only a client holds these: they hold plaintext.
+pub(crate) struct PartCache<S: CipherSuite> {
+    /// Transactions read and verified, decrypted, most recently used kept.
+    pub(crate) views: crate::lru::Lru<Version, Rc<TxView<S>>>,
+    /// What each verified transaction's statement vouches for, which is
+    /// all a read checks a leaf record against: far smaller than a view,
+    /// so many more are kept.
+    pub(crate) statements: crate::lru::Lru<Version, StatementRecords<S::Digest>>,
+    /// Rebuild verdicts (D-185) computed but not yet recorded in an
+    /// accepted rebuild.
+    pub(crate) verdicts: BTreeMap<Version, Verdict>,
+}
+
+impl<S: CipherSuite> Default for PartCache<S> {
+    fn default() -> Self {
+        Self {
+            views: crate::lru::Lru::new(VIEWS),
+            statements: crate::lru::Lru::new(STATEMENTS),
+            verdicts: BTreeMap::new(),
+        }
+    }
 }
 
 impl<S: CipherSuite, B, W> Node<S, B, W> {
@@ -379,7 +398,21 @@ impl<S: CipherSuite, E> Client<S, E> {
             keys,
             next_seq: BTreeMap::new(),
             pending: Pending::default(),
+            caches: BTreeMap::new(),
         }
+    }
+
+    /// The caches for partition `p`, created empty on first use.
+    pub(crate) fn cache(&mut self, p: PartitionId) -> &mut PartCache<S> {
+        self.caches.entry(p).or_default()
+    }
+
+    /// Drops the decrypted transactions and statements kept for `p`, after
+    /// a shred or a re-key makes them stale.
+    pub(crate) fn forget_views(&mut self, p: PartitionId) {
+        let c = self.cache(p);
+        c.views.clear();
+        c.statements.clear();
     }
 }
 
@@ -567,9 +600,6 @@ where
                         shreds: Vec::new(),
                         progress: BTreeMap::new(),
                         flags: Vec::new(),
-                        views: crate::lru::Lru::new(VIEWS),
-                        statements: crate::lru::Lru::new(STATEMENTS),
-                        verdict_cache: BTreeMap::new(),
                         rekeys: 0,
                     },
                 );
@@ -582,8 +612,7 @@ where
                 for s in part.shreds.iter_mut().filter(|s| s.position == *position) {
                     s.status = ShredStatus::Complete;
                 }
-                part.views.clear();
-                part.statements.clear();
+                self.client.forget_views(*partition);
             }
             _ => {}
         }
@@ -1317,11 +1346,6 @@ where
         part.resolver
             .record(s.author, s.seq, &s.write_set, link.position);
         part.by_tx.insert((s.author, s.seq), link.position);
-        // The statement was just verified (signatures, pages, chain), so
-        // reads of the transaction's rows from the tree can check them
-        // against it without loading and verifying the transaction again.
-        part.statements
-            .put(link.position, checked.statement.records());
         if s.kind == TxKind::Shred {
             part.shreds.push(ShredRec {
                 position: link.position,
@@ -1329,7 +1353,15 @@ where
                 status: ShredStatus::Pending,
             });
         }
+        let position = link.position;
         part.commits.push(Commit { link, manifest });
+        // The statement was just verified (signatures, pages, chain), so
+        // reads of the transaction's rows from the tree can check them
+        // against it without loading and verifying the transaction again.
+        self.client
+            .cache(p)
+            .statements
+            .put(position, checked.statement.records());
         Ok(())
     }
 
@@ -1371,7 +1403,8 @@ where
         p: PartitionId,
         position: Version,
     ) -> Result<Rc<TxView<S>>, KvError> {
-        if let Some(v) = self.part_mut(&p)?.views.get(&position) {
+        self.part(&p)?;
+        if let Some(v) = self.client.cache(p).views.get(&position) {
             return Ok(v);
         }
         let Node {
@@ -1391,9 +1424,9 @@ where
             statement,
             records,
         });
-        let part = self.part_mut(&p)?;
-        part.statements.put(position, view.statement.records());
-        part.views.put(position, Rc::clone(&view));
+        let cache = self.client.cache(p);
+        cache.statements.put(position, view.statement.records());
+        cache.views.put(position, Rc::clone(&view));
         Ok(view)
     }
 
@@ -1534,7 +1567,7 @@ where
                     .by_tx
                     .get(&(addr.author, addr.seq))
                     .ok_or(KvError::Missing)?;
-                let statement = match self.part_mut(&p)?.statements.get(&pos) {
+                let statement = match self.client.cache(p).statements.get(&pos) {
                     Some(s) => s,
                     None => self.view(p, pos).await?.statement.records(),
                 };

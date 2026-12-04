@@ -424,10 +424,8 @@ where
         part.progress.insert(sa.rebuilder, head);
         part.progress.insert(sb.rebuilder, head);
         part.accepted = alloc::vec![acc];
-        part.views.clear();
-        part.statements.clear();
-        part.verdict_cache.clear();
         part.rekeys = part.rekeys.checked_add(1).ok_or(KvError::TooLarge)?;
+        self.client.caches.remove(&p);
         // Pages opened under the old keys go with them.
         self.node.store.opened.clear();
         Ok(())

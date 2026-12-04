@@ -277,16 +277,18 @@ where
         tx: &TxView<S>,
     ) -> Result<Verdict, KvError> {
         let part = self.part(&p)?;
-        if let Some(d) = part
-            .recorded(tx.position)
-            .or_else(|| part.verdict_cache.get(&tx.position).copied())
-        {
+        let cached = self
+            .client
+            .caches
+            .get(&p)
+            .and_then(|c| c.verdicts.get(&tx.position).copied());
+        if let Some(d) = part.recorded(tx.position).or(cached) {
             return Ok(d);
         }
         let base = part.accepted.iter().rposition(|a| a.manifest().end <= at);
         let mut tree = self.open_base(p, base).await?;
         let d = self.compute_verdict(p, &mut tree, tx).await?;
-        self.part_mut(&p)?.verdict_cache.insert(tx.position, d);
+        self.client.cache(p).verdicts.insert(tx.position, d);
         Ok(d)
     }
 
@@ -672,8 +674,9 @@ where
         for r in rebuilders {
             part.progress.insert(r, m.end);
         }
-        part.verdict_cache.retain(|v, _| *v > m.end);
+        let end = m.end;
         part.accepted.push(acc);
+        self.client.cache(p).verdicts.retain(|v, _| *v > end);
         Ok(())
     }
 
@@ -782,8 +785,7 @@ where
             if self.client.keys.get(&label).is_some() {
                 self.client.keys.delete(&label, &mut self.client.entropy)?;
                 self.persist_keys().await?;
-                self.part_mut(&p)?.views.clear();
-                self.part_mut(&p)?.statements.clear();
+                self.client.forget_views(p);
                 self.node.store.opened.clear();
             }
             let t = self.log_time();
