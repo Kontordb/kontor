@@ -159,6 +159,8 @@ fn engine_on_files() {
         kv.add_principal(&alice, dave.verifying_key(), Role::Member)
             .await
             .unwrap();
+        let none = kontor_kv::domain::Policy::default();
+        kv.set_policy(&alice, none).await.unwrap();
         let p = kv
             .create_partition(
                 &alice,

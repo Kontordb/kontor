@@ -133,6 +133,8 @@ fn a_client_outlives_its_node() {
             c.add_principal(&alice, bob.verifying_key(), Role::Member)
                 .await
                 .unwrap();
+            let none = kontor_log::domain::Policy::default();
+            c.set_policy(&alice, none).await.unwrap();
             let ks = KeyspaceId::from_bytes([2; 16]);
             let p = c
                 .create_partition(&alice, ks, Mode::Serializable, [&alice, &bob])

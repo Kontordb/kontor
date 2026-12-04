@@ -274,6 +274,10 @@ wrappable!(
 );
 
 impl<S: CipherSuite> WrapKey<S> {
+    pub(crate) const fn secret(&self) -> &Secret32 {
+        &self.secret
+    }
+
     /// The key both sides of a key encapsulation derive, bound to its
     /// ciphertext and to `context`.
     pub fn agreed(secret: &Secret32, ciphertext: &KemCiphertext, context: &[u8]) -> Self {

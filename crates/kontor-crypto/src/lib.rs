@@ -52,6 +52,7 @@ pub mod kem;
 mod keys;
 mod label;
 pub mod merkle;
+mod recovery;
 mod secret;
 pub mod sig;
 pub mod siv;
@@ -66,5 +67,6 @@ pub use keys::{
     WrapKey, Wrappable, commitment,
 };
 pub use label::{Label, SigContext};
+pub use recovery::HolderKey;
 pub use secret::Secret32;
 pub use suite::{CipherSuite, DigestBytes, SuiteId, SuiteIdError, V1Aes, V1Chacha, V1Fips, hash};

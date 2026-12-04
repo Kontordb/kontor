@@ -32,5 +32,5 @@ pub use engine::{Engine, Mirrors};
 pub use kontor_client::{Ack, Op, Prepared, Signer, Txn, Value, keytree};
 pub use kontor_log::log::Rebuilt;
 pub use kontor_log::state::{Checkpoint, Flag, ShredStatus};
-pub use kontor_log::{KvError, control};
+pub use kontor_log::{KvError, control, domain, recovery};
 pub use kontor_node::Recovery;

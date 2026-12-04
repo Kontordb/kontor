@@ -44,6 +44,8 @@ async fn scenario<B: BlockStore>(stores: Mirrors<B>, w: &Workload) -> Result<Mea
     kv.add_principal(&alice, dave.verifying_key(), Role::Member)
         .await
         .map_err(e)?;
+    let none = kontor_kv::domain::Policy::default();
+    kv.set_policy(&alice, none).await.map_err(e)?;
     let p = kv
         .create_partition(
             &alice,

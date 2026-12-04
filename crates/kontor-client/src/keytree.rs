@@ -272,12 +272,17 @@ fn leaf_ad(slot: u32, label: &LeafLabel) -> Vec<u8> {
     w.finish()
 }
 
-fn write_ct<S: CipherSuite>(w: &mut Writer, c: &siv::SivCiphertext<S>) -> Result<(), KvError> {
+pub(crate) fn write_ct<S: CipherSuite>(
+    w: &mut Writer,
+    c: &siv::SivCiphertext<S>,
+) -> Result<(), KvError> {
     w.put(c.siv()).bytes32(c.ciphertext())?;
     Ok(())
 }
 
-fn read_ct<S: CipherSuite>(r: &mut Reader<'_>) -> Result<siv::SivCiphertext<S>, KvError> {
+pub(crate) fn read_ct<S: CipherSuite>(
+    r: &mut Reader<'_>,
+) -> Result<siv::SivCiphertext<S>, KvError> {
     let siv = r.array()?;
     Ok(siv::SivCiphertext::from_parts(siv, r.bytes32()?.to_vec()))
 }

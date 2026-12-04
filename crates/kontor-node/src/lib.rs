@@ -19,7 +19,7 @@ use kontor_types::{LogTime, PageSize, PartitionId};
 use kontor_log::KvError;
 use kontor_log::check::{PageSource, check_tx};
 use kontor_log::codec::Writer;
-use kontor_log::control::Entry as ControlEntry;
+use kontor_log::control::{Body, Entry as ControlEntry};
 use kontor_log::log::{Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, Rekeyed, Reply};
 use kontor_log::state::{Commit, LogState};
 use kontor_log::store::{
@@ -244,6 +244,8 @@ where
     /// Every page the current logs and trees refer to.
     fn referenced(&self) -> BTreeSet<S::Digest> {
         let mut pages = BTreeSet::new();
+        let slot = self.state.control.recovery().and_then(|r| r.slot.as_ref());
+        pages.extend(slot.iter().flat_map(|s| s.pages.iter().copied()));
         for part in self.state.parts.values() {
             for c in &part.commits {
                 pages.extend(c.manifest.manifest().pages.iter().copied());
@@ -358,7 +360,17 @@ where
     /// Appends a control entry durably, then applies it.
     async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<Reply<S>, KvError> {
         self.live()?;
+        // Clients sign the time they were given. One that dates an entry ahead
+        // could skip the delay of a recovery plan (D-128).
+        if entry.log_time > self.log_time() {
+            return Err(KvError::Conflict);
+        }
         self.state.control.check(&entry)?;
+        if let Body::Slot { pages, .. } = &entry.body
+            && !pages.iter().all(|h| self.store.has_page(h))
+        {
+            return Err(KvError::Missing);
+        }
         let bytes = entry.encode()?;
         self.write_frame(F_CONTROL, &bytes).await?;
         self.state.apply_control(&entry)?;

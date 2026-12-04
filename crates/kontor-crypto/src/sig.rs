@@ -114,7 +114,10 @@ pub fn generate<S: CipherSuite, E: Entropy>(entropy: &mut E) -> Result<SigningKe
     Ok(generate_from_seeds(&ed_seed, *ml_seed))
 }
 
-fn generate_from_seeds<S: CipherSuite>(ed_seed: &[u8; 32], ml_seed: [u8; 32]) -> SigningKey<S> {
+pub(crate) fn generate_from_seeds<S: CipherSuite>(
+    ed_seed: &[u8; 32],
+    ml_seed: [u8; 32],
+) -> SigningKey<S> {
     let ed = ed25519_dalek::SigningKey::from_bytes(ed_seed);
     let pair = ml_dsa_65::generate_key_pair(ml_seed);
     let verifying = VerifyingKey {

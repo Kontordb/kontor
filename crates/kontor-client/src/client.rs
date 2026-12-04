@@ -293,7 +293,12 @@ impl<S: CipherSuite> Default for PartCache<S> {
 }
 
 impl<S: CipherSuite, B, E> Local<S, B, E> {
-    fn new(home: Store<S, B>, entropy: E, custody: Custody<S>, keys: KeyTree<S>) -> Self {
+    pub(crate) fn new(
+        home: Store<S, B>,
+        entropy: E,
+        custody: Custody<S>,
+        keys: KeyTree<S>,
+    ) -> Self {
         Self {
             poisoned: false,
             home,
@@ -1640,6 +1645,15 @@ where
             checkpoint: None,
             unusable: None,
         })
+    }
+
+    /// A client that reads the log again, with keys it did not have.
+    pub(crate) const fn again(client: Client<S, N, B, E>, seen: Checkpoint<S::Digest>) -> Self {
+        Self {
+            client,
+            checkpoint: Some(seen),
+            unusable: None,
+        }
     }
 
     /// Reads the client's own storage: its keys and its checkpoint.

@@ -7,6 +7,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, Entropy};
+use kontor_crypto::kem::DecapsKey;
 use kontor_crypto::{CipherSuite, DigestBytes, Label, Secret32, WrapKey, hash, sig};
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
@@ -16,10 +17,11 @@ use kontor_types::{AuthorId, ControlPos, Epoch, PartitionId};
 
 use crate::client::Local;
 use crate::keytree::{KeyTree, LeafKey, LeafLabel, pack, unpack};
+use crate::recovery::{KEYS, open_key, seal_key};
 use crate::{Client, Signer};
 
 /// Other members can act between reading the log and adding to it.
-const ATTEMPTS: u32 = 8;
+pub(crate) const ATTEMPTS: u32 = 8;
 
 /// A change to who is in the group.
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +66,9 @@ pub(crate) struct Membership<S: CipherSuite> {
     fresh: BTreeSet<LeafLabel>,
     /// The hash of the last message sent with them.
     sent: Option<S::Digest>,
+    /// While recovering: opens what the old devices left, for the group there
+    /// was is gone.
+    pub(crate) inbox: Option<DecapsKey>,
     /// Something changed since the group was last stored.
     pub(crate) changed: bool,
 }
@@ -75,8 +80,17 @@ impl<S: CipherSuite> Membership<S> {
             next: ControlPos::ZERO,
             fresh: BTreeSet::new(),
             sent: None,
+            inbox: None,
             changed: true,
         }
+    }
+
+    /// Takes the keys that were logged after `next` from a recovery inbox.
+    pub(crate) fn recovering(group: Box<dyn Group>, next: ControlPos, inbox: DecapsKey) -> Self {
+        let mut m = Self::new(group);
+        m.next = next;
+        m.inbox = Some(inbox);
+        m
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, KvError> {
@@ -139,7 +153,7 @@ impl<S: CipherSuite, B, E: Entropy> Local<S, B, E> {
                 m.fresh.clear();
             }
             Body::Keys { message, .. } => {
-                let leaves = receive::<S>(m.group.as_mut(), e.signer, message);
+                let leaves = receive::<S>(m, e.signer, message);
                 for (label, key) in leaves.unwrap_or_default() {
                     take(&mut self.keys, &mut self.entropy, control, m, label, key)?;
                 }
@@ -152,13 +166,17 @@ impl<S: CipherSuite, B, E: Entropy> Local<S, B, E> {
 }
 
 fn receive<S: CipherSuite>(
-    group: &mut dyn Group,
+    m: &mut Membership<S>,
     from: AuthorId,
     message: &[u8],
 ) -> Option<Vec<(LeafLabel, LeafKey<S>)>> {
     let mut r = Reader::new(message);
-    let secret = group.open(from, r.bytes32().ok()?)?;
-    unpack(&WrapKey::from_secret(secret), r.rest()).ok()
+    let (sealed, kept) = (r.bytes32().ok()?, r.bytes32().ok()?);
+    let key = match &m.inbox {
+        Some(inbox) => open_key(inbox, KEYS, kept).ok()?,
+        None => WrapKey::from_secret(m.group.open(from, sealed)?),
+    };
+    unpack(&key, r.rest()).ok()
 }
 
 /// Keeps a key another member sent. A key in use is never replaced. One that
@@ -249,7 +267,11 @@ where
         self.rotate_epochs(admin, age).await
     }
 
-    async fn rotate_epochs(&mut self, admin: &Signer<S>, age: u64) -> Result<(), KvError> {
+    pub(crate) async fn rotate_epochs(
+        &mut self,
+        admin: &Signer<S>,
+        age: u64,
+    ) -> Result<(), KvError> {
         let now = self.node.time().await?.to_u64();
         let due: Vec<PartitionId> = self
             .control()
@@ -316,10 +338,17 @@ where
     ) -> Result<bool, KvError> {
         let m = self.local.group.as_mut().ok_or(KvError::Config)?;
         let (sealed, secret) = m.group.seal()?;
+        let key = WrapKey::<S>::from_secret(secret);
+        let recovery = self.local.log.control.recovery();
+        let kept = match recovery.and_then(|r| r.slot.as_ref()) {
+            Some(s) => seal_key(&s.inbox, KEYS, &key, &mut self.local.entropy)?,
+            None => Vec::new(),
+        };
         let leaves = self.local.keys.iter().filter(|(l, _)| labels.contains(l));
         let mut w = Writer::new();
         w.bytes32(&sealed)?
-            .put(&pack(&WrapKey::<S>::from_secret(secret), leaves)?);
+            .bytes32(&kept)?
+            .put(&pack(&key, leaves)?);
         let message = w.finish();
         m.sent = Some(hash::<S>(Label::Share, &[&message]));
         self.log_next(signer, Body::Keys { rekey, message }).await
@@ -327,7 +356,11 @@ where
 
     /// Logs a message from the group, if nobody logged anything since it was
     /// made.
-    async fn log_next(&mut self, signer: &Signer<S>, body: Body<S>) -> Result<bool, KvError> {
+    pub(crate) async fn log_next(
+        &mut self,
+        signer: &Signer<S>,
+        body: Body<S>,
+    ) -> Result<bool, KvError> {
         // The group has moved on. It must not do so twice from the same state.
         self.persist_keys().await?;
         let head = *self.control().head();

@@ -39,7 +39,7 @@ const RECLAIM: u8 = 9;
 const FRAME: u8 = 10;
 
 /// Errors a client acts on, by code from 1. Any other arrives as `Corrupt`.
-const ERRORS: [KvError; 13] = [
+const ERRORS: [KvError; 14] = [
     KvError::Corrupt,
     KvError::Config,
     KvError::TooLarge,
@@ -51,6 +51,7 @@ const ERRORS: [KvError; 13] = [
     KvError::Duplicate,
     KvError::Conflict,
     KvError::Mismatch,
+    KvError::Unrecoverable,
     KvError::Poisoned,
     KvError::Io(IoError::Device),
 ];

@@ -285,7 +285,11 @@ where
         if !dead.is_empty() {
             self.node.reclaim(&dead).await?;
         }
-        self.clean_keys().await
+        self.clean_keys().await?;
+        match admins.first() {
+            Some(admin) => self.forget_recoverable(admin).await,
+            None => Ok(()),
+        }
     }
 
     /// Refuses a log older than the keys this client holds: one that does

@@ -56,11 +56,17 @@ pub enum Label {
     ShareKey,
     /// Hash of keys shared with another domain, wrapped.
     Share,
+    /// The key pair that adds to what a recovery key protects (D-228).
+    RecoveryInbox,
+    /// A recovery holder's keys, from the secret behind its code.
+    Holder,
+    /// Detects a mistyped recovery code.
+    HolderCheck,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 29] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -87,6 +93,9 @@ impl Label {
         Self::KeyTree,
         Self::ShareKey,
         Self::Share,
+        Self::RecoveryInbox,
+        Self::Holder,
+        Self::HolderCheck,
     ];
 
     /// The label's registered string.
@@ -118,6 +127,9 @@ impl Label {
             Self::KeyTree => "kontor/v1/key-tree",
             Self::ShareKey => "kontor/v1/share-key",
             Self::Share => "kontor/v1/share",
+            Self::RecoveryInbox => "kontor/v1/recovery-inbox",
+            Self::Holder => "kontor/v1/holder",
+            Self::HolderCheck => "kontor/v1/holder-check",
         }
     }
 }
@@ -147,11 +159,13 @@ pub enum SigContext {
     Control,
     /// Terms a parent domain offers a child (D-23).
     Floor,
+    /// What a recovery holder approves (D-128).
+    Recovery,
 }
 
 impl SigContext {
     /// Every context, for registry checks.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Txn,
         Self::Submit,
         Self::Grant,
@@ -162,6 +176,7 @@ impl SigContext {
         Self::Recert,
         Self::Control,
         Self::Floor,
+        Self::Recovery,
     ];
 
     /// The context's registered string.
@@ -177,6 +192,7 @@ impl SigContext {
             Self::Recert => "recert",
             Self::Control => "control",
             Self::Floor => "floor",
+            Self::Recovery => "recovery",
         }
     }
 }

@@ -675,7 +675,7 @@ where
                 Some((s.position, *t))
             })
             .collect();
-        for (position, t) in &ready {
+        for (_, t) in &ready {
             let label = LeafLabel::Subject(p, t.tag, t.generation);
             if self.local.keys.get(&label).is_some() {
                 self.local.keys.delete(&label, &mut self.local.entropy)?;
@@ -683,6 +683,11 @@ where
                 self.local.forget_views(p);
                 self.local.opened.clear();
             }
+        }
+        if !ready.is_empty() {
+            self.forget_recoverable(admin).await?;
+        }
+        for (position, _) in &ready {
             let t = self.node.time().await?;
             let entry = self.local.log.control.sign(
                 kontor_log::control::Body::ShredComplete {

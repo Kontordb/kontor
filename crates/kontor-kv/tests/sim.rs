@@ -611,7 +611,7 @@ async fn check<K: Kv>(
 async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
     let mut kv = None;
     for _ in 0..20 {
-        let r = async {
+        let r = Box::pin(async {
             let mut kv = K::create(&mut ctx).await?;
             kv.add_principal(
                 &ctx.signers[0],
@@ -619,6 +619,8 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 Role::Member,
             )
             .await?;
+            let none = kontor_kv::domain::Policy::default();
+            kv.set_policy(&ctx.signers[0], none).await?;
             let p = kv
                 .create_partition(
                     &ctx.signers[0],
@@ -636,7 +638,7 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 )
                 .await?;
             Ok::<_, KvError>((kv, p, q))
-        }
+        })
         .await;
         match r {
             Ok(x) => {
@@ -674,7 +676,7 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
         let roll = ctx.rng.below(100);
         let key = vec![b'k', u8::try_from(ctx.rng.below(12)).unwrap()];
         let mut inflight: Option<(Change, PartitionId)> = None;
-        let r: Result<Option<Change>, KvError> = async {
+        let r: Result<Option<Change>, KvError> = Box::pin(async {
             match roll {
                 0..=34 => {
                     let mut t = engine.begin(p)?;
@@ -763,7 +765,7 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 }
                 _ => Err(KvError::Poisoned),
             }
-        }
+        })
         .await;
         match r {
             Ok(Some(c)) => {

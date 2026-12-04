@@ -17,6 +17,7 @@ mod keys;
 pub mod keytree;
 mod lru;
 mod rebuild;
+mod recovery;
 mod rekey;
 mod replay;
 mod tree;

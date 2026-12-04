@@ -14,6 +14,7 @@ pub mod codec;
 pub mod control;
 pub mod domain;
 pub mod log;
+pub mod recovery;
 pub mod resolver;
 pub mod state;
 pub mod store;
@@ -54,6 +55,9 @@ pub enum KvError {
     /// The storage node showed this client another history than a witness
     /// has seen (D-125).
     Fork,
+    /// No partition can be created before lost keys can be recovered, unless
+    /// the domain's policy does without (D-26).
+    Unrecoverable,
     /// The principal may not do this.
     Unauthorized,
     /// The transaction was encrypted under a retired epoch (D-126).

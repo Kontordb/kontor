@@ -24,7 +24,7 @@ aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "a
 sha2 = { version = "=0.11.3", default-features = false }
 hmac = { version = "=0.13.0", default-features = false }
 hkdf = { version = "=0.13.0", default-features = false }
-zeroize = { version = "=1.9.2", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 subtle = { version = "=2.6.1", default-features = false }
 
 [dev-dependencies]

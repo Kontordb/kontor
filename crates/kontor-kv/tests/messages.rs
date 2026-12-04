@@ -12,22 +12,28 @@ extern crate alloc;
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
 
-use kontor_caps::{BlockReader as _, BlockStore as _, IoError, PageBuf, SegmentPos, Share as _};
+use kontor_caps::{
+    BlockReader as _, BlockStore as _, IoError, MonoDuration, MonotonicClock as _, PageBuf,
+    SegmentPos, Share as _,
+};
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Op, Opening, Signer, Value};
-use kontor_crypto::{V1Chacha, kem, sig};
+use kontor_crypto::{HolderKey, V1Chacha, kem, sig};
 use kontor_kv::{Engine, KvError, Mirrors};
-use kontor_log::control::{Entry, Mode, Role};
+use kontor_log::check::PageSource as _;
+use kontor_log::codec::Reader;
+use kontor_log::control::{Body, Entry, Mode, Role};
 use kontor_log::domain::{Policy, Terms};
 use kontor_log::log::{CommitFrame, NodeApi as _};
+use kontor_log::recovery::{Approval, Holder, Kind, Plan, Rule};
 use kontor_log::store::{F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, Frame, Store};
 use kontor_mls::MlsMember;
 use kontor_node::Node;
 use kontor_sim::{
-    ClockFaults, DiskFaults, NetFaults, PerMillion, Sim, SimBlockStore, SimDisk, SimEntropy,
-    SimLink, SimRng, SimWallClock,
+    ClockFaults, DiskFaults, NetFaults, PerMillion, Sim, SimBlockStore, SimClock, SimDisk,
+    SimEntropy, SimLink, SimRng, SimWallClock,
 };
-use kontor_types::{DomainId, KeyspaceId, PageSize, PartitionId};
+use kontor_types::{DomainId, KeyspaceId, LogTime, PageSize, PartitionId};
 use kontor_wire::{Remote, Transport, serve};
 use kontor_witness::note::{NoteKey, Verifier};
 use kontor_witness::tree::Hash;
@@ -122,6 +128,7 @@ struct World {
     wire: Wire,
     disk: SimDisk,
     clock: SimWallClock,
+    time: SimClock,
     home: SimDisk,
     custody: Custody<S>,
     entropy: Vec<SimEntropy>,
@@ -154,6 +161,7 @@ impl World {
             },
             disk,
             clock,
+            time: sim.clock(),
             home: sim.disk(SIZE, 64, DiskFaults::NONE),
             custody: Custody::new(),
             alice: signer(),
@@ -161,6 +169,12 @@ impl World {
             dave: signer(),
             entropy: (0..4).map(|_| sim.entropy()).collect(),
         }
+    }
+
+    async fn sleep(&self, hours: u64) {
+        let d = MonoDuration::from_millis(hours.saturating_mul(3_600_000)).unwrap();
+        let until = self.time.now().checked_add(d).unwrap();
+        self.time.sleep_until(until).await;
     }
 
     async fn create(&mut self) -> Remotely {
@@ -178,6 +192,8 @@ impl World {
         c.add_principal(&self.alice, self.dave.verifying_key(), Role::Member)
             .await
             .unwrap();
+        // These tests do without recovery.
+        c.set_policy(&self.alice, Policy::default()).await.unwrap();
         c
     }
 
@@ -236,7 +252,7 @@ fn run_over<Fut: Future<Output = ()> + 'static>(
 ) {
     let mut sim = Sim::new(seed);
     let world = World::new(&mut sim, net);
-    sim.run(f(world)).unwrap().completed().unwrap();
+    sim.run(Box::pin(f(world))).unwrap().completed().unwrap();
 }
 
 #[test]
@@ -1000,10 +1016,16 @@ struct Device {
 
 const DOMAIN: DomainId = DomainId::from_bytes([7; 16]);
 
+fn sig_key(seed: u64) -> sig::SigningKey<S> {
+    let mut rng = SimRng::from_seed(seed);
+    sig::generate(&mut SimEntropy::new(rng.fork())).unwrap()
+}
+
 impl Device {
     fn new(seed: u64) -> Self {
+        let key = sig_key(seed);
         let mut rng = SimRng::from_seed(seed);
-        let key = sig::generate::<S, _>(&mut SimEntropy::new(rng.fork())).unwrap();
+        let _ = rng.fork();
         Self {
             home: SimDisk::new(SIZE, 64, DiskFaults::NONE, rng.fork()),
             custody: Custody::new(),
@@ -1014,6 +1036,17 @@ impl Device {
 
     fn entropy(&mut self) -> SimEntropy {
         SimEntropy::new(self.rng.fork())
+    }
+
+    /// Opens a client without keys.
+    async fn guest(&mut self, w: &World) -> Remotely {
+        let remote = Remote::connect(w.wire.share()).await.unwrap();
+        let (home, e) = (vec![self.home.store()], self.entropy());
+        let mut o = Opening::guest(remote, home, e, self.custody.share())
+            .await
+            .unwrap();
+        o.catch_up().await.unwrap();
+        o.finish().await.unwrap()
     }
 
     /// Opens a client that applies to join the domain's group.
@@ -1210,5 +1243,231 @@ fn members_settle_races_over_keys() {
         Box::pin(b.rekey(p, &d.signer, two, &two)).await.unwrap();
         reads(&mut a, p, &[b"a", b"b", b"c", b"d", b"e"]).await;
         reads(&mut b, p, &[b"a", b"b", b"c", b"d", b"e"]).await;
+    });
+}
+
+fn holders(e: &mut SimEntropy) -> Vec<HolderKey<S>> {
+    (0..3).map(|_| HolderKey::generate(e).unwrap().0).collect()
+}
+
+fn plan(needed: u8, keys: &[HolderKey<S>]) -> Plan<S> {
+    let holders = keys
+        .iter()
+        .map(|k| Holder::new(Kind::Trustee, k).unwrap())
+        .collect();
+    Plan::new(needed, holders)
+}
+
+/// A domain that holds data only once lost keys can be recovered (D-26), by
+/// any two of three holders.
+async fn recoverable(w: &mut World, keys: &[HolderKey<S>]) -> (Remotely, PartitionId) {
+    let mut a = Box::pin(w.create()).await;
+    let policy = Policy {
+        recovery: true,
+        ..Policy::default()
+    };
+    a.set_policy(&w.alice, policy).await.unwrap();
+    let mode = Mode::Serializable;
+    let both = [&w.alice, &w.bob];
+    let r = Box::pin(a.create_partition(&w.alice, KS, mode, both)).await;
+    assert_eq!(r, Err(KvError::Unrecoverable));
+    let r = a.set_recovery(&w.alice, plan(2, keys), vec![]).await;
+    // New keys would not be recoverable without a group.
+    assert_eq!(r, Err(KvError::Config));
+    let me = MlsMember::found(DOMAIN, w.alice.id(), w.entropy.pop().unwrap()).unwrap();
+    a.found_group(Box::new(me)).await.unwrap();
+    a.set_recovery(&w.alice, plan(2, keys), vec![])
+        .await
+        .unwrap();
+    for k in keys.iter().take(2) {
+        let r = Box::pin(a.create_partition(&w.alice, KS, mode, both)).await;
+        assert_eq!(r, Err(KvError::Unrecoverable));
+        let present = a.check_holder(k).await.unwrap();
+        a.confirm_holder(&w.dave, present).await.unwrap();
+    }
+    let p = Box::pin(a.create_partition(&w.alice, KS, mode, both)).await;
+    (a, p.unwrap())
+}
+
+/// When every device is lost, enough holders bring the keys back, but none
+/// that were destroyed.
+#[test]
+fn lost_keys_are_recovered() {
+    run(21, |mut w| async move {
+        let mut e = w.entropy.pop().unwrap();
+        let keys = holders(&mut e);
+        let (mut a, p) = Box::pin(recoverable(&mut w, &keys)).await;
+        put_for(&mut a, p, &w.alice, b"a", b"erin").await;
+        put_for(&mut a, p, &w.alice, b"b", b"frank").await;
+        let slot = |c: &Remotely| {
+            let slot = c.control().recovery().unwrap().slot.as_ref().unwrap();
+            slot.pages.clone()
+        };
+        let old = slot(&a);
+        a.grant_shred(&w.alice, w.alice.id()).await.unwrap();
+        a.shred(&w.alice, p, b"erin").await.unwrap();
+        let x = a.rebuild(p, &w.alice).await.unwrap();
+        let y = a.rebuild(p, &w.bob).await.unwrap();
+        a.accept(p, x, y).await.unwrap();
+        assert_eq!(a.complete_shreds(&w.alice, p).await, Ok(1));
+        // The old recovery key protects nothing any more.
+        assert_ne!(slot(&a), old);
+        let mut node = Remote::<S, _>::connect(w.wire.share()).await.unwrap();
+        for h in &old {
+            assert!(node.page(h).await.is_err());
+        }
+        assert!(node.reclaim(&slot(&a)).await.is_err());
+        // These keys are only in the log.
+        a.rotate_epoch(&w.alice, p).await.unwrap();
+        put_for(&mut a, p, &w.alice, b"c", b"grace").await;
+        drop(a);
+
+        let mut d = Device::new(3);
+        let (secret, public) = kem::generate(&mut e).unwrap();
+        let id = d.signer.verifying_key();
+        let mut approvals = Vec::new();
+        for k in &keys {
+            let mut g = Box::pin(Device::new(4).guest(&w)).await;
+            approvals.push(g.approve_recovery(k, &id, &public).await.unwrap());
+        }
+        // Too few cannot make anyone an admin either.
+        let g = Box::pin(Device::new(4).guest(&w)).await;
+        let one = approvals.first().unwrap();
+        let one = Approval::decode(Reader::new(one).bytes32().unwrap()).unwrap();
+        let body = Body::Restore {
+            key: Box::new(id),
+            approvals: vec![one],
+        };
+        let (now, key) = (node.time().await.unwrap(), sig_key(3));
+        let entry = g.control().sign(body, now, &key, &mut e).unwrap();
+        let r = node.append_control(entry).await;
+        assert_eq!(r.err(), Some(KvError::Unauthorized));
+
+        for enough in [1, 2] {
+            d = Device::new(3);
+            let g = Box::pin(d.guest(&w)).await;
+            let me = MlsMember::found(DOMAIN, d.signer.id(), d.entropy()).unwrap();
+            let some = approvals.get(..enough).unwrap();
+            let r = Box::pin(g.recover(&d.signer, &secret, some, Box::new(me))).await;
+            if enough == 1 {
+                assert_eq!(r.err(), Some(KvError::Unauthorized));
+                continue;
+            }
+            let mut c = r.unwrap();
+            reads(&mut c, p, &[b"b", b"c"]).await;
+            assert_eq!(c.get(p, b"a", None).await, Ok(None));
+            c.revoke(&d.signer, w.alice.id()).await.unwrap();
+            put_for(&mut c, p, &d.signer, b"d", b"heidi").await;
+            drop(c);
+            let mut c = Box::pin(d.open(&w)).await;
+            reads(&mut c, p, &[b"b", b"c", b"d"]).await;
+        }
+
+        // What they approved was for that device, then.
+        let mut other = Device::new(5);
+        let g = Box::pin(other.guest(&w)).await;
+        let me = MlsMember::found(DOMAIN, other.signer.id(), other.entropy()).unwrap();
+        let r = Box::pin(g.recover(&other.signer, &secret, &approvals, Box::new(me))).await;
+        assert!(r.is_err());
+    });
+}
+
+/// Changing who can recover takes more than recovering, and time (D-128).
+#[test]
+fn recovery_plans_change_slowly() {
+    run(22, |mut w| async move {
+        let mut e = w.entropy.pop().unwrap();
+        let (keys, thieves) = (holders(&mut e), holders(&mut e));
+        let (mut a, _) = Box::pin(recoverable(&mut w, &keys)).await;
+        let thief = sig_key(9);
+        a.add_principal(&w.alice, thief.verifying_key(), Role::Admin)
+            .await
+            .unwrap();
+        let next = || plan(1, &thieves);
+        let approve = |a: &mut Remotely, n| {
+            let some = keys.iter().take(n);
+            some.map(|k| a.approve_plan(k, &next()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let one = approve(&mut a, 1);
+        let r = a.set_recovery(&w.alice, next(), one).await;
+        assert_eq!(r, Err(KvError::Unauthorized));
+        let two = approve(&mut a, 2);
+        let r = a.set_recovery(&w.dave, next(), two).await;
+        assert_eq!(r, Err(KvError::Unauthorized));
+
+        let current = |a: &Remotely| {
+            let r = a.control().recovery().unwrap();
+            (
+                r.pending.is_some(),
+                r.number(thieves.first().unwrap()).is_ok(),
+            )
+        };
+        for cancel in [true, false] {
+            let two = approve(&mut a, 2);
+            a.set_recovery(&w.alice, next(), two).await.unwrap();
+            a.renew_recovery(&w.alice).await.unwrap();
+            assert_eq!(current(&a), (true, false));
+            // An admin cannot hurry it, nor pretend that time has passed.
+            let mut node = Remote::<S, _>::connect(w.wire.share()).await.unwrap();
+            let now = node.time().await.unwrap();
+            let later = LogTime::from_u64(now.to_u64().saturating_add(100 * 3_600_000));
+            for (t, refused) in [(now, KvError::Missing), (later, KvError::Conflict)] {
+                let slot = a.control().recovery().unwrap().slot.as_ref().unwrap();
+                let body = Body::Slot {
+                    next: true,
+                    inbox: Box::new(kem::generate(&mut e).unwrap().1),
+                    pages: slot.pages.clone(),
+                };
+                let entry = a.control().sign(body, t, &thief, &mut e).unwrap();
+                assert_eq!(node.append_control(entry).await.err(), Some(refused));
+            }
+            if cancel {
+                a.set_recovery(&w.alice, plan(2, &keys), vec![])
+                    .await
+                    .unwrap();
+            }
+            w.sleep(73).await;
+            a.renew_recovery(&w.alice).await.unwrap();
+            assert_eq!(current(&a), (false, !cancel));
+        }
+        assert!(a.check_holder(keys.first().unwrap()).await.is_err());
+        let present = a.check_holder(thieves.first().unwrap()).await.unwrap();
+        a.confirm_holder(&w.alice, present).await.unwrap();
+    });
+}
+
+/// Rules nest: a device and a code, or two of three trustees.
+#[test]
+fn recovery_rules_nest() {
+    run(23, |mut w| async move {
+        let mut e = w.entropy.pop().unwrap();
+        let keys: Vec<_> = holders(&mut e).into_iter().chain(holders(&mut e)).collect();
+        let mut a = Box::pin(w.create()).await;
+        let me = MlsMember::found(DOMAIN, w.alice.id(), w.entropy.pop().unwrap()).unwrap();
+        a.found_group(Box::new(me)).await.unwrap();
+        let any = |needed, of: Vec<u8>| Rule::Any {
+            needed,
+            of: of.into_iter().map(Rule::Holder).collect(),
+        };
+        let mut p = plan(1, &keys);
+        p.rule = Rule::Any {
+            needed: 1,
+            of: vec![any(2, vec![0, 1]), any(2, vec![1, 3, 4])],
+        };
+        a.set_recovery(&w.alice, p, vec![]).await.unwrap();
+        for (seed, by, works) in [(10, [0, 3], false), (11, [0, 1], true), (12, [1, 4], true)] {
+            let mut d = Device::new(seed);
+            let (secret, public) = kem::generate(&mut e).unwrap();
+            let mut g = Box::pin(d.guest(&w)).await;
+            let mut approvals = Vec::new();
+            for n in by {
+                let (k, id) = (keys.get(n).unwrap(), d.signer.verifying_key());
+                approvals.push(g.approve_recovery(k, &id, &public).await.unwrap());
+            }
+            let me = MlsMember::found(DOMAIN, d.signer.id(), d.entropy()).unwrap();
+            let r = Box::pin(g.recover(&d.signer, &secret, &approvals, Box::new(me))).await;
+            assert_eq!(r.is_ok(), works, "{by:?}");
+        }
     });
 }

@@ -119,6 +119,8 @@ async fn scenario(
     kv.add_principal(&alice, dave.verifying_key(), Role::Member)
         .await
         .map_err(err)?;
+    let none = kontor_kv::domain::Policy::default();
+    kv.set_policy(&alice, none).await.map_err(err)?;
     let p = kv
         .create_partition(
             &alice,

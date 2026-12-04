@@ -106,6 +106,8 @@ impl World {
         kv.add_principal(&self.alice, self.dave.verifying_key(), Role::Member)
             .await
             .unwrap();
+        let none = kontor_kv::domain::Policy::default();
+        kv.set_policy(&self.alice, none).await.unwrap();
         kv
     }
 
@@ -133,7 +135,7 @@ fn run<T: 'static, Fut: Future<Output = T> + 'static>(
 ) -> T {
     let mut sim = Sim::new(seed);
     let world = World::new(&mut sim, DiskFaults::NONE);
-    sim.run(f(world)).unwrap().completed().unwrap()
+    sim.run(Box::pin(f(world))).unwrap().completed().unwrap()
 }
 
 fn bytes(v: &[u8]) -> Option<Value> {

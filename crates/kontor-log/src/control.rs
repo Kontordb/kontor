@@ -7,6 +7,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use kontor_caps::Entropy;
+use kontor_crypto::kem::EncapsKey;
 use kontor_crypto::{CipherSuite, DigestBytes, Label, SigContext, hash, sig};
 use kontor_types::{
     AuthorId, ControlPos, DomainId, Epoch, KeyspaceId, LogTime, PageSize, PartitionId, Version,
@@ -15,6 +16,7 @@ use kontor_types::{
 use crate::KvError;
 use crate::codec::{Reader, Writer};
 use crate::domain::{Parent, Policy, Share, Terms};
+use crate::recovery::{Approval, Plan, Recovery};
 
 /// What a principal may do (D-145: delegates never rebuild).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,6 +101,33 @@ pub enum Body<S: CipherSuite> {
         /// For the group only.
         message: Vec<u8>,
     },
+    /// Sets or changes the recovery plan (D-128). Setting the current one
+    /// cancels a change.
+    Plan {
+        /// The plan.
+        plan: alloc::boxed::Box<Plan<S>>,
+        /// Holders of the current one who agree.
+        approvals: Vec<Approval<S>>,
+    },
+    /// The domain's keys are now recoverable from here, and from nowhere else.
+    Slot {
+        /// The shares are for the pending plan, which takes effect.
+        next: bool,
+        /// Adds later keys.
+        inbox: alloc::boxed::Box<EncapsKey>,
+        /// The pages it is in.
+        pages: Vec<S::Digest>,
+    },
+    /// A holder still has its share (D-27).
+    Present(alloc::boxed::Box<Approval<S>>),
+    /// Holders of enough shares make a new device an admin. It signs this
+    /// itself.
+    Restore {
+        /// Its key.
+        key: alloc::boxed::Box<sig::VerifyingKey<S>>,
+        /// What they approved.
+        approvals: Vec<Approval<S>>,
+    },
 }
 
 /// A signed control-log entry.
@@ -122,6 +151,22 @@ fn write_vk<S: CipherSuite>(w: &mut Writer, k: &sig::VerifyingKey<S>) {
 
 fn read_vk<S: CipherSuite>(r: &mut Reader<'_>) -> Result<sig::VerifyingKey<S>, KvError> {
     Ok(sig::VerifyingKey::from_bytes(&r.array()?)?)
+}
+
+fn write_approvals<S: CipherSuite>(w: &mut Writer, all: &[Approval<S>]) -> Result<(), KvError> {
+    w.len16(all.len())?;
+    for a in all {
+        a.write(w);
+    }
+    Ok(())
+}
+
+fn read_approvals<S: CipherSuite>(r: &mut Reader<'_>) -> Result<Vec<Approval<S>>, KvError> {
+    let mut all = Vec::new();
+    for _ in 0..r.u16()? {
+        all.push(Approval::read(r)?);
+    }
+    Ok(all)
 }
 
 impl<S: CipherSuite> Body<S> {
@@ -204,6 +249,24 @@ impl<S: CipherSuite> Body<S> {
                 };
                 w.bytes32(message)?;
             }
+            Self::Plan { plan, approvals } => {
+                plan.write(w.u8(15))?;
+                write_approvals(w, approvals)?;
+            }
+            Self::Slot { next, inbox, pages } => {
+                w.u8(16)
+                    .u8(u8::from(*next))
+                    .put(&inbox.to_bytes())
+                    .len32(pages.len())?;
+                for h in pages {
+                    w.put(h.as_ref());
+                }
+            }
+            Self::Present(a) => a.write(w.u8(17)),
+            Self::Restore { key, approvals } => {
+                write_vk(w.u8(18), key);
+                write_approvals(w, approvals)?;
+            }
         }
         Ok(())
     }
@@ -279,6 +342,29 @@ impl<S: CipherSuite> Body<S> {
             14 => Self::Keys {
                 rekey: Some(PartitionId::from_bytes(r.array()?)),
                 message: r.bytes32()?.to_vec(),
+            },
+            15 => Self::Plan {
+                plan: alloc::boxed::Box::new(Plan::read(r)?),
+                approvals: read_approvals(r)?,
+            },
+            16 => {
+                let next = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(KvError::Corrupt),
+                };
+                let inbox = alloc::boxed::Box::new(EncapsKey::from_bytes(&r.array()?)?);
+                let mut pages = Vec::new();
+                for _ in 0..r.len32()? {
+                    let h = r.take(<S::Digest as DigestBytes>::LEN)?;
+                    pages.push(S::Digest::from_slice(h).ok_or(KvError::Corrupt)?);
+                }
+                Self::Slot { next, inbox, pages }
+            }
+            17 => Self::Present(alloc::boxed::Box::new(Approval::read(r)?)),
+            18 => Self::Restore {
+                key: alloc::boxed::Box::new(read_vk(r)?),
+                approvals: read_approvals(r)?,
             },
             _ => return Err(KvError::Corrupt),
         })
@@ -382,6 +468,7 @@ pub struct Control<S: CipherSuite> {
     parent: Option<Parent<S>>,
     terms: u32,
     shares: Vec<Share<S::Digest>>,
+    recovery: Option<alloc::boxed::Box<Recovery<S>>>,
 }
 
 /// A principal's ID: its key ID.
@@ -407,10 +494,15 @@ impl<S: CipherSuite> Control<S> {
             principals: BTreeMap::new(),
             shred_grants: BTreeSet::new(),
             partitions: BTreeMap::new(),
-            policy: Policy::default(),
+            // Doing without recovery has to be chosen (D-26).
+            policy: Policy {
+                recovery: true,
+                ..Policy::default()
+            },
             parent: None,
             terms: 0,
             shares: Vec::new(),
+            recovery: None,
         }
     }
 
@@ -437,6 +529,15 @@ impl<S: CipherSuite> Control<S> {
     /// Every time keys went to another domain, oldest first.
     pub fn shares(&self) -> &[Share<S::Digest>] {
         &self.shares
+    }
+
+    /// How lost keys can be recovered, if a plan was ever set.
+    pub fn recovery(&self) -> Option<&Recovery<S>> {
+        self.recovery.as_deref()
+    }
+
+    fn recoverable(&self) -> Result<&Recovery<S>, KvError> {
+        self.recovery().ok_or(KvError::Missing)
     }
 
     /// Whether a parent's terms can be accepted.
@@ -562,7 +663,9 @@ impl<S: CipherSuite> Control<S> {
         let key = match (&e.body, self.domain) {
             (Body::Genesis { admins, .. }, None) => admins.first().ok_or(KvError::Corrupt)?,
             (Body::Genesis { .. }, Some(_)) | (_, None) => return Err(KvError::Corrupt),
-            (Body::Keys { .. }, Some(_)) => self.writer(&e.signer)?,
+            (Body::Keys { .. } | Body::Present(_), Some(_)) => self.writer(&e.signer)?,
+            // Not a principal yet.
+            (Body::Restore { key, .. }, Some(_)) => key,
             (_, Some(_)) => self
                 .active(&e.signer, &[Role::Admin])
                 .map(|p| &p.key)
@@ -599,6 +702,10 @@ impl<S: CipherSuite> Control<S> {
                 ..
             } => {
                 kontor_page::entry::Limits::new(*page_size)?;
+                let ready = |r: &Recovery<S>| r.ready(LogTime::ZERO);
+                if self.policy.recovery && !self.recovery().is_some_and(ready) {
+                    return Err(KvError::Unrecoverable);
+                }
                 if self.partitions.contains_key(partition) {
                     return Err(KvError::Exists);
                 }
@@ -618,7 +725,8 @@ impl<S: CipherSuite> Control<S> {
                 if self.parent.as_ref().is_some_and(|x| !p.meets(&x.floor)) {
                     return Err(KvError::Unauthorized);
                 }
-                true
+                let plan = self.recovery().map(|r| &r.plan);
+                !p.escrow || plan.is_none_or(Plan::escrow)
             }
             Body::Accept(t) => {
                 self.check_terms(t)?;
@@ -626,6 +734,25 @@ impl<S: CipherSuite> Control<S> {
             }
             Body::Share(s) => {
                 Some(s.to) != self.domain && self.partitions.contains_key(&s.partition)
+            }
+            Body::Plan { plan, approvals } => {
+                let domain = self.domain.ok_or(KvError::Missing)?;
+                Recovery::check_plan(self.recovery(), domain, plan, approvals)?;
+                !self.policy.escrow || plan.escrow()
+            }
+            Body::Slot { next, .. } => self.recoverable()?.check_slot(*next, e.log_time),
+            Body::Present(a) => {
+                let domain = self.domain.ok_or(KvError::Missing)?;
+                self.recoverable()?.check_present(domain, a)?;
+                true
+            }
+            Body::Restore { key, approvals } => {
+                if self.principals.contains_key(&id_of(key)) {
+                    return Err(KvError::Exists);
+                }
+                let domain = self.domain.ok_or(KvError::Missing)?;
+                self.recoverable()?.check_restore(domain, key, approvals)?;
+                true
             }
         };
         if ok { Ok(()) } else { Err(KvError::Missing) }
@@ -726,6 +853,30 @@ impl<S: CipherSuite> Control<S> {
                 });
             }
             Body::Share(s) => self.shares.push(s.clone()),
+            Body::Plan { plan, .. } => {
+                let plan = plan.copy()?;
+                match &mut self.recovery {
+                    Some(r) => r.change(plan, e.log_time)?,
+                    None => self.recovery = Some(alloc::boxed::Box::new(Recovery::new(plan))),
+                }
+            }
+            Body::Slot { next, inbox, pages } => {
+                let inbox = EncapsKey::from_bytes(&inbox.to_bytes())?;
+                let r = self.recovery.as_mut().ok_or(KvError::Missing)?;
+                r.renew(*next, e.pos, inbox, pages.clone())?;
+            }
+            Body::Present(a) => {
+                let r = self.recovery.as_mut().ok_or(KvError::Missing)?;
+                r.present(a.holder, e.log_time);
+            }
+            Body::Restore { key, .. } => {
+                let admin = Principal {
+                    key: (**key).clone(),
+                    role: Role::Admin,
+                    revoked: None,
+                };
+                self.principals.insert(id_of(key), admin);
+            }
         }
         self.head = e.chain()?;
         self.log_time = e.log_time;
