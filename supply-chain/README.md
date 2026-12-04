@@ -12,11 +12,12 @@ first external security review (M1 exit, spec doc 07).
 
 Notes for the audit:
 
-- Many exempted crates are never built. They sit behind cfgs no Kontor
-  build sets: libcrux's `cfg(hax)` verification dependencies and
-  `cfg(valgrind_ct_test)` tooling (bindgen, clang-sys, regex, wasm-bindgen,
-  and others). cargo-vet cannot exclude them; cargo-deny does, through its
-  target list.
+- Exempted crates whose note says "Never built" need no audit while that
+  holds. They sit behind cfgs no Kontor build sets: libcrux's `cfg(hax)`
+  verification dependencies and `cfg(valgrind_ct_test)` tooling (bindgen,
+  clang-sys, regex, wasm-bindgen, and others). cargo-vet cannot exclude
+  them; cargo-deny does, through its target list. The exemptions without a
+  note are the audit backlog.
 - `libcrux-platform` links `libc` for CPU-feature detection, a runtime
   query of the host. With the portable backend it should be unused; confirm
   that.
