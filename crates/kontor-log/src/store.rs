@@ -47,6 +47,8 @@ pub const F_VOID: u8 = 8;
 pub const F_CHECKPOINT: u8 = 9;
 /// What the node served, and to whom (D-15).
 pub const F_RECEIPTS: u8 = 10;
+/// Part of a client's copy of the log, on its own mirrors.
+pub const F_COPY: u8 = 11;
 
 /// A frame read back during recovery.
 pub struct Frame {

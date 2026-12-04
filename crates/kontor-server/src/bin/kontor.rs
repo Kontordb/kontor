@@ -56,17 +56,19 @@ use kontor_log::control::{Role, id_of};
 use kontor_log::recovery::{Holder, Kind, Plan};
 use kontor_mls::MlsMember;
 use kontor_server::{hex, key_bytes};
-use kontor_types::DomainId;
-use kontor_wire::{Dialed, Remote, RemoteWitness};
+use kontor_types::{DomainId, PageSize};
+use kontor_wire::{Dialed, Kept, Remote, RemoteWitness};
 use kontor_witness::note::{NoteKey, Verifier};
 use zeroize::Zeroizing;
 
 type S = V1Aes;
-type Node = Remote<S, Dialed<TlsDialer>>;
+type Node = Remote<S, Kept<S, Dialed<TlsDialer>, FileBlockStore>>;
 type Me = Client<S, Node, FileBlockStore, OsEntropy>;
 
 /// Pages per segment file.
 const SLOTS: u64 = 4096;
+/// Transactions after which the trees are rebuilt.
+const BEHIND: usize = 1000;
 /// Milliseconds.
 const DAY: u64 = 86_400_000;
 
@@ -219,7 +221,13 @@ impl Device {
     /// A connection to the node, and this client's own storage.
     async fn parts(&self) -> Result<(Node, Vec<FileBlockStore>, Custody<S>), Failure> {
         let to = self.node.ok_or("--node is required")?;
-        let node = Remote::connect(self.dial(to)?).await?;
+        let copy = FileBlockStore::open(&self.dir.join("log"), PageSize::MIN, SLOTS)?;
+        let link = Kept::open(self.dial(to)?, vec![copy], PageSize::MIN).await;
+        let link = link.map_err(|e| match e {
+            KvError::Rollback => "the node lacks commits that this device has seen".into(),
+            e => Failure::from(e),
+        })?;
+        let node = Remote::connect(link).await?;
         let home = FileBlockStore::open(&self.dir.join("data"), node.page_size(), SLOTS)?;
         let roots = FileSecrets::new(self.dir.join("roots"));
         Ok((node, vec![home], Custody::stored(Box::new(roots))?))
@@ -369,10 +377,8 @@ impl Device {
         let mut c = Box::pin(self.open()).await?;
         Box::pin(c.refresh(&self.me, DAY)).await?;
         let all: Vec<_> = c.control().partitions().map(|(p, _)| *p).collect();
+        Box::pin(c.rebuild_all([&self.me, &self.second], 0)).await?;
         for p in all {
-            let a = Box::pin(c.rebuild(p, &self.me)).await?;
-            let b = Box::pin(c.rebuild(p, &self.second)).await?;
-            Box::pin(c.accept(p, a, b)).await?;
             Box::pin(c.complete_shreds(&self.me, p)).await?;
         }
         Box::pin(c.renew_recovery(&self.me)).await?;
@@ -406,6 +412,10 @@ impl Device {
                 if s.trim_end().ends_with(';') {
                     self.execute(&mut db, &s).await?;
                     s.clear();
+                    // This is only for speed, and another device may have been
+                    // faster.
+                    let both = [&self.me, &self.second];
+                    let _ = Box::pin(db.client(domain)?.rebuild_all(both, BEHIND)).await;
                 }
             }
             if !s.trim().is_empty() {

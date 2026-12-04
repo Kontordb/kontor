@@ -41,7 +41,7 @@ use kontor_sim::{
     SimEntropy, SimLink, SimRng, SimWallClock,
 };
 use kontor_types::{DomainId, KeyspaceId, LogTime, PageSize, PartitionId};
-use kontor_wire::{Passed, Remote, Transport, serve};
+use kontor_wire::{Kept, Passed, Remote, Transport, serve};
 use kontor_witness::note::{NoteKey, Verifier};
 use kontor_witness::tree::Hash;
 use kontor_witness::{Cosigner, Heads, Response, Witness};
@@ -742,6 +742,65 @@ fn a_log_is_read_in_batches() {
         o.finish().await.unwrap();
         let sent = w.wire.sent.borrow();
         assert!(sent.iter().filter(|r| r.first() == Some(&10)).count() < 10);
+    });
+}
+
+async fn whole_log<T: Transport>(t: T) -> Vec<(u64, Vec<u8>)> {
+    let mut node = Remote::<S, T>::connect(t).await.unwrap();
+    let (mut log, mut next) = (Vec::new(), 0);
+    while let Some(f) = node.frame(next).await.unwrap() {
+        next = f.id.checked_add(1).unwrap();
+        log.push((f.id, f.payload));
+    }
+    log
+}
+
+/// A client with a copy of the log reads only what is new, and notices if the
+/// node's log is another one.
+#[test]
+fn a_log_is_read_once() {
+    run(20, |mut w| async move {
+        let copy = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(7));
+        let mut c = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            put(&mut c, p, &w.dave, b"a", b"1").await;
+        }
+        let earlier = w.restarted().await;
+        let bytes = Rc::new(Cell::new(0));
+        let sum = Rc::clone(&bytes);
+        w.wire.forge.replace(Some(Box::new(move |request, answer| {
+            if request.first() == Some(&10) {
+                sum.set(sum.get() + answer.len());
+            }
+        })));
+        let mut read = Vec::new();
+        for round in 0..4 {
+            if round > 1 {
+                put(&mut c, p, &w.dave, b"a", b"2").await;
+            }
+            let all = whole_log(w.wire.share()).await;
+            bytes.set(0);
+            let kept = Kept::<S, _, _>::open(w.wire.share(), vec![copy.store()], SIZE);
+            assert_eq!(whole_log(kept.await.unwrap()).await, all);
+            read.push(bytes.get());
+        }
+        let (whole, more) = read.split_first().unwrap();
+        assert!(more.iter().all(|n| n * 4 < *whole), "{read:?}");
+
+        // The node goes back, and then other entries follow.
+        w.wire.node.set(Some(earlier));
+        for _ in 0..3 {
+            let kept = Kept::<S, _, _>::open(w.wire.share(), vec![copy.store()], SIZE);
+            assert_eq!(kept.await.err(), Some(KvError::Rollback));
+            let mut node = w.wire.node.take().unwrap();
+            node.log_receipts().await.unwrap();
+            w.wire.node.set(Some(node));
+        }
     });
 }
 

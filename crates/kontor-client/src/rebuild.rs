@@ -22,7 +22,7 @@ use crate::replay::RecordContent;
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
 use kontor_log::KvError;
 use kontor_log::log::{NodeApi, Rebuilt};
-use kontor_log::state::{LogState, ShredStatus};
+use kontor_log::state::{LogState, Part, ShredStatus};
 
 /// The keys a rebuild seals under.
 pub(crate) enum KeySrc<'a, S: CipherSuite> {
@@ -136,6 +136,27 @@ where
             replaced: None,
         };
         self.build(p, rebuilder, plan).await
+    }
+
+    /// Rebuilds the trees that are more than `behind` transactions behind.
+    /// Reads go through all of those, so they get slow otherwise.
+    pub async fn rebuild_all(&mut self, by: [&Signer<S>; 2], behind: usize) -> Result<(), KvError> {
+        let late = |part: &Part<S>| {
+            let end = part
+                .accepted
+                .last()
+                .map_or(Version::ZERO, |a| a.manifest().end);
+            let n = part.head().to_u64().saturating_sub(end.to_u64());
+            usize::try_from(n).map_or(true, |n| n > behind)
+        };
+        let parts = self.local.log.parts.iter();
+        let late: Vec<PartitionId> = parts.filter(|(_, x)| late(x)).map(|(p, _)| *p).collect();
+        for p in late {
+            let [a, b] = by;
+            let (a, b) = (self.rebuild(p, a).await?, self.rebuild(p, b).await?);
+            Box::pin(self.accept(p, a, b)).await?;
+        }
+        Ok(())
     }
 
     fn base_tree_ref(

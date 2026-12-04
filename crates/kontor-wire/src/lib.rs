@@ -29,6 +29,10 @@ use kontor_log::control::Entry as ControlEntry;
 use kontor_log::log::{NodeApi, Rebuilt, Reply, padded, trimmed};
 use kontor_log::store::{F_RECEIPTS, Frame};
 
+mod copy;
+
+pub use copy::Kept;
+
 const HELLO: u8 = 1;
 const PAGE: u8 = 2;
 const TIME: u8 = 3;
