@@ -75,6 +75,15 @@ impl Tree {
         self.subtree(0, self.size).unwrap_or_else(empty)
     }
 
+    /// The root when the tree had `size` leaves, if it ever did.
+    pub fn root_at(&self, size: u64) -> Option<Hash> {
+        match size {
+            0 => Some(empty()),
+            n if n <= self.size => self.subtree(0, n),
+            _ => None,
+        }
+    }
+
     /// The root over leaves `from..to`. `from` must be where a subtree of
     /// that size starts.
     fn subtree(&self, from: u64, to: u64) -> Option<Hash> {

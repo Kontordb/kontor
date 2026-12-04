@@ -716,7 +716,8 @@ fn a_withholding_node_is_caught() {
 
         let now = w.wire.node.replace(Some(before));
         let mut o = w.newcomer(w.wire.share()).await.unwrap();
-        // Nothing the client holds shows it, and the witness does.
+        // Nothing the client holds shows it. The witness does, and so would
+        // another client.
         assert_eq!(o.check(None), Ok(()));
         let r = o.attest(&mut n.post(), &n.known, &n.log).await;
         assert_eq!(r, Err(KvError::Rollback));
@@ -766,6 +767,17 @@ fn a_forking_node_is_caught() {
         put(&mut a, p, &w.dave, b"a", b"1").await;
         put(&mut b, p, &w.bob, b"a", b"2").await;
         assert!(a.attest(&mut n.post(), &n.known, &n.log).await.is_ok());
+        // The two clients need no witness to find out, if they talk.
+        let (said_a, said_b) = (
+            a.gossip(&n.log).await.unwrap(),
+            b.gossip(&n.log).await.unwrap(),
+        );
+        assert_eq!(a.compare(&said_a, &n.log).await, Ok(()));
+        assert_eq!(a.compare(&said_b, &n.log).await, Err(KvError::Fork));
+        assert_eq!(b.compare(&said_a, &n.log).await, Err(KvError::Fork));
+        let forged = said_a.replace("log\n", "log2\n");
+        let r = a.compare(&forged, &n.log).await;
+        assert_eq!(r, Err(KvError::Unauthorized));
         // As long, and longer.
         for _ in 0..2 {
             let r = b.attest(&mut n.post(), &n.known, &n.log).await;

@@ -158,6 +158,20 @@ impl Checkpoint {
         format!("{}\n{}\n{root}\n", self.origin, self.size)
     }
 
+    /// The checkpoint with the log's signature.
+    pub fn sign(&self, key: &NoteKey) -> String {
+        let text = self.text();
+        format!("{text}\n{}", key.sign(&text))
+    }
+
+    /// Reads a checkpoint that the log signing with `log` signed.
+    pub fn open(signed: &str, log: &Verifier) -> Option<Self> {
+        let (text, lines) = signed.rsplit_once("\n\n")?;
+        let text = format!("{text}\n");
+        let c = Self::parse(&text).filter(|c| c.origin == log.name())?;
+        log.signed(&text, lines).then_some(c)
+    }
+
     /// Reads a checkpoint's text. There are no extension lines.
     pub fn parse(text: &str) -> Option<Self> {
         let mut lines = text.lines();

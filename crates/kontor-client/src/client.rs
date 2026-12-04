@@ -4,6 +4,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, Entropy};
@@ -1138,6 +1139,35 @@ where
         Ok(())
     }
 
+    fn head_of_log(&self, key: &NoteKey) -> Head {
+        Head {
+            origin: key.verifier().name().into(),
+            size: self.local.history.size(),
+            root: self.local.history.root(),
+        }
+    }
+
+    /// How far this client has seen the log come, signed, to hand to other
+    /// clients of the domain.
+    pub async fn gossip(&mut self, key: &NoteKey) -> Result<String, KvError> {
+        Box::pin(self.catch_up()).await?;
+        Ok(self.head_of_log(key).sign(key))
+    }
+
+    /// Checks what another client has seen against this one's log, as
+    /// [`attest`](Self::attest) does with a witness.
+    pub async fn compare(&mut self, heard: &str, key: &NoteKey) -> Result<(), KvError> {
+        let other = Head::open(heard, key.verifier()).ok_or(KvError::Unauthorized)?;
+        if other.size > self.local.history.size() {
+            Box::pin(self.catch_up()).await?;
+        }
+        match self.local.history.root_at(other.size) {
+            None => Err(KvError::Rollback),
+            Some(root) if root == other.root => Ok(()),
+            Some(_) => Err(KvError::Fork),
+        }
+    }
+
     /// Asks a witness whether this log is the one it knows, and the newest
     /// (D-125). Fails with [`KvError::Rollback`] if the node withholds
     /// commits others have seen, and with [`KvError::Fork`] if it shows this
@@ -1155,16 +1185,10 @@ where
         let mut old = self.local.witnessed;
         for _ in 0..ATTEST_ATTEMPTS {
             Box::pin(self.catch_up()).await?;
-            let history = &self.local.history;
             // The witness has seen more than the node shows.
-            let proof = history.proof(old).ok_or(KvError::Rollback)?;
-            let head = Head {
-                origin: key.verifier().name().into(),
-                size: history.size(),
-                root: history.root(),
-            };
-            let text = head.text();
-            let signed = [text.as_str(), "\n", &key.sign(&text)].concat();
+            let proof = self.local.history.proof(old).ok_or(KvError::Rollback)?;
+            let head = self.head_of_log(key);
+            let (text, signed) = (head.text(), head.sign(key));
             let answer = witness
                 .add_checkpoint(&request(old, &proof, &signed))
                 .await
