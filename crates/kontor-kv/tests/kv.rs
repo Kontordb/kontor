@@ -539,6 +539,7 @@ fn a_rolled_back_node_does_not_cost_the_keys() {
         kv.commit(t, &w.dave).await.unwrap();
         rebuild(&mut kv, &w, p).await;
         let old = vec![copy(&w.disks[0]).await, copy(&w.disks[1]).await];
+        let before = kv.checkpoint();
         kv.rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice, &w.carol])
             .await
             .unwrap();
@@ -549,9 +550,18 @@ fn a_rolled_back_node_does_not_cost_the_keys() {
         let r = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
         assert_eq!(r.err(), Some(KvError::Rollback));
 
+        // The re-key rewrote the hash chain, but the log is the same one.
         w.disks = now;
         let e = w.take_entropy();
-        let r = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
+        let r = Kv::open(
+            w.stores(),
+            SIZE,
+            w.clocks(),
+            e,
+            w.custody.share(),
+            Some(&before),
+        )
+        .await;
         let (mut kv, _) = r.unwrap();
         assert_eq!(kv.get(p, b"a", None).await.unwrap(), bytes(b"1"));
     });

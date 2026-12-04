@@ -265,6 +265,9 @@ pub(crate) struct Part<S: CipherSuite> {
     pub(crate) flags: Vec<Flag>,
     /// Re-keys applied (doc 14 §7).
     pub(crate) rekeys: u32,
+    /// The chain hash at each position before each re-key, which rewrote
+    /// the chain: a checkpoint from before one still names them.
+    pub(crate) former: Vec<Vec<S::Digest>>,
 }
 
 impl<S: CipherSuite> Part<S> {

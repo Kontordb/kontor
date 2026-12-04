@@ -116,6 +116,9 @@ struct Ctx {
     trail: String,
     trace: Rc<RefCell<TraceLog>>,
     seed: u64,
+    /// Whether the scenario also re-keys. Its traces are not validated: the
+    /// TLA+ model has no re-keys.
+    rekeys: bool,
     /// Fault counts when both mirrors were last whole: after the last
     /// successful open, whose scrub restored every copy it relies on.
     whole: Vec<usize>,
@@ -659,6 +662,18 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                     check(&mut engine, p, q, &model).await?;
                     Ok(None)
                 }
+                // A re-key, then a crash half the time before anything else.
+                90..=94 if ctx.rekeys => {
+                    let part = if ctx.rng.below(2) == 0 { p } else { q };
+                    let s = &ctx.signers;
+                    engine
+                        .rekey(part, &s[0], [&s[0], &s[3]], &[&s[0], &s[1]])
+                        .await?;
+                    if ctx.rng.below(2) == 0 {
+                        return Err(KvError::Poisoned);
+                    }
+                    Ok(None)
+                }
                 _ => Err(KvError::Poisoned),
             }
         }
@@ -735,7 +750,9 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
     for _ in 0..5 {
         match check(&mut kv, p, q, &model).await {
             Ok(()) => {
-                if let Ok(dir) = std::env::var("KONTOR_SIM_TRACE_DIR") {
+                if let Ok(dir) = std::env::var("KONTOR_SIM_TRACE_DIR")
+                    && !ctx.rekeys
+                {
                     let dir = std::path::Path::new(&dir).join(format!("seed-{}", ctx.seed));
                     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                     std::fs::write(dir.join("SimTrace.tla"), ctx.trace.borrow().module())
@@ -782,13 +799,23 @@ fn seeds() -> u64 {
         .unwrap_or(12)
 }
 
-#[test]
-fn model_under_faults() {
-    let from = std::env::var("KONTOR_SIM_FROM")
+/// The first seed to run.
+fn from() -> u64 {
+    std::env::var("KONTOR_SIM_FROM")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    assert_eq!(run_seeds(from..from + seeds()), Ok(()));
+        .unwrap_or(0)
+}
+
+#[test]
+fn model_under_faults() {
+    assert_eq!(run_seeds(from()..from() + seeds(), false), Ok(()));
+}
+
+/// The same scenario with re-keys, often interrupted by a crash.
+#[test]
+fn rekeys_under_faults() {
+    assert_eq!(run_seeds(from()..from() + seeds(), true), Ok(()));
 }
 
 /// Seeds that found engine or harness bugs. Changes to the engine change
@@ -823,11 +850,11 @@ fn seeds_that_found_bugs() {
         25, 27, 42, 181, 586, 663, 1582, 1917, 1931, 2260, 2616, 2895, 1_000_132, 1_000_673,
         1_002_716, 2_001_752,
     ] {
-        assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
+        assert_eq!(run_seeds(seed..seed + 1, false), Ok(()), "seed {seed}");
     }
 }
 
-fn run_seeds(seeds: core::ops::Range<u64>) -> Result<(), kontor_sim::SeedFailure> {
+fn run_seeds(seeds: core::ops::Range<u64>, rekeys: bool) -> Result<(), kontor_sim::SeedFailure> {
     check_seeds(seeds, |sim| {
         let disks = (0..2 * MIRRORS)
             .map(|_| sim.disk(SIZE, 64, FAULTS))
@@ -851,6 +878,7 @@ fn run_seeds(seeds: core::ops::Range<u64>) -> Result<(), kontor_sim::SeedFailure
             trail: String::new(),
             trace: Rc::new(RefCell::new(TraceLog::new(MIRRORS))),
             seed: sim.seed(),
+            rekeys,
             whole: vec![0; 2 * MIRRORS],
         };
         let _ = &ctx.entropy;

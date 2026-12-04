@@ -109,7 +109,12 @@ impl<S: CipherSuite> LogState<S> {
         }
         for (p, v, chain) in &cp.logs {
             let part = self.parts.get(p).ok_or(KvError::Rollback)?;
-            if *v > part.head() || part.chain_at(*v) != *chain {
+            let i = usize::try_from(v.to_u64()).map_err(|_| KvError::Rollback)?;
+            let before_rekey = || {
+                i.checked_sub(1)
+                    .is_some_and(|i| part.former.iter().any(|f| f.get(i) == Some(chain)))
+            };
+            if *v > part.head() || (part.chain_at(*v) != *chain && !before_rekey()) {
                 return Err(KvError::Rollback);
             }
         }
@@ -173,6 +178,7 @@ impl<S: CipherSuite> LogState<S> {
                         progress: BTreeMap::new(),
                         flags: Vec::new(),
                         rekeys: 0,
+                        former: Vec::new(),
                     },
                 );
             }
@@ -265,6 +271,8 @@ impl<S: CipherSuite> LogState<S> {
     pub(crate) fn apply_rekey(&mut self, r: Rekeyed<S>) -> Result<(), KvError> {
         let part = self.part_mut(&r.partition)?;
         let head = part.head();
+        let old = part.commits.iter().map(|c| c.link.chain::<S>()).collect();
+        part.former.push(old);
         part.commits = r.commits;
         part.resolver.split(&r.root.manifest().lineage);
         for id in r.by {
