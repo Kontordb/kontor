@@ -31,7 +31,7 @@ use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel};
 use crate::rebuild::{KeySrc, Plan};
 use crate::replay::{RecordContent, check_pages};
-use crate::tree::{Tree, leaf_id};
+use crate::tree::{Pages, Tree, leaf_id};
 
 /// Re-certification reason: re-key.
 const REASON_REKEY: u8 = 1;
@@ -94,15 +94,16 @@ where
         let base = part.accepted.len().checked_sub(1);
         let old_leaves = {
             let Node { store, parts, .. } = &mut self.node;
-            let Client { keys, .. } = &mut self.client;
+            let Client { keys, opened, .. } = &mut self.client;
+            let mut src = Pages { store, opened };
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let k = Keys::new(keys);
             let mut tree = match base.and_then(|i| part.accepted.get(i)) {
-                Some(a) => Tree::open(store, &k, a).await?,
+                Some(a) => Tree::open(&mut src, &k, a).await?,
                 None => Tree::empty(),
             };
             let b = k.blinding(p).ok_or(KvError::KeyCustody)?;
-            tree.leaves(store, &k, &[], None)
+            tree.leaves(&mut src, &k, &[], None)
                 .await?
                 .into_iter()
                 .map(|(l, _)| leaf_id(b, l))
@@ -427,7 +428,7 @@ where
         part.rekeys = part.rekeys.checked_add(1).ok_or(KvError::TooLarge)?;
         self.client.caches.remove(&p);
         // Pages opened under the old keys go with them.
-        self.node.store.opened.clear();
+        self.client.opened.clear();
         Ok(())
     }
 

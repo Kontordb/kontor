@@ -22,7 +22,7 @@ use crate::engine::{
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
 use crate::replay::RecordContent;
-use crate::tree::{Change, FoldCtx, Tree, fold, leaf_id};
+use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
 
 /// One rebuilder's result: a signed rebuild manifest and its pages.
 pub struct Rebuilt<S: CipherSuite> {
@@ -175,21 +175,23 @@ where
 
     async fn open_base(&mut self, p: PartitionId, base: Option<usize>) -> Result<Tree<S>, KvError> {
         let Node { store, parts, .. } = &mut self.node;
-        let Client { keys, .. } = &mut self.client;
+        let Client { keys, opened, .. } = &mut self.client;
+        let mut src = Pages { store, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         match base {
             None => Ok(Tree::empty()),
             Some(i) => {
                 let acc = part.accepted.get(i).ok_or(KvError::Corrupt)?;
-                Tree::open(store, &Keys::new(keys), acc).await
+                Tree::open(&mut src, &Keys::new(keys), acc).await
             }
         }
     }
 
     async fn leaf_of(&mut self, tree: &mut Tree<S>, key: &[u8]) -> Result<Option<PageNo>, KvError> {
         let Node { store, .. } = &mut self.node;
-        let Client { keys, .. } = &mut self.client;
-        tree.leaf_for(store, &Keys::new(keys), key).await
+        let Client { keys, opened, .. } = &mut self.client;
+        let mut src = Pages { store, opened };
+        tree.leaf_for(&mut src, &Keys::new(keys), key).await
     }
 
     /// The verdict on one transaction against `tree` (D-185): row IDs
@@ -299,10 +301,11 @@ where
         tree: &mut Tree<S>,
     ) -> Result<BTreeMap<Vec<u8>, Option<SubjectRef>>, KvError> {
         let Node { store, .. } = &mut self.node;
-        let Client { keys, .. } = &mut self.client;
+        let Client { keys, opened, .. } = &mut self.client;
+        let mut src = Pages { store, opened };
         let k = Keys::new(keys);
         let mut out = BTreeMap::new();
-        for (_, entries) in tree.leaves(store, &k, &[], None).await? {
+        for (_, entries) in tree.leaves(&mut src, &k, &[], None).await? {
             for e in entries {
                 match e.origin().clone() {
                     Origin::LeafRecord { key, addr, .. } => {
@@ -328,8 +331,9 @@ where
     ) -> Result<i64, KvError> {
         let entry = {
             let Node { store, .. } = &mut self.node;
-            let Client { keys, .. } = &mut self.client;
-            tree.get(store, &Keys::new(keys), key).await?
+            let Client { keys, opened, .. } = &mut self.client;
+            let mut src = Pages { store, opened };
+            tree.get(&mut src, &Keys::new(keys), key).await?
         };
         let Some(entry) = entry else { return Ok(0) };
         match self.verify_leaf_entry(p, end, entry).await? {
@@ -786,7 +790,7 @@ where
                 self.client.keys.delete(&label, &mut self.client.entropy)?;
                 self.persist_keys().await?;
                 self.client.forget_views(p);
-                self.node.store.opened.clear();
+                self.client.opened.clear();
             }
             let t = self.log_time();
             let entry = self.node.control.sign(

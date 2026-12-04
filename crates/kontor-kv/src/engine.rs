@@ -30,7 +30,7 @@ use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
 use crate::replay::{Checked, RecordContent, TxRecord, open_entries};
 use crate::resolver::Resolver;
 use crate::store::Store;
-use crate::tree::{Tree, leaf_id};
+use crate::tree::{Pages, Tree, leaf_id};
 
 pub(crate) const F_CONTROL: u8 = 1;
 pub(crate) const F_COMMIT: u8 = 2;
@@ -349,6 +349,12 @@ pub(crate) struct Client<S: CipherSuite, E> {
     pub(crate) pending: Pending<S>,
     /// Per-partition caches of what this client has decrypted and verified.
     pub(crate) caches: BTreeMap<PartitionId, PartCache<S>>,
+    /// Tree pages already verified and opened, so a read need not fetch,
+    /// hash and decrypt every page on its path again (bench/baseline: that
+    /// was most of a point read). Keyed by the accepted root's hash and the
+    /// page's hash, as `Page::is_root_of` and `Page::is_child_of` require;
+    /// a hit is still checked against where it is used.
+    pub(crate) opened: crate::lru::Lru<crate::tree::CacheKey<S::Digest>, crate::tree::Shared<S>>,
 }
 
 /// What a client keeps per partition so it need not decrypt and verify
@@ -399,6 +405,7 @@ impl<S: CipherSuite, E> Client<S, E> {
             next_seq: BTreeMap::new(),
             pending: Pending::default(),
             caches: BTreeMap::new(),
+            opened: crate::lru::Lru::new(crate::store::OPENED_PAGES),
         }
     }
 
@@ -893,15 +900,16 @@ where
         hi: Option<&[u8]>,
     ) -> Result<Vec<kontor_types::PageNo>, KvError> {
         let Node { store, parts, .. } = &mut self.node;
-        let Client { keys, .. } = &mut self.client;
+        let Client { keys, opened, .. } = &mut self.client;
+        let mut src = Pages { store, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let Some(acc) = part.accepted_at(at).or_else(|| part.accepted.first()) else {
             return Ok(Vec::new());
         };
         let k = Keys::new(keys);
-        let mut tree = Tree::open(store, &k, acc).await?;
+        let mut tree = Tree::open(&mut src, &k, acc).await?;
         Ok(tree
-            .leaves(store, &k, lo, hi)
+            .leaves(&mut src, &k, lo, hi)
             .await?
             .into_iter()
             .map(|(n, _)| n)
@@ -1136,19 +1144,20 @@ where
         keys_iter: impl Iterator<Item = &'k [u8]>,
     ) -> Result<Vec<BlindId>, KvError> {
         let Node { store, parts, .. } = &mut self.node;
-        let Client { keys, .. } = &mut self.client;
+        let Client { keys, opened, .. } = &mut self.client;
+        let mut src = Pages { store, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let k = Keys::new(keys);
         let b = k.blinding(p).ok_or(KvError::KeyCustody)?;
         let mut tree = match part.accepted_at(at).or_else(|| part.accepted.first()) {
-            Some(a) => Some(Tree::open(store, &k, a).await?),
+            Some(a) => Some(Tree::open(&mut src, &k, a).await?),
             None => None,
         };
         let mut set = BTreeSet::new();
         for key in keys_iter {
             set.insert(b.blind(Blind::Row, key));
             if let Some(t) = tree.as_mut()
-                && let Some(leaf) = t.leaf_for(store, &k, key).await?
+                && let Some(leaf) = t.leaf_for(&mut src, &k, key).await?
             {
                 set.insert(leaf_id(b, leaf));
             }
@@ -1435,7 +1444,7 @@ where
     /// many pages of memory; a miss costs a page read, its hash check, and
     /// its decryption. 0 keeps none.
     pub fn set_page_cache(&mut self, pages: usize) {
-        self.node.store.opened.resize(pages);
+        self.client.opened.resize(pages);
     }
 
     /// Reads `key` as of `at` (default: the head): the latest accepted tree
@@ -1509,22 +1518,23 @@ where
         let mut rows = BTreeMap::new();
         let (entries, end) = {
             let Node { store, parts, .. } = &mut self.node;
-            let Client { keys, .. } = &mut self.client;
+            let Client { keys, opened, .. } = &mut self.client;
+            let mut src = Pages { store, opened };
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let Some(acc) = part.accepted_at(at) else {
                 return Ok((rows, Version::ZERO));
             };
             let k = Keys::new(keys);
-            let mut tree = Tree::open(store, &k, acc).await?;
+            let mut tree = Tree::open(&mut src, &k, acc).await?;
             let entries = if single {
-                tree.get(store, &k, lo)
+                tree.get(&mut src, &k, lo)
                     .await?
                     .into_iter()
                     .collect::<Vec<_>>()
             } else {
                 // Boundary leaves also hold keys outside the range: skip
                 // those before paying to decrypt and verify them.
-                tree.leaves(store, &k, lo, hi)
+                tree.leaves(&mut src, &k, lo, hi)
                     .await?
                     .into_iter()
                     .flat_map(|(_, e)| e)

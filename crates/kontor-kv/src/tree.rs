@@ -40,6 +40,13 @@ pub(crate) type CacheKey<D> = (D, D);
 /// An opened page shared between the cache and the trees reading it.
 pub(crate) type Shared<S> = Rc<Page<Opened<S>>>;
 
+/// How a client reads tree pages: fetched from the storage node, checked
+/// against their hashes, and kept opened in the client's cache.
+pub(crate) struct Pages<'a, S: CipherSuite, B> {
+    pub(crate) store: &'a mut Store<S, B>,
+    pub(crate) opened: &'a mut crate::lru::Lru<CacheKey<S::Digest>, Shared<S>>,
+}
+
 /// Index of the child whose range holds `key`.
 fn route<D>(children: &[(Vec<u8>, ChildRef<D>)], key: &[u8]) -> usize {
     children
@@ -48,8 +55,7 @@ fn route<D>(children: &[(Vec<u8>, ChildRef<D>)], key: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-async fn open_page<S: CipherSuite, B: BlockStore>(
-    store: &mut Store<S, B>,
+fn open_page<S: CipherSuite>(
     keys: &Keys<'_, S>,
     location: &Location,
     raw: RawPage,
@@ -60,7 +66,6 @@ async fn open_page<S: CipherSuite, B: BlockStore>(
         kontor_page::FormatError,
     >,
 ) -> Result<Page<Opened<S>>, KvError> {
-    let _ = store;
     let verified = verify(raw)?;
     let epoch = verified.header().epoch;
     let key = keys
@@ -80,7 +85,7 @@ impl<S: CipherSuite> Tree<S> {
 
     /// Opens the root of `accepted`.
     pub async fn open<B: BlockStore>(
-        store: &mut Store<S, B>,
+        src: &mut Pages<'_, S, B>,
         keys: &Keys<'_, S>,
         accepted: &AcceptedRoot<S>,
     ) -> Result<Self, KvError> {
@@ -89,16 +94,15 @@ impl<S: CipherSuite> Tree<S> {
         let root = match accepted.manifest().root {
             None => None,
             Some(r) => {
-                let page = match store.opened.get(&(r.hash, r.hash)) {
+                let page = match src.opened.get(&(r.hash, r.hash)) {
                     Some(p) if p.is_root_of(accepted) => p,
                     _ => {
-                        let bytes = store.get_page(&r.hash).await?;
-                        let raw = RawPage::new(bytes, store.page_size())?;
-                        let p = Rc::new(
-                            open_page(store, keys, &location, raw, |raw| raw.verify_root(accepted))
-                                .await?,
-                        );
-                        store.opened.put((r.hash, r.hash), Rc::clone(&p));
+                        let bytes = src.store.get_page(&r.hash).await?;
+                        let raw = RawPage::new(bytes, src.store.page_size())?;
+                        let p = Rc::new(open_page(keys, &location, raw, |raw| {
+                            raw.verify_root(accepted)
+                        })?);
+                        src.opened.put((r.hash, r.hash), Rc::clone(&p));
                         p
                     }
                 };
@@ -115,7 +119,7 @@ impl<S: CipherSuite> Tree<S> {
 
     async fn load_child<B: BlockStore>(
         &mut self,
-        store: &mut Store<S, B>,
+        src: &mut Pages<'_, S, B>,
         keys: &Keys<'_, S>,
         parent: PageNo,
         child: ChildRef<S::Digest>,
@@ -125,22 +129,19 @@ impl<S: CipherSuite> Tree<S> {
         }
         let root = self.root.map(|(_, r)| r.hash).ok_or(KvError::Corrupt)?;
         let p = self.pages.get(&parent).ok_or(KvError::Corrupt)?;
-        if let Some(page) = store.opened.get(&(root, child.hash))
+        if let Some(page) = src.opened.get(&(root, child.hash))
             && page.is_child_of(p, &child)
         {
             self.pages.insert(child.page_no, page);
             return Ok(());
         }
-        let bytes = store.get_page(&child.hash).await?;
-        let raw = RawPage::new(bytes, store.page_size())?;
+        let bytes = src.store.get_page(&child.hash).await?;
+        let raw = RawPage::new(bytes, src.store.page_size())?;
         let location = p.header().location;
-        let page = Rc::new(
-            open_page(store, keys, &location, raw, |raw| {
-                raw.verify_child(p, &child)
-            })
-            .await?,
-        );
-        store.opened.put((root, child.hash), Rc::clone(&page));
+        let page = Rc::new(open_page(keys, &location, raw, |raw| {
+            raw.verify_child(p, &child)
+        })?);
+        src.opened.put((root, child.hash), Rc::clone(&page));
         self.pages.insert(child.page_no, page);
         Ok(())
     }
@@ -149,7 +150,7 @@ impl<S: CipherSuite> Tree<S> {
     /// number.
     pub async fn leaf_for<B: BlockStore>(
         &mut self,
-        store: &mut Store<S, B>,
+        src: &mut Pages<'_, S, B>,
         keys: &Keys<'_, S>,
         key: &[u8],
     ) -> Result<Option<PageNo>, KvError> {
@@ -164,7 +165,7 @@ impl<S: CipherSuite> Tree<S> {
                     .map(|(_, c)| *c)
                     .ok_or(KvError::Corrupt)?,
             };
-            self.load_child(store, keys, at, next).await?;
+            self.load_child(src, keys, at, next).await?;
             at = next.page_no;
         }
     }
@@ -172,11 +173,11 @@ impl<S: CipherSuite> Tree<S> {
     /// The sealed entry for `key`, if the tree holds one.
     pub async fn get<B: BlockStore>(
         &mut self,
-        store: &mut Store<S, B>,
+        src: &mut Pages<'_, S, B>,
         keys: &Keys<'_, S>,
         key: &[u8],
     ) -> Result<Option<Entry<Sealed<S>>>, KvError> {
-        let Some(leaf) = self.leaf_for(store, keys, key).await? else {
+        let Some(leaf) = self.leaf_for(src, keys, key).await? else {
             return Ok(None);
         };
         let page = self.pages.get(&leaf).ok_or(KvError::Corrupt)?;
@@ -190,7 +191,7 @@ impl<S: CipherSuite> Tree<S> {
     /// in key order, with its sealed entries.
     pub async fn leaves<B: BlockStore>(
         &mut self,
-        store: &mut Store<S, B>,
+        src: &mut Pages<'_, S, B>,
         keys: &Keys<'_, S>,
         lo: &[u8],
         hi: Option<&[u8]>,
@@ -220,7 +221,7 @@ impl<S: CipherSuite> Tree<S> {
                     .collect(),
             };
             for c in children.iter().rev() {
-                self.load_child(store, keys, at, *c).await?;
+                self.load_child(src, keys, at, *c).await?;
                 stack.push(c.page_no);
             }
         }

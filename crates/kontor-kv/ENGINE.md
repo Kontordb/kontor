@@ -10,6 +10,14 @@ as proposals.
 The engine writes to one or more mirrored `BlockStore`s. Every write goes
 to every mirror, and reads try each mirror in turn.
 
+Since M1 W1 (spec doc 15 §9) the engine is split internally into a
+`Node`, the storage node's state (the mirrors, the control log, each
+partition's log, resolver and accepted roots, log time), and a `Client`,
+which holds the keys and everything plaintext: key custody and the key
+tree, sequence numbers, the offline queue, and the caches below. Tree
+pages are read through `tree::Pages`, which fetches from the node's store
+and keeps opened pages in the client's cache.
+
 - **Pages** are content-addressed by their page hash (doc 10). A read
   checks the hash. A copy that fails the check, or cannot be found, is
   replaced by appending a good copy from another mirror, and the repair
@@ -23,7 +31,7 @@ to every mirror, and reads try each mirror in turn.
   first good read: a page recovered from one mirror, its other copy
   unsynced and lost in the crash, is otherwise one fault from loss, and
   the scrub's own read of that copy could be the fault.
-- **Opened tree pages** are cached, verified and decrypted, up to 4,096
+- **Opened tree pages** are cached by the client, verified and decrypted, up to 4,096
   of them by default (64 MiB of 16 KiB pages; `Engine::set_page_cache`
   changes it). At 100,000 rows, raising it from 1,024 took point reads
   from about 55 to 32 µs. Entries are keyed by the accepted root's hash and the page's hash. A hit
