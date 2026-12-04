@@ -19,7 +19,6 @@ use crate::KvError;
 use crate::engine::{Client, Engine, Row, ShredStatus, Signer, TxView, Value};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
-use crate::node::Acceptance;
 use crate::replay::RecordContent;
 use crate::state::LogState;
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
@@ -592,21 +591,7 @@ where
         b: Rebuilt<S>,
     ) -> Result<(), KvError> {
         let accepted = Box::pin(self.node.accept(p, a, b)).await?;
-        self.follow_accept(accepted)
-    }
-
-    pub(crate) fn replay_accept(&mut self, payload: &[u8]) -> Result<(), KvError> {
-        let accepted = self.node.replay_accept(payload)?;
-        self.follow_accept(accepted)
-    }
-
-    /// The client's side of an accepted rebuild: verdicts it records are no
-    /// longer pending.
-    fn follow_accept(&mut self, a: Acceptance<S>) -> Result<(), KvError> {
-        let p = a.partition;
-        let end = self.client.log.apply_accept(p, a.root, a.by)?;
-        self.client.cache(p).verdicts.retain(|v, _| *v > end);
-        Ok(())
+        self.follow(accepted)
     }
 
     /// Appends a shred of `subject`'s current key generation (D-182), as an

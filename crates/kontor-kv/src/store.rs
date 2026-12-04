@@ -23,6 +23,15 @@ const FRAME_VERSION: u8 = 1;
 /// magic 4, version 1, kind 1, frame id 8, part 2, parts 2, length 4.
 const FRAME_HEADER: usize = 22;
 
+// Frame kinds (ENGINE.md).
+pub(crate) const F_CONTROL: u8 = 1;
+pub(crate) const F_COMMIT: u8 = 2;
+pub(crate) const F_ACCEPT: u8 = 3;
+pub(crate) const F_KEYTREE: u8 = 4;
+pub(crate) const F_REWRITE: u8 = 5;
+pub(crate) const F_RECERT: u8 = 6;
+pub(crate) const F_TOMBSTONE: u8 = 7;
+
 /// Frame kind of a void marker: `first || last`, frame ids that recovery
 /// discarded. A scan skips them, so ids after a discarded range stay
 /// usable.

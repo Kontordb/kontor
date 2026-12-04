@@ -20,6 +20,7 @@ use kontor_types::{AuthorId, ControlPos, PartitionId, Version};
 use crate::KvError;
 use crate::control::{Body, Control, Entry as ControlEntry, Mode};
 use crate::engine::{Checkpoint, Commit, Flag, Part, ShredRec, ShredStatus};
+use crate::node::Rekeyed;
 use crate::resolver::Resolver;
 
 /// The state the verified logs lead to.
@@ -261,21 +262,15 @@ impl<S: CipherSuite> LogState<S> {
 
     /// Replaces partition `p`'s log and tree with their re-keyed copies
     /// (doc 14 §7), already verified against the old ones.
-    pub(crate) fn apply_rekey(
-        &mut self,
-        p: PartitionId,
-        commits: Vec<Commit<S>>,
-        acc: Rc<AcceptedRoot<S>>,
-        rebuilders: [AuthorId; 2],
-    ) -> Result<(), KvError> {
-        let part = self.part_mut(&p)?;
+    pub(crate) fn apply_rekey(&mut self, r: Rekeyed<S>) -> Result<(), KvError> {
+        let part = self.part_mut(&r.partition)?;
         let head = part.head();
-        part.commits = commits;
-        part.resolver.split(&acc.manifest().lineage);
-        for r in rebuilders {
-            part.progress.insert(r, head);
+        part.commits = r.commits;
+        part.resolver.split(&r.root.manifest().lineage);
+        for id in r.by {
+            part.progress.insert(id, head);
         }
-        part.accepted = alloc::vec![acc];
+        part.accepted = alloc::vec![r.root];
         part.rekeys = part.rekeys.checked_add(1).ok_or(KvError::TooLarge)?;
         Ok(())
     }

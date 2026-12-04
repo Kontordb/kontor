@@ -10,6 +10,7 @@
 //! staged keys of a re-key that never committed, and destroys the
 //! superseded keys of one that did.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -17,16 +18,13 @@ use alloc::vec::Vec;
 use kontor_caps::{BlockStore, Entropy, WallClock};
 use kontor_crypto::{CipherSuite, DigestBytes, RekeySecret};
 use kontor_page::entry::Origin;
-use kontor_page::manifest::{
-    AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, Recert, SignedLogManifest,
-    SignedRecert, Verdict,
-};
+use kontor_page::manifest::{LogLink, Recert, SignedRecert, Verdict};
 use kontor_page::txn::repack;
 use kontor_types::{Epoch, PartitionId, Version};
 
 use crate::KvError;
-use crate::codec::{Reader, Writer};
-use crate::engine::{Client, Commit, Engine, F_RECERT, F_TOMBSTONE, Signer};
+use crate::codec::Writer;
+use crate::engine::{Client, Engine, Signer};
 use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel};
 use crate::rebuild::{KeySrc, Plan};
@@ -35,7 +33,7 @@ use crate::state::LogState;
 use crate::tree::{Pages, Tree, leaf_id};
 
 /// Re-certification reason: re-key.
-const REASON_REKEY: u8 = 1;
+pub(crate) const REASON_REKEY: u8 = 1;
 
 impl<S, B, W, E> Engine<S, B, W, E>
 where
@@ -250,9 +248,6 @@ where
             .flat_map(|(_, _, pages)| pages.iter().map(|(bytes, _)| bytes))
             .chain(a.pages.iter().map(|(_, bytes, _)| bytes));
         self.node.put_rewrites(pages, &frames).await?;
-        for f in &frames {
-            self.replay_rewrite(f)?;
-        }
 
         // Stage the new keys under a fresh root (D-187).
         self.client.keys.rotate_root(&mut self.client.entropy)?;
@@ -278,141 +273,15 @@ where
             .bytes32(&a.signature.encode())?
             .bytes32(&b.signature.encode())?;
         let frame = w.finish();
-        self.write_frame(F_RECERT, &frame).await?;
-        self.replay_recert(&frame).await?;
+        let appended = Box::pin(self.node.recertify(&frame)).await?;
+        self.follow(appended)?;
 
         // Reclaim the old pages (D-121) and destroy the old keys.
         let dead: Vec<S::Digest> = old_pages.difference(&new_pages).copied().collect();
         if !dead.is_empty() {
-            let mut w = Writer::new();
-            for h in &dead {
-                w.put(h.as_ref());
-            }
-            let frame = w.finish();
-            self.write_frame(F_TOMBSTONE, &frame).await?;
-            self.node.replay_tombstone(&frame)?;
+            self.node.reclaim(&dead).await?;
         }
         self.clean_keys().await
-    }
-
-    pub(crate) fn replay_rewrite(&mut self, payload: &[u8]) -> Result<(), KvError> {
-        let mut r = Reader::new(payload);
-        let p = PartitionId::from_bytes(r.array()?);
-        let link = LogLink::decode(r.bytes32()?)?;
-        let m = r.bytes32()?.to_vec();
-        r.finish()?;
-        self.part(&p)?;
-        self.client
-            .pending
-            .rewrites
-            .push((p, link.position, link, m));
-        Ok(())
-    }
-
-    /// Applies a re-certification: checks the threshold signatures, every
-    /// rewritten transaction against the one it replaces, the new chain,
-    /// and the new tree's cross-check, then switches the partition over.
-    pub(crate) async fn replay_recert(&mut self, payload: &[u8]) -> Result<(), KvError> {
-        let mut r = Reader::new(payload);
-        let p = PartitionId::from_bytes(r.array()?);
-        let signed = SignedRecert::<S>::decode(r.bytes32()?)?;
-        let manifest = RebuildManifest::decode(r.bytes32()?)?;
-        let sa = RebuildSignature::<S>::decode(r.bytes32()?)?;
-        let sb = RebuildSignature::<S>::decode(r.bytes32()?)?;
-        r.finish()?;
-        signed.verify(
-            &self.client.log.control.admins(),
-            usize::from(self.client.log.control.threshold()),
-        )?;
-        let rec = &signed.recert;
-        let mut rewrites: BTreeMap<Version, (LogLink<S::Digest>, Vec<u8>)> = BTreeMap::new();
-        let mut rest = Vec::new();
-        for (q, v, link, m) in core::mem::take(&mut self.client.pending.rewrites) {
-            if q == p {
-                rewrites.insert(v, (link, m));
-            } else {
-                rest.push((q, v, link, m));
-            }
-        }
-        self.client.pending.rewrites = rest;
-        let part = self.part(&p)?;
-        let head = part.head();
-        let limits = part.limits;
-        if rec.location != part.location
-            || rec.reason != REASON_REKEY
-            || u64::try_from(rewrites.len()).ok() != Some(head.to_u64())
-            || rec.log.len() != rewrites.len()
-        {
-            return Err(KvError::Corrupt);
-        }
-        let mut prev = S::Digest::ZERO;
-        let mut commits = Vec::with_capacity(rewrites.len());
-        for ((v, (link, m)), mapped) in rewrites.into_iter().zip(&rec.log) {
-            let signed_m = SignedLogManifest::<S>::decode(&m)?;
-            let key = self.client.log.control.writer(&signed_m.submitter())?;
-            let vm = signed_m.verify(key)?;
-            let node = &mut self.node;
-            let Client {
-                log: LogState { parts, control, .. },
-                ..
-            } = &mut self.client;
-            let part = parts.get(&p).ok_or(KvError::Missing)?;
-            let old = part.commit(v).ok_or(KvError::Corrupt)?;
-            let (om, nm) = (old.manifest.manifest(), vm.manifest());
-            if link.position != v
-                || link.prev != prev
-                || link.manifest != *vm.hash()
-                || link.log_time != old.link.log_time
-                || link.control != old.link.control
-                || *mapped != (v, *old.manifest.hash(), *vm.hash())
-                || (nm.location, nm.author, nm.seq, nm.epoch)
-                    != (om.location, om.author, om.seq, om.epoch)
-                || vm.signed().statement_hash() != old.manifest.signed().statement_hash()
-            {
-                return Err(KvError::Corrupt);
-            }
-            check_pages(node, &vm, control, &limits).await?;
-            prev = link.chain::<S>();
-            commits.push(Commit {
-                link,
-                manifest: Rc::new(vm),
-            });
-        }
-        let ka = self.client.log.control.rebuilder(&sa.rebuilder)?;
-        let kb = self.client.log.control.rebuilder(&sb.rebuilder)?;
-        let acc = AcceptedRoot::accept(manifest, [(&sa, ka), (&sb, kb)])?;
-        let part = self.part(&p)?;
-        let m = acc.manifest();
-        let old_root = part
-            .accepted
-            .last()
-            .map(|a| *a.hash())
-            .ok_or(KvError::Corrupt)?;
-        let positions: Vec<Version> = m.verdicts.iter().map(|(v, _)| *v).collect();
-        let want: Vec<Version> = commits.iter().map(|c| c.link.position).collect();
-        if m.location != part.location
-            || m.prev != S::Digest::ZERO
-            || m.start != Version::ZERO
-            || m.end != head
-            || m.chain != prev
-            || m.epoch != part.epoch_at(head)
-            || m.root.is_none()
-            || positions != want
-            || rec.roots != [(old_root, *acc.hash())]
-            || !m.pages.iter().all(|(_, h)| self.node.has_page(h))
-        {
-            return Err(KvError::Corrupt);
-        }
-        let acc = Rc::new(acc);
-        let by = [sa.rebuilder, sb.rebuilder];
-        self.node
-            .state
-            .apply_rekey(p, commits.clone(), Rc::clone(&acc), by)?;
-        self.client.log.apply_rekey(p, commits, acc, by)?;
-        self.client.caches.remove(&p);
-        // Pages opened under the old keys go with them.
-        self.client.opened.clear();
-        Ok(())
     }
 
     /// Destroys keys no partition needs: re-keyed keys from an
