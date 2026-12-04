@@ -454,3 +454,71 @@ fn damaged_messages_do_no_harm() {
         });
     }
 }
+
+/// Two clients with the same keys, each its own author, use the node at once.
+/// Each sees the other's
+/// commits, and a transaction that read what the other has since changed is
+/// refused.
+#[test]
+fn clients_share_a_node() {
+    run(6, |mut w| async move {
+        let mut a = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = a
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        let mut b = w.open().await.unwrap();
+        for i in 0..6u8 {
+            let (c, author) = if i % 2 == 0 {
+                (&mut a, &w.dave)
+            } else {
+                (&mut b, &w.bob)
+            };
+            let mut t = c.begin(p).unwrap();
+            t.put(&[i], &[i]);
+            c.commit(t, author).await.unwrap();
+        }
+        a.catch_up().await.unwrap();
+        for c in [&mut a, &mut b] {
+            for i in 0..6u8 {
+                let want = Some(Value::Bytes(vec![i]));
+                assert_eq!(c.get(p, &[i], None).await, Ok(want));
+            }
+        }
+
+        let mut slow = a.begin(p).unwrap();
+        a.txn_get(&mut slow, &[0]).await.unwrap();
+        let mut t = b.begin(p).unwrap();
+        t.put(&[0], b"new");
+        b.commit(t, &w.bob).await.unwrap();
+        slow.put(&[1], b"late");
+        let r = a.commit(slow, &w.dave).await;
+        assert_eq!(r.unwrap_err(), KvError::Conflict);
+
+        // Following the log is all it takes to go on.
+        a.catch_up().await.unwrap();
+        let mut again = a.begin(p).unwrap();
+        let got = a.txn_get(&mut again, &[0]).await;
+        assert_eq!(got, Ok(Some(Value::Bytes(b"new".to_vec()))));
+        again.put(&[1], b"late");
+        a.commit(again, &w.dave).await.unwrap();
+
+        // One rebuilds and re-keys while the other looks away.
+        let (x, y) = (
+            a.rebuild(p, &w.alice).await.unwrap(),
+            a.rebuild(p, &w.bob).await.unwrap(),
+        );
+        a.accept(p, x, y).await.unwrap();
+        let mut t = b.begin(p).unwrap();
+        t.put(&[2], b"after");
+        b.commit(t, &w.bob).await.unwrap();
+        a.catch_up().await.unwrap();
+        for c in [&mut a, &mut b] {
+            for (k, v) in [(0u8, &b"new"[..]), (1, b"late"), (2, b"after")] {
+                let want = Some(Value::Bytes(v.to_vec()));
+                assert_eq!(c.get(p, &[k], None).await, Ok(want));
+            }
+        }
+    });
+}
