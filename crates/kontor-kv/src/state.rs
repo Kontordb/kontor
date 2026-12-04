@@ -5,6 +5,7 @@
 //! hold the same state (spec doc 15 §9.1).
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use kontor_crypto::{CipherSuite, DigestBytes};
@@ -12,7 +13,7 @@ use kontor_page::entry::Limits;
 use kontor_page::header::Location;
 use kontor_page::log::{TxKind, VerifiedStatement};
 use kontor_page::manifest::{
-    AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, Verdict, VerifiedLogManifest,
+    AcceptedRoot, RebuildManifest, RebuildSignature, Verdict, VerifiedLogManifest,
 };
 use kontor_types::{AuthorId, ControlPos, PartitionId, Version};
 
@@ -118,10 +119,10 @@ impl<S: CipherSuite> LogState<S> {
     pub(crate) fn apply_commit(
         &mut self,
         p: PartitionId,
-        link: LogLink<S::Digest>,
-        manifest: VerifiedLogManifest<S>,
+        commit: Commit<S>,
         statement: &VerifiedStatement<S>,
     ) -> Result<(), KvError> {
+        let link = commit.link;
         let s = statement.statement();
         let part = self.part_mut(&p)?;
         if link.position != part.head().next()? || link.prev != part.chain_at(part.head()) {
@@ -136,7 +137,7 @@ impl<S: CipherSuite> LogState<S> {
                 status: ShredStatus::Pending,
             });
         }
-        part.commits.push(Commit { link, manifest });
+        part.commits.push(commit);
         Ok(())
     }
 
@@ -230,7 +231,7 @@ impl<S: CipherSuite> LogState<S> {
     pub(crate) fn apply_accept(
         &mut self,
         p: PartitionId,
-        acc: AcceptedRoot<S>,
+        acc: Rc<AcceptedRoot<S>>,
         rebuilders: [AuthorId; 2],
     ) -> Result<Version, KvError> {
         let part = self.part_mut(&p)?;
@@ -256,5 +257,26 @@ impl<S: CipherSuite> LogState<S> {
         let end = m.end;
         part.accepted.push(acc);
         Ok(end)
+    }
+
+    /// Replaces partition `p`'s log and tree with their re-keyed copies
+    /// (doc 14 §7), already verified against the old ones.
+    pub(crate) fn apply_rekey(
+        &mut self,
+        p: PartitionId,
+        commits: Vec<Commit<S>>,
+        acc: Rc<AcceptedRoot<S>>,
+        rebuilders: [AuthorId; 2],
+    ) -> Result<(), KvError> {
+        let part = self.part_mut(&p)?;
+        let head = part.head();
+        part.commits = commits;
+        part.resolver.split(&acc.manifest().lineage);
+        for r in rebuilders {
+            part.progress.insert(r, head);
+        }
+        part.accepted = alloc::vec![acc];
+        part.rekeys = part.rekeys.checked_add(1).ok_or(KvError::TooLarge)?;
+        Ok(())
     }
 }

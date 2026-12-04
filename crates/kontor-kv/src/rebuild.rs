@@ -19,7 +19,7 @@ use crate::KvError;
 use crate::engine::{Client, Engine, Row, ShredStatus, Signer, TxView, Value};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
-use crate::node::Node;
+use crate::node::{Acceptance, Node};
 use crate::replay::RecordContent;
 use crate::state::LogState;
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
@@ -125,7 +125,7 @@ where
         rebuilder: &Signer<S>,
     ) -> Result<Rebuilt<S>, KvError> {
         self.live()?;
-        self.node.state.control.rebuilder(&rebuilder.id())?;
+        self.client.log.control.rebuilder(&rebuilder.id())?;
         let part = self.part(&p)?;
         let head = part.head();
         let chain = part.chain_at(head);
@@ -168,18 +168,20 @@ where
                 .part(&p)?
                 .accepted
                 .get(i)
+                .map(Rc::as_ref)
                 .map(Some)
                 .ok_or(KvError::Corrupt),
         }
     }
 
     async fn open_base(&mut self, p: PartitionId, base: Option<usize>) -> Result<Tree<S>, KvError> {
-        let Node {
-            store,
-            state: LogState { parts, .. },
+        let Node { store, .. } = &mut self.node;
+        let Client {
+            keys,
+            opened,
+            log: LogState { parts, .. },
             ..
-        } = &mut self.node;
-        let Client { keys, opened, .. } = &mut self.client;
+        } = &mut self.client;
         let mut src = Pages { store, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         match base {
@@ -589,13 +591,20 @@ where
         a: Rebuilt<S>,
         b: Rebuilt<S>,
     ) -> Result<(), KvError> {
-        let end = Box::pin(self.node.accept(p, a, b)).await?;
-        self.client.cache(p).verdicts.retain(|v, _| *v > end);
-        Ok(())
+        let accepted = Box::pin(self.node.accept(p, a, b)).await?;
+        self.follow_accept(accepted)
     }
 
     pub(crate) fn replay_accept(&mut self, payload: &[u8]) -> Result<(), KvError> {
-        let (p, end) = self.node.replay_accept(payload)?;
+        let accepted = self.node.replay_accept(payload)?;
+        self.follow_accept(accepted)
+    }
+
+    /// The client's side of an accepted rebuild: verdicts it records are no
+    /// longer pending.
+    fn follow_accept(&mut self, a: Acceptance<S>) -> Result<(), KvError> {
+        let p = a.partition;
+        let end = self.client.log.apply_accept(p, a.root, a.by)?;
         self.client.cache(p).verdicts.retain(|v, _| *v > end);
         Ok(())
     }
@@ -660,8 +669,8 @@ where
         p: PartitionId,
     ) -> Result<usize, KvError> {
         self.live()?;
-        let targets = &self.client.subjects(p).targets;
-        let part = self.node.state.part(&p)?;
+        let subjects = self.client.subjects.get(&p);
+        let part = self.client.log.part(&p)?;
         let accepted_end = part
             .accepted
             .last()
@@ -674,15 +683,18 @@ where
                 part.progress
                     .iter()
                     .filter(|(id, _)| {
-                        self.node
-                            .state
+                        self.client
+                            .log
                             .control
                             .principal(id)
                             .is_some_and(|x| x.revoked.is_none())
                     })
                     .all(|(_, v)| *v >= s.position)
             })
-            .filter_map(|s| targets.get(&s.position).map(|t| (s.position, *t)))
+            .filter_map(|s| {
+                let t = subjects?.targets.get(&s.position)?;
+                Some((s.position, *t))
+            })
             .collect();
         for (position, t) in &ready {
             let label = LeafLabel::Subject(p, t.tag, t.generation);
@@ -693,7 +705,7 @@ where
                 self.client.opened.clear();
             }
             let t = self.log_time();
-            let entry = self.node.state.control.sign(
+            let entry = self.client.log.control.sign(
                 crate::control::Body::ShredComplete {
                     partition: p,
                     position: *position,

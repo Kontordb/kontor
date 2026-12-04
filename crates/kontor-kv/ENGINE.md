@@ -11,12 +11,18 @@ The engine writes to one or more mirrored `BlockStore`s. Every write goes
 to every mirror, and reads try each mirror in turn.
 
 Since M1 W1 (spec doc 15 §9) the engine is split internally into a
-`Node`, the storage node's state (the mirrors, the control log, each
-partition's log, resolver and accepted roots, log time), and a `Client`,
-which holds the keys and everything plaintext: key custody and the key
-tree, sequence numbers, the offline queue, and the caches below. Tree
-pages are read through `tree::Pages`, which fetches from the node's store
-and keeps opened pages in the client's cache.
+`Node`, the storage node (the mirrors, log time, and the ordering and
+acceptance checks), and a `Client`, which holds the keys and everything
+plaintext: key custody and the key tree, sequence numbers, the offline
+queue, what shreds retired, and the caches below. Each holds its own
+`LogState`: the control log and each partition's log, resolver, accepted
+roots and shreds. It is a function of the verified entries applied, so
+the client applies every entry the node appends and reads only its own
+copy. An entry that does not extend the log the client has followed is
+refused. Manifests and accepted roots are shared between the two copies
+while both run in one process. The client still reaches the node's page
+and frame storage directly (tree pages through `tree::Pages`), and its
+key tree is still stored on the node's mirrors.
 
 - **Pages** are content-addressed by their page hash (doc 10). A read
   checks the hash. A copy that fails the check, or cannot be found, is

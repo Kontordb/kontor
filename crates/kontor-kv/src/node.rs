@@ -2,21 +2,23 @@
 //! checks that need no keys. In M1 W1 it runs in the same process as the
 //! client; W2 puts a network between them.
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, WallClock};
 use kontor_crypto::CipherSuite;
 use kontor_page::entry::Limits;
 use kontor_page::log::VerifiedStatement;
-use kontor_page::manifest::{LogLink, RebuildManifest, RebuildSignature, VerifiedLogManifest};
+use kontor_page::manifest::VerifiedLogManifest;
+use kontor_page::manifest::{AcceptedRoot, LogLink, RebuildManifest, RebuildSignature};
 use kontor_page::page::RawPage;
 use kontor_page::txn::BuiltTx;
-use kontor_types::{LogTime, PageIndex, PageSize, PartitionId, Version};
+use kontor_types::{AuthorId, LogTime, PageIndex, PageSize, PartitionId};
 
 use crate::KvError;
 use crate::codec::{Reader, Writer};
 use crate::control::{Control, Entry as ControlEntry};
-use crate::engine::{Ack, CommitFrame, F_ACCEPT, F_COMMIT, F_CONTROL, trimmed};
+use crate::engine::{Commit, CommitFrame, F_ACCEPT, F_COMMIT, F_CONTROL, trimmed};
 use crate::rebuild::Rebuilt;
 use crate::replay::Checked;
 use crate::state::LogState;
@@ -24,6 +26,13 @@ use crate::store::Store;
 
 /// Clocks may disagree by this much before it is counted (D-131).
 const CLOCK_BOUND_MS: u64 = 5_000;
+
+/// A rebuild the node accepted, and the two members who made it.
+pub(crate) struct Acceptance<S: CipherSuite> {
+    pub(crate) partition: PartitionId,
+    pub(crate) root: Rc<AcceptedRoot<S>>,
+    pub(crate) by: [AuthorId; 2],
+}
 
 /// The storage node: the mirrors, the state of the logs on them, and log
 /// time.
@@ -103,12 +112,12 @@ where
     }
 
     /// Orders a built transaction: the checks a storage node makes, then
-    /// the durable append. Returns the acknowledgement and the verified
-    /// statement, for the client's cache.
+    /// the durable append. Returns what it appended, for the client to
+    /// follow.
     pub(crate) async fn order(
         &mut self,
         built: BuiltTx<S>,
-    ) -> Result<(Ack<S::Digest>, VerifiedStatement<S>), KvError> {
+    ) -> Result<(PartitionId, Commit<S>, VerifiedStatement<S>), KvError> {
         self.live()?;
         let submitter = built.manifest.submitter();
         let key = self.state.control.writer(&submitter)?;
@@ -161,17 +170,13 @@ where
         }
         .await;
         self.poison(r)?;
+        let commit = Commit {
+            link,
+            manifest: Rc::new(manifest),
+        };
         self.state
-            .apply_commit(p, link, manifest, &checked.statement)?;
-        let chain = self.state.part(&p)?.chain_at(position);
-        Ok((
-            Ack {
-                partition: p,
-                position,
-                chain,
-            },
-            checked.statement,
-        ))
+            .apply_commit(p, commit.clone(), &checked.statement)?;
+        Ok((p, commit, checked.statement))
     }
 
     /// Appends a control entry durably, then applies it.
@@ -183,13 +188,13 @@ where
 
     /// Checks two rebuilds of the same range by different members and
     /// accepts the manifest if they are identical (D-116).
-    /// Returns the end of the accepted range.
+    /// Returns what it accepted, for the client to follow.
     pub(crate) async fn accept(
         &mut self,
         p: PartitionId,
         a: Rebuilt<S>,
         b: Rebuilt<S>,
-    ) -> Result<Version, KvError> {
+    ) -> Result<Acceptance<S>, KvError> {
         self.live()?;
         if a.manifest != b.manifest {
             return Err(KvError::Mismatch);
@@ -217,16 +222,18 @@ where
         }
         .await;
         self.poison(r)?;
-        self.state
-            .apply_accept(p, accepted, [a.signature.rebuilder, b.signature.rebuilder])
+        let accepted = Rc::new(accepted);
+        let by = [a.signature.rebuilder, b.signature.rebuilder];
+        self.state.apply_accept(p, Rc::clone(&accepted), by)?;
+        Ok(Acceptance {
+            partition: p,
+            root: accepted,
+            by,
+        })
     }
 
-    /// Replays an accept frame; returns the partition and the end of the
-    /// accepted range.
-    pub(crate) fn replay_accept(
-        &mut self,
-        payload: &[u8],
-    ) -> Result<(PartitionId, Version), KvError> {
+    /// Replays an accept frame; returns what it accepted, and from whom.
+    pub(crate) fn replay_accept(&mut self, payload: &[u8]) -> Result<Acceptance<S>, KvError> {
         let mut r = Reader::new(payload);
         let p = PartitionId::from_bytes(r.array()?);
         let manifest = RebuildManifest::decode(r.bytes32()?)?;
@@ -236,11 +243,14 @@ where
         if !manifest.pages.iter().all(|(_, h)| self.store.has_page(h)) {
             return Err(KvError::DataLoss);
         }
-        let acc = self.state.verify_accept(p, manifest, &a, &b)?;
-        let end = self
-            .state
-            .apply_accept(p, acc, [a.rebuilder, b.rebuilder])?;
-        Ok((p, end))
+        let acc = Rc::new(self.state.verify_accept(p, manifest, &a, &b)?);
+        let by = [a.rebuilder, b.rebuilder];
+        self.state.apply_accept(p, Rc::clone(&acc), by)?;
+        Ok(Acceptance {
+            partition: p,
+            root: acc,
+            by,
+        })
     }
 }
 

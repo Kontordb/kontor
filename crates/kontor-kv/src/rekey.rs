@@ -56,7 +56,7 @@ where
         admins: &[&Signer<S>],
     ) -> Result<(), KvError> {
         self.live()?;
-        self.node.state.control.writer(&rekeyer.id())?;
+        self.client.log.control.writer(&rekeyer.id())?;
         let [r1, r2] = rebuilders;
         // Every verdict must be recorded, so the rebuild from scratch can
         // trust them (D-195).
@@ -95,12 +95,13 @@ where
             .collect();
         let base = part.accepted.len().checked_sub(1);
         let old_leaves = {
-            let Node {
-                store,
-                state: LogState { parts, .. },
+            let Node { store, .. } = &mut self.node;
+            let Client {
+                keys,
+                opened,
+                log: LogState { parts, .. },
                 ..
-            } = &mut self.node;
-            let Client { keys, opened, .. } = &mut self.client;
+            } = &mut self.client;
             let mut src = Pages { store, opened };
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let k = Keys::new(keys);
@@ -128,11 +129,11 @@ where
             v = v.next()?;
             let view = self.view(p, v).await?;
             let (checked, old_link, old_hash, m_epoch, prior) = {
-                let Node {
-                    store,
-                    state: LogState { parts, control, .. },
+                let Node { store, .. } = &mut self.node;
+                let Client {
+                    log: LogState { parts, control, .. },
                     ..
-                } = &mut self.node;
+                } = &mut self.client;
                 let part = parts.get(&p).ok_or(KvError::Missing)?;
                 let c = part.commit(v).ok_or(KvError::Corrupt)?;
                 old_pages.extend(c.manifest.manifest().pages.iter().copied());
@@ -234,8 +235,8 @@ where
             signed.sign(admin.id(), admin.key(), &mut self.client.entropy)?;
         }
         signed.verify(
-            &self.node.state.control.admins(),
-            usize::from(self.node.state.control.threshold()),
+            &self.client.log.control.admins(),
+            usize::from(self.client.log.control.threshold()),
         )?;
 
         // Durable: new pages and rewrite frames.
@@ -344,8 +345,8 @@ where
         let sb = RebuildSignature::<S>::decode(r.bytes32()?)?;
         r.finish()?;
         signed.verify(
-            &self.node.state.control.admins(),
-            usize::from(self.node.state.control.threshold()),
+            &self.client.log.control.admins(),
+            usize::from(self.client.log.control.threshold()),
         )?;
         let rec = &signed.recert;
         let mut rewrites: BTreeMap<Version, (LogLink<S::Digest>, Vec<u8>)> = BTreeMap::new();
@@ -372,13 +373,13 @@ where
         let mut commits = Vec::with_capacity(rewrites.len());
         for ((v, (link, m)), mapped) in rewrites.into_iter().zip(&rec.log) {
             let signed_m = SignedLogManifest::<S>::decode(&m)?;
-            let key = self.node.state.control.writer(&signed_m.submitter())?;
+            let key = self.client.log.control.writer(&signed_m.submitter())?;
             let vm = signed_m.verify(key)?;
-            let Node {
-                store,
-                state: LogState { parts, control, .. },
+            let Node { store, .. } = &mut self.node;
+            let Client {
+                log: LogState { parts, control, .. },
                 ..
-            } = &mut self.node;
+            } = &mut self.client;
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let old = part.commit(v).ok_or(KvError::Corrupt)?;
             let (om, nm) = (old.manifest.manifest(), vm.manifest());
@@ -396,10 +397,13 @@ where
             }
             check_pages(store, &vm, control, &limits).await?;
             prev = link.chain::<S>();
-            commits.push(Commit { link, manifest: vm });
+            commits.push(Commit {
+                link,
+                manifest: Rc::new(vm),
+            });
         }
-        let ka = self.node.state.control.rebuilder(&sa.rebuilder)?;
-        let kb = self.node.state.control.rebuilder(&sb.rebuilder)?;
+        let ka = self.client.log.control.rebuilder(&sa.rebuilder)?;
+        let kb = self.client.log.control.rebuilder(&sb.rebuilder)?;
         let acc = AcceptedRoot::accept(manifest, [(&sa, ka), (&sb, kb)])?;
         let part = self.part(&p)?;
         let m = acc.manifest();
@@ -423,13 +427,12 @@ where
         {
             return Err(KvError::Corrupt);
         }
-        let part = self.part_mut(&p)?;
-        part.commits = commits;
-        part.resolver.split(&acc.manifest().lineage);
-        part.progress.insert(sa.rebuilder, head);
-        part.progress.insert(sb.rebuilder, head);
-        part.accepted = alloc::vec![acc];
-        part.rekeys = part.rekeys.checked_add(1).ok_or(KvError::TooLarge)?;
+        let acc = Rc::new(acc);
+        let by = [sa.rebuilder, sb.rebuilder];
+        self.node
+            .state
+            .apply_rekey(p, commits.clone(), Rc::clone(&acc), by)?;
+        self.client.log.apply_rekey(p, commits, acc, by)?;
         self.client.caches.remove(&p);
         // Pages opened under the old keys go with them.
         self.client.opened.clear();
@@ -440,7 +443,7 @@ where
     /// uncommitted or superseded re-key, and epoch keys replaced by a
     /// committed one.
     pub(crate) async fn clean_keys(&mut self) -> Result<(), KvError> {
-        let rekeys = |p: &PartitionId| self.node.state.parts.get(p).map_or(0, |x| x.rekeys);
+        let rekeys = |p: &PartitionId| self.client.log.parts.get(p).map_or(0, |x| x.rekeys);
         let mut doomed = Vec::new();
         for (l, _) in self.client.keys.iter() {
             match l {
