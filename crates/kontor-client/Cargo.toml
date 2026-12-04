@@ -17,6 +17,7 @@ kontor-page = { path = "../kontor-page" }
 kontor-query = { path = "../kontor-query" }
 kontor-types = { path = "../kontor-types" }
 kontor-witness = { path = "../kontor-witness" }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true

@@ -4,17 +4,19 @@
 //! path to the root, so wrapped copies of the old tree in history or
 //! backups become undecryptable once the old root is gone.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use kontor_caps::{Entropy, Share};
+use kontor_caps::{Entropy, SecretStore, Share};
 use kontor_crypto::{
-    BlindingKey, CipherSuite, EntryKey, EpochKey, StructureKey, SubjectSecret, WrapKey, Wrappable,
-    siv,
+    BlindingKey, CipherSuite, EntryKey, EpochKey, Secret32, StructureKey, SubjectSecret, WrapKey,
+    Wrappable, siv,
 };
 use kontor_types::{Epoch, PartitionId};
+use zeroize::Zeroizing;
 
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
@@ -98,20 +100,39 @@ pub enum LeafKey<S: CipherSuite> {
     Subject(SubjectSecret<S>),
 }
 
-/// Roots of the key-deletion tree by version: device memory, which
-/// survives a restart but is never written to storage (D-118). Old roots
-/// are dropped as soon as the newer tree is durable.
+/// Roots of the key-deletion tree by version. They are never in the client's
+/// block storage (D-118), only in memory and in the device's
+/// [`SecretStore`]. Old roots are dropped as soon as the newer tree is durable.
 pub struct Custody<S: CipherSuite> {
-    roots: Rc<Cell<Option<Roots<S>>>>,
+    held: Rc<Cell<Option<Held<S>>>>,
 }
 
-/// Roots by key-tree version.
-type Roots<S> = BTreeMap<u64, WrapKey<S>>;
+struct Held<S: CipherSuite> {
+    roots: BTreeMap<u64, WrapKey<S>>,
+    store: Option<Box<dyn SecretStore>>,
+}
+
+impl<S: CipherSuite> Held<S> {
+    fn save(&mut self) -> Result<(), KvError> {
+        let Some(store) = &mut self.store else {
+            return Ok(());
+        };
+        let mut bytes = Zeroizing::new(Vec::with_capacity(self.roots.len().saturating_mul(ROOT)));
+        for (v, root) in &self.roots {
+            bytes.extend_from_slice(&v.to_be_bytes());
+            bytes.extend_from_slice(root.reveal().as_slice());
+        }
+        store.replace(&bytes).map_err(KvError::Io)
+    }
+}
+
+/// Length of a stored root: its version and the key.
+const ROOT: usize = 40;
 
 impl<S: CipherSuite> Share for Custody<S> {
     fn share(&self) -> Self {
         Self {
-            roots: Rc::clone(&self.roots),
+            held: Rc::clone(&self.held),
         }
     }
 }
@@ -123,33 +144,62 @@ impl<S: CipherSuite> Default for Custody<S> {
 }
 
 impl<S: CipherSuite> Custody<S> {
-    /// Empty custody, for a new domain.
-    pub fn new() -> Self {
+    fn with_roots(roots: BTreeMap<u64, WrapKey<S>>, store: Option<Box<dyn SecretStore>>) -> Self {
         Self {
-            roots: Rc::new(Cell::new(Some(BTreeMap::new()))),
+            held: Rc::new(Cell::new(Some(Held { roots, store }))),
         }
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut BTreeMap<u64, WrapKey<S>>) -> R) -> Option<R> {
-        let mut m = self.roots.take()?;
+    /// Custody that ends with the program. The keys are lost then.
+    pub fn new() -> Self {
+        Self::with_roots(BTreeMap::new(), None)
+    }
+
+    /// Custody that continues from what `store` holds.
+    pub fn stored(mut store: Box<dyn SecretStore>) -> Result<Self, KvError> {
+        let bytes = Zeroizing::new(store.load().map_err(KvError::Io)?);
+        let mut r = Reader::new(&bytes);
+        let mut roots = BTreeMap::new();
+        while r.remaining() > 0 {
+            let version = u64::from_be_bytes(r.array()?);
+            let root = WrapKey::from_secret(Secret32::from_bytes(r.array()?));
+            roots.insert(version, root);
+        }
+        Ok(Self::with_roots(roots, Some(store)))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Held<S>) -> R) -> Option<R> {
+        let mut m = self.held.take()?;
         let out = f(&mut m);
-        self.roots.set(Some(m));
+        self.held.set(Some(m));
         Some(out)
     }
 
     /// Versions held.
     pub fn versions(&self) -> Vec<u64> {
-        self.with(|m| m.keys().copied().collect())
+        self.with(|m| m.roots.keys().copied().collect())
             .unwrap_or_default()
     }
 
-    pub(crate) fn insert(&self, version: u64, root: WrapKey<S>) {
-        self.with(|m| m.insert(version, root));
+    fn insert(&self, version: u64, root: WrapKey<S>) -> Result<(), KvError> {
+        self.with(|m| {
+            m.roots.insert(version, root);
+            m.save()
+        })
+        .unwrap_or(Err(KvError::KeyCustody))
     }
 
     /// Keeps only `version`, destroying older roots.
-    pub(crate) fn keep_only(&self, version: u64) {
-        self.with(|m| m.retain(|v, _| *v == version));
+    pub(crate) fn keep_only(&self, version: u64) -> Result<(), KvError> {
+        self.with(|m| {
+            let before = m.roots.len();
+            m.roots.retain(|v, _| *v == version);
+            if m.roots.len() == before {
+                return Ok(());
+            }
+            m.save()
+        })
+        .unwrap_or(Err(KvError::KeyCustody))
     }
 
     /// A copy of the root for `version`. Custody keeps its own: recovery can
@@ -163,7 +213,7 @@ impl<S: CipherSuite> Custody<S> {
         // Keys are never cloned: wrap and unwrap under a throwaway key.
         let t = WrapKey::<S>::generate(entropy)?;
         let wrapped = self
-            .with(|m| m.get(&version).map(|root| t.wrap(b"custody", root)))
+            .with(|m| m.roots.get(&version).map(|root| t.wrap(b"custody", root)))
             .flatten()
             .transpose()?;
         Ok(match wrapped {
@@ -332,8 +382,7 @@ impl<S: CipherSuite> KeyTree<S> {
         // throwaway key, since keys are never cloned.
         let t = WrapKey::<S>::generate(entropy)?;
         let w = t.wrap(b"custody", &self.root)?;
-        custody.insert(self.version, t.unwrap(b"custody", &w)?);
-        Ok(())
+        custody.insert(self.version, t.unwrap(b"custody", &w)?)
     }
 
     /// The leaf with this label.

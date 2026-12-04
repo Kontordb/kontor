@@ -18,6 +18,9 @@ this crate or a pinned primitive changes, and before each external review
 | Hybrid signature verification | none (public keys and signatures) | Not secret-dependent. Both components are always evaluated before the result is combined |
 | Signing | signing keys, hedging randomness | Delegated to the primitives below |
 | KEM decapsulation | decapsulation key | Delegated; implicit rejection means no secret-dependent error path in Kontor code |
+| Splitting and combining recovery keys (`WrapKey::split`, `combine`) | key, shares | GF(256) multiplication by shifts and masks; which shares take part is public |
+| Recovery codes (`HolderKey::generate`, `from_code`) | the secret behind the code | Each digit is compared with all 32 by `subtle`. Whether a code is valid is public, and so is where it has dashes |
+| `WrapKey::reveal` | a key-tree root | Copies it, for the device's secure storage only |
 
 Kontor code never indexes a table by a secret value, never branches on a
 secret byte, and never returns early from a comparison of secrets.

@@ -665,6 +665,7 @@ dependencies = [
  "kontor-query",
  "kontor-types",
  "kontor-witness",
+ "zeroize",
 ]
 
 [[package]]

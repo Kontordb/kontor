@@ -32,7 +32,9 @@ use alloc::rc::Rc;
 use core::cell::RefCell;
 use core::ops::{Deref, DerefMut};
 
-use kontor_caps::{BlockReader, BlockStore, IoError, PageBuf, PeerIdentity, SegmentPos, Synced};
+use kontor_caps::{
+    BlockReader, BlockStore, IoError, PageBuf, PeerIdentity, SecretStore, SegmentPos, Synced,
+};
 
 use kontor_caps::Share as _;
 use kontor_client::{Client, Opening};
@@ -74,7 +76,7 @@ impl Kv for Local {
 
     async fn create(ctx: &mut Ctx) -> Result<Self, KvError> {
         let (stores, clocks, e) = (ctx.stores(), ctx.clocks(), ctx.fork_entropy());
-        let (custody, s) = (ctx.custody.share(), &ctx.signers);
+        let (custody, s) = (ctx.vault.custody()?, &ctx.signers);
         let admins = [&s[0], &s[1], &s[2]];
         Self::create(stores, SIZE, clocks, e, custody, DOMAIN, &admins, 2).await
     }
@@ -84,7 +86,7 @@ impl Kv for Local {
         newer: Option<&Checkpoint<[u8; 32]>>,
     ) -> Result<(Self, Recovery), KvError> {
         let e = ctx.fork_entropy();
-        let custody = ctx.custody.share();
+        let custody = ctx.vault.custody()?;
         Self::open(ctx.stores(), SIZE, ctx.clocks(), e, custody, newer).await
     }
 }
@@ -129,7 +131,7 @@ impl Kv for Networked {
         let node = Node::new(Store::new(stores.node, SIZE)?, ctx.clocks());
         let link = ctx.link.share();
         let remote = Remote::connect(Wire { node, link }).await?;
-        let (e, custody, s) = (ctx.fork_entropy(), ctx.custody.share(), &ctx.signers);
+        let (e, custody, s) = (ctx.fork_entropy(), ctx.vault.custody()?, &ctx.signers);
         let admins = [&s[0], &s[1], &s[2]];
         let c = Client::create(remote, stores.client, e, custody, DOMAIN, &admins, 2);
         Ok(Self(c.await?))
@@ -144,7 +146,7 @@ impl Kv for Networked {
         let (node, found) = Node::open(store, ctx.clocks()).await?;
         let link = ctx.link.share();
         let remote = Remote::connect(Wire { node, link }).await?;
-        let (e, custody) = (ctx.fork_entropy(), ctx.custody.share());
+        let (e, custody) = (ctx.fork_entropy(), ctx.vault.custody()?);
         let mut o = Opening::new(remote, stores.client, e, custody).await?;
         o.catch_up().await?;
         o.check(newer)?;
@@ -221,7 +223,7 @@ struct Ctx {
     disks: Vec<SimDisk>,
     clocks: Vec<SimWallClock>,
     entropy: SimEntropy,
-    custody: Custody<S>,
+    vault: Vault,
     rng: SimRng,
     signers: Vec<Signer<S>>,
     crashes: u32,
@@ -235,6 +237,37 @@ struct Ctx {
     /// Fault counts when both mirrors were last whole: after the last
     /// successful open, whose scrub restored every copy it relies on.
     whole: Vec<usize>,
+}
+
+/// The client's secure storage. A write can fail, before or after it happened.
+struct Vault(Rc<RefCell<(Vec<u8>, SimRng)>>);
+
+impl Vault {
+    fn new(seed: u64) -> Self {
+        // Its own stream: the other faults of a seed stay as they are.
+        let rng = SimRng::from_seed(seed ^ 0x5ec2_e75e_c2e7);
+        Self(Rc::new(RefCell::new((Vec::new(), rng))))
+    }
+
+    /// What a client that starts has left.
+    fn custody(&self) -> Result<Custody<S>, KvError> {
+        Custody::stored(Box::new(Self(Rc::clone(&self.0))))
+    }
+}
+
+impl SecretStore for Vault {
+    fn load(&mut self) -> Result<Vec<u8>, IoError> {
+        Ok(self.0.borrow().0.clone())
+    }
+
+    fn replace(&mut self, secrets: &[u8]) -> Result<(), IoError> {
+        let mut v = self.0.borrow_mut();
+        let fails = v.1.chance(FAULTS.io_error);
+        if !fails || v.1.below(2) == 0 {
+            v.0 = secrets.to_vec();
+        }
+        if fails { Err(IoError::Device) } else { Ok(()) }
+    }
 }
 
 /// Ends a seed whose recovery fell short after damage to both mirrors:
@@ -658,7 +691,7 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 for d in &mut ctx.disks {
                     *d = SimDisk::new(SIZE, 64, FAULTS, ctx.rng.fork());
                 }
-                ctx.custody = Custody::new();
+                ctx.vault.0.borrow_mut().0.clear();
             }
             Err(e) => return Err(format!("setup: {e:?}")),
         }
@@ -993,7 +1026,7 @@ fn run_seeds<K: Kv + 'static>(
             disks,
             clocks,
             entropy: e,
-            custody: Custody::new(),
+            vault: Vault::new(sim.seed()),
             rng,
             signers,
             crashes: 0,

@@ -17,12 +17,12 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use kontor_caps::{PeerIdentity, Share as _};
+use kontor_caps::PeerIdentity;
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Opening, Signer, Value};
 use kontor_crypto::{HolderKey, V1Aes, sig};
 use kontor_exec::{Executor, Fifo};
-use kontor_host_std::{FileBlockStore, OsEntropy, TlsDialer, TransportKey};
+use kontor_host_std::{FileBlockStore, FileSecrets, OsEntropy, TlsDialer, TransportKey};
 use kontor_log::KvError;
 use kontor_log::control::{Mode, Role};
 use kontor_log::log::NodeApi as _;
@@ -120,12 +120,16 @@ fn a_client_outlives_its_node() {
             let home = || vec![FileBlockStore::open(&dir.join("client"), SIZE, 64).unwrap()];
             let mut e = OsEntropy::open().unwrap();
             let [alice, bob] = [0; 2].map(|_| Signer::new(sig::generate::<S, _>(&mut e).unwrap()));
-            let custody = Custody::new();
+            // Nothing but files outlasts the client.
+            let custody = || {
+                let file = FileSecrets::new(dir.join("client.roots"));
+                Custody::stored(Box::new(file)).unwrap()
+            };
             let mut c = Client::create(
                 connect().await.unwrap(),
                 home(),
                 e,
-                custody.share(),
+                custody(),
                 DomainId::from_bytes([1; 16]),
                 &[&alice],
                 1,
@@ -169,7 +173,7 @@ fn a_client_outlives_its_node() {
             drop(c);
 
             let e = OsEntropy::open().unwrap();
-            let mut o = Opening::new(connect().await.unwrap(), home(), e, custody)
+            let mut o = Opening::new(connect().await.unwrap(), home(), e, custody())
                 .await
                 .unwrap();
             o.catch_up().await.unwrap();

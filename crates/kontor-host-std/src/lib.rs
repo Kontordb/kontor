@@ -7,6 +7,7 @@
 //!
 //! - [`FileBlockStore`]: append-only pages in segment files in one
 //!   directory, made durable by `fsync`.
+//! - [`FileSecrets`]: a device's root keys, in a file only its user can read.
 //! - [`OsEntropy`]: the operating system's random source.
 //! - [`TlsDialer`] and [`TlsServer`]: links to other machines.
 //! - [`SystemWallClock`] and [`SystemMonotonicClock`]: the system clocks.
@@ -18,9 +19,11 @@ extern crate alloc;
 mod clock;
 mod entropy;
 mod file_store;
+mod secrets;
 mod tls;
 
 pub use clock::{SystemMonotonicClock, SystemWallClock};
 pub use entropy::OsEntropy;
 pub use file_store::FileBlockStore;
+pub use secrets::FileSecrets;
 pub use tls::{Request, TlsDialer, TlsLink, TlsServer, TransportKey};

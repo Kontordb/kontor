@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 use core::marker::PhantomData;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use kontor_caps::Entropy;
 use kontor_types::{Epoch, PartitionId, Version};
@@ -276,6 +276,12 @@ wrappable!(
 impl<S: CipherSuite> WrapKey<S> {
     pub(crate) const fn secret(&self) -> &Secret32 {
         &self.secret
+    }
+
+    /// The key itself, for a device's own secure storage and nothing else
+    /// (D-118).
+    pub fn reveal(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(*self.secret.expose())
     }
 
     /// The key both sides of a key encapsulation derive, bound to its

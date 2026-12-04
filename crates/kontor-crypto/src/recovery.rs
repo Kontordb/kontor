@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use kontor_caps::Entropy;
+use subtle::{ConditionallySelectable as _, ConstantTimeEq as _};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::kem::{self, DecapsKey, EncapsKey};
@@ -148,10 +149,11 @@ impl<S: CipherSuite> HolderKey<S> {
             .ok_or(CryptoError::Malformed)?;
         let s = Secret32::from_bytes(*secret);
         secret.zeroize();
-        if *sum != check::<S>(&s) {
-            return Err(CryptoError::Malformed);
+        if bool::from(sum.ct_eq(&check::<S>(&s))) {
+            Ok(Self::new(&s))
+        } else {
+            Err(CryptoError::Malformed)
         }
-        Ok(Self::new(&s))
     }
 }
 
@@ -160,6 +162,28 @@ impl<S: CipherSuite> HolderKey<S> {
 fn check<S: CipherSuite>(secret: &Secret32) -> [u8; 3] {
     let h = S::prf(IN, secret.expose(), Label::HolderCheck, &[]);
     [h[0], h[1], h[2]]
+}
+
+/// The digit for `v`. Looks at all of them: which one is secret.
+fn digit(v: u8) -> u8 {
+    let mut out = 0;
+    for (i, d) in (0..).zip(DIGITS) {
+        out.conditional_assign(d, v.ct_eq(&i));
+    }
+    out
+}
+
+/// What a typed digit stands for, likewise.
+fn value(c: u8) -> Option<u8> {
+    let mut c = c.to_ascii_uppercase();
+    for (typed, meant) in [(b'O', b'0'), (b'I', b'1'), (b'L', b'1')] {
+        c.conditional_assign(&meant, c.ct_eq(&typed));
+    }
+    let mut out = u8::MAX;
+    for (i, d) in (0..).zip(DIGITS) {
+        out.conditional_assign(&i, c.ct_eq(d));
+    }
+    (out != u8::MAX).then_some(out)
 }
 
 fn write_code(bytes: &[u8]) -> Zeroizing<String> {
@@ -175,8 +199,8 @@ fn write_code(bytes: &[u8]) -> Zeroizing<String> {
                 out.push('-');
             }
             n = n.saturating_add(1);
-            let d = usize::try_from(v >> i.saturating_mul(5) & 31).unwrap_or(0);
-            out.push(char::from(DIGITS.get(d).copied().unwrap_or(b'0')));
+            let d = u8::try_from(v >> i.saturating_mul(5) & 31).unwrap_or(0);
+            out.push(char::from(digit(d)));
         }
     }
     out
@@ -185,13 +209,7 @@ fn write_code(bytes: &[u8]) -> Zeroizing<String> {
 fn read_code(code: &str) -> Option<Vec<u8>> {
     let mut digits = Zeroizing::new(Vec::with_capacity(56));
     for c in code.chars().filter(|c| !matches!(c, '-' | ' ' | '\n')) {
-        let c = match c.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            c => c,
-        };
-        let d = DIGITS.iter().position(|x| char::from(*x) == c)?;
-        digits.push(u8::try_from(d).ok()?);
+        digits.push(value(u8::try_from(c).ok()?)?);
     }
     if digits.len() != 56 {
         return None;

@@ -409,9 +409,9 @@ where
                 .keys
                 .set_vault(secrets, &mut self.local.entropy)?;
         }
-        self.local
-            .keys
-            .deposit(&self.local.custody, &mut self.local.entropy)?;
+        let l = &mut self.local;
+        let r = l.keys.deposit(&l.custody, &mut l.entropy);
+        self.poison(r)?;
         let snap = self.local.keys.snapshot()?;
         let cp = self.checkpoint().encode()?;
         let r = async {
@@ -421,8 +421,8 @@ where
         }
         .await;
         self.poison(r)?;
-        self.local.custody.keep_only(self.local.keys.version());
-        Ok(())
+        let r = self.local.custody.keep_only(self.local.keys.version());
+        self.poison(r)
     }
 
     pub(crate) async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<(), KvError> {
@@ -1752,7 +1752,8 @@ where
     pub async fn finish(self) -> Result<Client<S, N, B, E>, KvError> {
         let mut e = self.client;
         // Only now is it certain which tree is in use: older roots go.
-        e.local.custody.keep_only(e.local.keys.version());
+        let r = e.local.custody.keep_only(e.local.keys.version());
+        e.poison(r)?;
         if let Some((first, last)) = self.unusable {
             let r = e.local.home.void(first, last).await;
             e.poison(r)?;
