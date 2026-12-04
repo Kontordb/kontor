@@ -291,6 +291,8 @@ pub struct Schema {
     pub sealed: Vec<String>,
     /// The column that names the data subject, whose rows can be erased (D-18).
     pub subject: Option<String>,
+    /// Days that its history is kept, if not forever (D-82).
+    pub retention: Option<u32>,
 }
 
 /// A rule about rows that keys do not enforce (D-79).
@@ -619,6 +621,7 @@ impl Ir for Column {
 
 impl Ir for Schema {
     fn node(&self) -> Node {
+        let retention = self.retention.map(|n| Node::Int(n.into()));
         let parts = [
             self.table.node(),
             list(nodes(&self.columns)),
@@ -627,11 +630,13 @@ impl Ir for Schema {
             call("sealed", nodes(&self.sealed)),
             call("subject", self.subject.iter().map(Ir::node)),
         ];
-        call("create-table", parts)
+        let retention = retention.map(|n| call("retention", [n]));
+        call("create-table", parts.into_iter().chain(retention))
     }
 
     fn read(n: &Node) -> Result<Self, IrError> {
-        let ("create-table", [table, columns, key, checks, sealed, subject]) = head(n)? else {
+        let ("create-table", [table, columns, key, checks, sealed, subject, rest @ ..]) = head(n)?
+        else {
             return Err(IrError::Shape);
         };
         let part = |name: &str, n| match head(n)? {
@@ -647,6 +652,16 @@ impl Ir for Schema {
             subject: match part("subject", subject)? {
                 [] => None,
                 [s] => Some(String::read(s)?),
+                _ => return Err(IrError::Shape),
+            },
+            retention: match rest {
+                [] => None,
+                [n] => match part("retention", n)? {
+                    [Node::Int(n)] if *n > 0 => {
+                        Some(u32::try_from(*n).map_err(|_| IrError::Shape)?)
+                    }
+                    _ => return Err(IrError::Shape),
+                },
                 _ => return Err(IrError::Shape),
             },
         })

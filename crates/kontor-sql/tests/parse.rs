@@ -56,6 +56,10 @@ const GOOD: &[(&str, &str)] = &[
         "(create-keyspace billing)",
     ),
     (
+        "CREATE TABLE app.sessions (id UUID PRIMARY KEY) NONCRITICAL RETENTION 30 DAYS",
+        "(create-table app.sessions ((id uuid)) (key id) (check) (sealed) (subject) (retention 30))",
+    ),
+    (
         "CREATE TABLE b.orders (id UUID PRIMARY KEY, customer UUID NOT NULL, region TEXT, amount INT CHECK (amount > 0)) SEALED BY (region) SEALED BY SUBJECT (customer)",
         "(create-table b.orders ((id uuid) (customer uuid) (region text nullable) (amount int nullable)) (key id) (check (> amount 0)) (sealed region) (subject customer))",
     ),

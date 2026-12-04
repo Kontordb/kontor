@@ -374,7 +374,11 @@ impl Device {
 
     /// What has to be done daily.
     async fn tend(&self) -> Result<(), Failure> {
-        let mut c = Box::pin(self.open()).await?;
+        let c = Box::pin(self.open()).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let mut db = Database::new(c)?;
+        Box::pin(db.forget_history(&self.me)).await?;
+        let mut c = db.detach(domain).ok_or(KvError::Missing)?;
         Box::pin(c.refresh(&self.me, DAY)).await?;
         let all: Vec<_> = c.control().partitions().map(|(p, _)| *p).collect();
         Box::pin(c.rebuild_all([&self.me, &self.second], 0)).await?;

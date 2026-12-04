@@ -258,13 +258,15 @@ fn a_person_uses_the_programs() {
     let sql = "CREATE KEYSPACE app;
         CREATE TABLE app.notes (id INT PRIMARY KEY, owner TEXT NOT NULL, note TEXT)
             SEALED BY SUBJECT (owner);
+        CREATE TABLE app.seen (id INT PRIMARY KEY) NONCRITICAL RETENTION 30 DAYS;
+        INSERT INTO app.seen (id) VALUES (1);
         INSERT INTO app.notes (id, owner, note) VALUES (1, 'erin', 'a; b'), (2, 'frank', 'c');
         BEGIN;
         DELETE FROM app.notes;
         ROLLBACK;";
     assert_eq!(
         kontor(&laptop, &["sql"], sql).unwrap(),
-        "2 changed\n2 changed\n"
+        "1 changed\n2 changed\n2 changed\n"
     );
     let all = ["sql", "SELECT id, note FROM app.notes ORDER BY id"];
     assert_eq!(

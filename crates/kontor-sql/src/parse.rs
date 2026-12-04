@@ -361,6 +361,7 @@ impl Parser {
             checks: Vec::new(),
             sealed: Vec::new(),
             subject: None,
+            retention: None,
         };
         self.parens(|p| p.list(|p| p.part(&mut s)))?;
         if s.key.is_empty() {
@@ -369,7 +370,20 @@ impl Parser {
         for c in &mut s.columns {
             c.nullable &= !s.key.contains(&c.name);
         }
-        while self.word("sealed") {
+        loop {
+            if self.word("noncritical") {
+                self.need("retention")?;
+                let e = self.error("a number of days");
+                let days = u32::try_from(self.count()?).ok().filter(|n| *n > 0);
+                s.retention = Some(days.ok_or(e)?);
+                if !self.word("day") {
+                    self.need("days")?;
+                }
+                continue;
+            }
+            if !self.word("sealed") {
+                break;
+            }
             self.need("by")?;
             if self.word("subject") {
                 if s.subject.is_some() {
@@ -381,6 +395,10 @@ impl Parser {
             } else {
                 return Err(self.error("one list of columns"));
             }
+        }
+        // Both choose the key that a row is sealed with.
+        if s.retention.is_some() && s.subject.is_some() {
+            return Err(self.error("a subject or a retention, not both"));
         }
         Ok(s)
     }

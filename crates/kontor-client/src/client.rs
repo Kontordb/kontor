@@ -1422,6 +1422,18 @@ where
         hi: Option<&[u8]>,
         at: Option<Version>,
     ) -> Result<Vec<(Vec<u8>, Value)>, KvError> {
+        let rows = self.rows(p, lo, hi, at).await?.into_iter();
+        Ok(rows.filter_map(|(k, r)| r.value.map(|v| (k, v))).collect())
+    }
+
+    /// The same, with deleted rows, and with whose each row is.
+    pub(crate) async fn rows(
+        &mut self,
+        p: PartitionId,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        at: Option<Version>,
+    ) -> Result<BTreeMap<Vec<u8>, Row>, KvError> {
         self.live()?;
         let head = self.part(&p)?.head();
         let at = at.unwrap_or(head).min(head);
@@ -1449,10 +1461,7 @@ where
             }
             apply_tx(&mut rows, &tx, &in_range);
         }
-        Ok(rows
-            .into_iter()
-            .filter_map(|(k, r)| r.value.map(|v| (k, v)))
-            .collect())
+        Ok(rows)
     }
 
     /// Rows from the tree, verified, with the tree's end position.

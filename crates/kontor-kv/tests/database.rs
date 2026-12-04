@@ -5,6 +5,7 @@
     reason = "test-only crate: a panic is a test failure (D-76)"
 )]
 
+use kontor_caps::{MonoDuration, MonotonicClock as _};
 use kontor_client::database::{Answer, Database, DbError, subject};
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Signer};
@@ -17,7 +18,9 @@ use kontor_kv::domain::Policy;
 use kontor_log::store::Store;
 use kontor_node::Node;
 use kontor_query::QueryError;
-use kontor_sim::{ClockFaults, DiskFaults, Sim, SimBlockStore, SimEntropy, SimRng, SimWallClock};
+use kontor_sim::{
+    ClockFaults, DiskFaults, Sim, SimBlockStore, SimClock, SimEntropy, SimRng, SimWallClock,
+};
 use kontor_types::{DomainId, PageSize};
 
 type S = V1Chacha;
@@ -32,6 +35,7 @@ struct World {
     alice: Signer<S>,
     bob: Signer<S>,
     dave: Signer<S>,
+    time: SimClock,
 }
 
 fn run<Fut: Future<Output = ()> + 'static>(seed: u64, f: impl FnOnce(World) -> Fut) {
@@ -54,6 +58,7 @@ fn run<Fut: Future<Output = ()> + 'static>(seed: u64, f: impl FnOnce(World) -> F
         alice,
         bob,
         dave,
+        time: sim.clock(),
     };
     sim.run(Box::pin(f(world))).unwrap().completed().unwrap();
 }
@@ -340,5 +345,55 @@ fn subjects_can_be_shredded() {
             .await
             .unwrap();
         assert_eq!(db.rows("SELECT id FROM s.t").await, [[Int(2)]]);
+    });
+}
+
+/// A table can forget what its rows were (D-82).
+#[test]
+fn history_can_be_forgotten() {
+    run(9, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        for (t, more) in [("t", "NONCRITICAL RETENTION 30 DAYS"), ("u", "")] {
+            db.define(&format!(
+                "CREATE TABLE s.{t} (id INT PRIMARY KEY, n INT) {more}"
+            ))
+            .await
+            .unwrap();
+            db.run(&format!("INSERT INTO s.{t} (id, n) VALUES (1, 1), (2, 2)"))
+                .await
+                .unwrap();
+            db.run(&format!("UPDATE s.{t} SET n = 3 WHERE id = 1"))
+                .await
+                .unwrap();
+        }
+        let table = |name: &str| Table {
+            keyspace: "s".into(),
+            name: name.into(),
+        };
+        let t = db.db.catalog().table(&table("t")).unwrap();
+        let p = t.place(&[]).unwrap().partition;
+        let both = [&db.w.alice, &db.w.bob];
+        let alice = &db.w.alice;
+        let c = db.db.client(HOME).unwrap();
+        c.grant_shred(alice, alice.id()).await.unwrap();
+        let then = c.head(p).unwrap();
+        // Rows of either table in a past version.
+        let mut counts = Vec::new();
+        for days in [0, 29, 31] {
+            let d = MonoDuration::from_millis(days * 86_400_000).unwrap();
+            let until = db.w.time.now().checked_add(d).unwrap();
+            db.w.time.sleep_until(until).await;
+            Box::pin(db.db.forget_history(alice)).await.unwrap();
+            let c = db.db.client(HOME).unwrap();
+            c.rebuild_all(both, 0).await.unwrap();
+            c.complete_shreds(alice, p).await.unwrap();
+            counts.push(c.scan(p, &[], None, Some(then)).await.unwrap().len());
+        }
+        assert_eq!(counts, [4, 4, 2]);
+        for t in ["t", "u"] {
+            let rows = db.rows(&format!("SELECT * FROM s.{t} ORDER BY id")).await;
+            assert_eq!(rows, [[Int(1), Int(3)], [Int(2), Int(2)]]);
+        }
     });
 }

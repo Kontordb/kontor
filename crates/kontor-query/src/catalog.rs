@@ -83,6 +83,11 @@ fn position(s: &Schema, name: &str) -> Result<usize, QueryError> {
 }
 
 impl Catalog {
+    /// All tables.
+    pub fn tables(&self) -> impl Iterator<Item = &TableInfo> {
+        self.tables.values()
+    }
+
     /// A table.
     pub fn table(&self, t: &Table) -> Result<&TableInfo, QueryError> {
         let unknown = || QueryError::Unknown(t.name.clone());
@@ -168,6 +173,9 @@ impl Catalog {
                 _ => Err(QueryError::Null(name.clone())),
             }
         };
+        if s.retention.is_some() && s.subject.is_some() {
+            return Err(QueryError::Shape);
+        }
         let all = |names: &[String]| names.iter().map(place).collect::<Result<Vec<_>, _>>();
         let key = all(&s.key)?;
         if key.is_empty() {

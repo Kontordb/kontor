@@ -22,6 +22,7 @@ mod rebuild;
 mod recovery;
 mod rekey;
 mod replay;
+mod retention;
 mod tree;
 
 pub use client::{Ack, Client, Op, Opening, Prepared, Signer, Txn, Value};

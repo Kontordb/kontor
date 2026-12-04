@@ -22,6 +22,7 @@ use kontor_query::{read_row, write_row};
 use kontor_types::{DomainId, KeyspaceId, PartitionId};
 
 use crate::client::Value as Stored;
+use crate::retention::{name, over, period};
 use crate::{Client, Op, Signer, Txn};
 
 /// How much of a statement is in one row. Rows have to fit into a page.
@@ -363,6 +364,37 @@ where
         Ok(c.sign_control(admin, Body::Schema(schema)).await?)
     }
 
+    /// Forgets the history that tables need not keep any more (D-82). What a
+    /// table keeps is between one and two times its retention old, at most.
+    /// [`Client::complete_shreds`] makes it final.
+    pub async fn forget_history(&mut self, admin: &Signer<S>) -> Result<(), DbError> {
+        if self.open.is_some() {
+            return Err(DbError::Transaction);
+        }
+        self.refresh().await?;
+        let (catalog, clients) = (&self.catalog, &mut self.clients);
+        for t in catalog.tables() {
+            let Some(days) = t.schema.retention else {
+                continue;
+            };
+            for place in t.places.values() {
+                let Some(c) = clients.get_mut(&place.domain) else {
+                    continue;
+                };
+                if c.control().shredder(&admin.id()).is_err() {
+                    continue;
+                }
+                let now = c.node.time().await?;
+                let least = c.control().policy().retention;
+                let to = name(t.id, period(now, days));
+                for old in 0..over(now, days, least) {
+                    Box::pin(c.succeed(admin, place.partition, &name(t.id, old), &to)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Begins a transaction, which can use one partition.
     pub async fn begin(&mut self) -> Result<(), DbError> {
         if self.open.is_some() {
@@ -513,8 +545,18 @@ where
     }
 
     async fn write(&mut self, table: &Table, changes: &[Change]) -> Result<(), DbError> {
+        let kept = match self.catalog.table(table)?.schema.retention {
+            Some(days) => {
+                let now = self.client(self.home)?.node.time().await?;
+                Some(period(now, days))
+            }
+            None => None,
+        };
         let t = self.catalog.table(table)?;
-        let subject = |row: &Row| t.subject.and_then(|i| row.get(i)).map(subject);
+        let subject = |row: &Row| match kept {
+            Some(period) => Some(name(t.id, period)),
+            None => t.subject.and_then(|i| row.get(i)).map(subject),
+        };
         let mut deletes = Vec::new();
         let mut puts = Vec::new();
         for c in changes {
