@@ -11,6 +11,7 @@ use zeroize::Zeroize;
 use kontor_caps::Entropy;
 use kontor_types::{Epoch, PartitionId, Version};
 
+use crate::kem::KemCiphertext;
 use crate::suite::IN;
 use crate::{CipherSuite, CryptoError, Label, Secret32};
 
@@ -273,6 +274,13 @@ wrappable!(
 );
 
 impl<S: CipherSuite> WrapKey<S> {
+    /// The key both sides of a key encapsulation derive, bound to its
+    /// ciphertext and to `context`.
+    pub fn agreed(secret: &Secret32, ciphertext: &KemCiphertext, context: &[u8]) -> Self {
+        let parts: [&[u8]; 2] = [&ciphertext.to_bytes(), context];
+        Self::from_secret(derive::<S>(&[secret.expose()], Label::ShareKey, &parts))
+    }
+
     /// Wraps `key` under this node key, binding `ad` (the key's place in
     /// the tree). Keys are uniformly random, so synthetic-IV encryption is
     /// safe and deterministic.

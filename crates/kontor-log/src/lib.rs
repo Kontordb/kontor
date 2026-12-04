@@ -12,6 +12,7 @@ extern crate std;
 pub mod check;
 pub mod codec;
 pub mod control;
+pub mod domain;
 pub mod log;
 pub mod resolver;
 pub mod state;

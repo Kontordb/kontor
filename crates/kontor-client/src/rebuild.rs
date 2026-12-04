@@ -196,8 +196,12 @@ where
         let mut keys_list = Vec::new();
         let mut shred = None;
         for r in &tx.records {
-            let RecordContent::Known { record, subject } = &r.content else {
-                return Ok(Verdict::Mismatch);
+            let (record, subject) = match &r.content {
+                RecordContent::Known { record, subject } => (record, subject),
+                RecordContent::Hidden { subject } => {
+                    self.shredded(p, *subject)?;
+                    return Ok(Verdict::Mismatch);
+                }
             };
             if let Some(sub) = subject
                 && self.local.subjects(p).retired_before(*sub, tx.position)

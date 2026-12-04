@@ -15,9 +15,10 @@ use core::cell::{Cell, RefCell};
 use kontor_caps::{BlockReader as _, BlockStore as _, IoError, PageBuf, SegmentPos, Share as _};
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Op, Opening, Signer, Value};
-use kontor_crypto::{V1Chacha, sig};
+use kontor_crypto::{V1Chacha, kem, sig};
 use kontor_kv::{Engine, KvError, Mirrors};
 use kontor_log::control::{Entry, Mode, Role};
+use kontor_log::domain::{Policy, Terms};
 use kontor_log::log::{CommitFrame, NodeApi as _};
 use kontor_log::store::{F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, Frame, Store};
 use kontor_node::Node;
@@ -821,5 +822,165 @@ fn an_engine_is_witnessed_alike() {
             kv.rekey(p, &w.alice, both, &both).await.unwrap();
         }
         assert!(kv.attest(&mut n.post(), &n.known, &n.log).await.is_ok());
+    });
+}
+
+/// Another domain reads a partition only with the keys it was given (D-22).
+#[test]
+fn another_domain_reads_only_what_it_was_given() {
+    run(15, |mut w| async move {
+        let to = DomainId::from_bytes([8; 16]);
+        let mut e = w.entropy.pop().unwrap();
+        let (secret, public) = kem::generate(&mut e).unwrap();
+        let (wrong, _) = kem::generate(&mut e).unwrap();
+        let mut c = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let mode = Mode::Serializable;
+        let p = c.create_partition(&w.alice, KS, mode, both).await.unwrap();
+        let private = c.create_partition(&w.alice, KS, mode, both).await.unwrap();
+        put(&mut c, p, &w.dave, b"a", b"1").await;
+        put(&mut c, private, &w.dave, b"a", b"1").await;
+        let secretly = |key: &[u8], subject: &[u8]| Op::Put {
+            key: key.to_vec(),
+            value: b"2".to_vec(),
+            subject: Some(subject.to_vec()),
+        };
+        c.grant_shred(&w.alice, w.alice.id()).await.unwrap();
+        for s in [b"erin", b"gone"] {
+            let mut t = c.begin(p).unwrap();
+            t.write(secretly(s, s));
+            c.commit(t, &w.dave).await.unwrap();
+        }
+        c.rekey(p, &w.alice, both, &both).await.unwrap();
+        put(&mut c, p, &w.dave, b"b", b"3").await;
+
+        // Only an admin shares, and the keys are sealed.
+        let r = c.share_partition(&w.dave, p, to, &public).await;
+        assert_eq!(r.unwrap_err(), KvError::Unauthorized);
+        let share = c.share_partition(&w.alice, p, to, &public).await.unwrap();
+
+        // A guest: it has its own storage and no keys.
+        let home = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(6));
+        let remote = Remote::connect(w.wire.share()).await.unwrap();
+        let mut o = Opening::<S, _, _, _>::guest(remote, vec![home.store()], e, Custody::new())
+            .await
+            .unwrap();
+        o.catch_up().await.unwrap();
+        let mut g = o.finish().await.unwrap();
+        assert_eq!(g.get(p, b"a", None).await, Err(KvError::KeyCustody));
+        let r = g.receive_share(&share, to, &wrong).await;
+        assert_eq!(r, Err(KvError::KeyCustody));
+        let other = DomainId::from_bytes([9; 16]);
+        let r = g.receive_share(&share, other, &secret).await;
+        assert_eq!(r, Err(KvError::Unauthorized));
+        let mut forged = share.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        let r = g.receive_share(&forged, to, &secret).await;
+        assert_eq!(r, Err(KvError::Unauthorized));
+
+        assert_eq!(g.receive_share(&share, to, &secret).await, Ok(p));
+        let is = |v: &[u8]| Ok(Some(Value::Bytes(v.to_vec())));
+        assert_eq!(g.get(p, b"a", None).await, is(b"1"));
+        assert_eq!(g.get(p, b"b", None).await, is(b"3"));
+        assert_eq!(g.get(p, b"erin", None).await, is(b"2"));
+        assert_eq!(g.get(private, b"a", None).await, Err(KvError::KeyCustody));
+        // It is not a member, whatever keys it has.
+        let eve = Signer::new(sig::generate::<S, _>(&mut w.entropy.pop().unwrap()).unwrap());
+        let mut t = g.begin(p).unwrap();
+        t.put(b"a", b"9");
+        assert_eq!(g.commit(t, &eve).await.unwrap_err(), KvError::Unauthorized);
+
+        // A shred reaches the guest. So does a subject it has no key for,
+        // which it must not take for a missing row.
+        c.shred(&w.alice, p, b"gone").await.unwrap();
+        let x = c.rebuild(p, &w.alice).await.unwrap();
+        let y = c.rebuild(p, &w.bob).await.unwrap();
+        c.accept(p, x, y).await.unwrap();
+        assert_eq!(c.complete_shreds(&w.alice, p).await, Ok(1));
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"gone", None).await, Ok(None));
+        let mut t = c.begin(p).unwrap();
+        t.write(secretly(b"new", b"frank"));
+        c.commit(t, &w.dave).await.unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"new", None).await, Err(KvError::KeyCustody));
+
+        // Access ends with the epoch, and starts again with another share.
+        c.rotate_epoch(&w.alice, p).await.unwrap();
+        put(&mut c, p, &w.dave, b"c", b"4").await;
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"c", None).await, Err(KvError::KeyCustody));
+        let share = c.share_partition(&w.alice, p, to, &public).await.unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(g.receive_share(&share, to, &secret).await, Ok(p));
+        assert_eq!(g.get(p, b"c", None).await, is(b"4"));
+        assert_eq!(g.get(p, b"new", None).await, is(b"2"));
+    });
+}
+
+/// A parent's floor binds a child once the child accepts it, until the parent
+/// ends the relationship (D-23, D-48).
+#[test]
+fn a_floor_holds_until_the_parent_lifts_it() {
+    run(16, |mut w| async move {
+        let mut c = w.create().await;
+        let (child, parent) = (c.control().domain().unwrap(), DomainId::from_bytes([8; 16]));
+        let mut e = w.entropy.pop().unwrap();
+        let keys = [(); 3].map(|()| sig::generate::<S, _>(&mut e).unwrap());
+        let mut offer = |by: usize, next: usize, number, floor| {
+            let next = keys.get(next).unwrap().verifying_key();
+            let t = Terms::offer(
+                parent,
+                child,
+                number,
+                floor,
+                keys.get(by).unwrap(),
+                next,
+                &mut e,
+            )
+            .unwrap();
+            Terms::<S>::decode(&t.encode()).unwrap()
+        };
+        let keep = |retention| Policy {
+            retention,
+            ..Policy::default()
+        };
+        let refused = Err(KvError::Unauthorized);
+
+        // The policy comes first, then the floor under it.
+        let t = || Some(keep(30));
+        assert_eq!(c.accept_terms(&w.alice, offer(0, 0, 0, t())).await, refused);
+        c.set_policy(&w.alice, keep(40)).await.unwrap();
+        assert_eq!(c.accept_terms(&w.dave, offer(0, 0, 0, t())).await, refused);
+        c.accept_terms(&w.alice, offer(0, 0, 0, t())).await.unwrap();
+        assert_eq!(c.set_policy(&w.alice, keep(29)).await, refused);
+        c.set_policy(&w.alice, keep(30)).await.unwrap();
+
+        // Terms count once, and only from the parent.
+        assert_eq!(c.accept_terms(&w.alice, offer(0, 0, 0, t())).await, refused);
+        let r = c.accept_terms(&w.alice, offer(2, 2, 1, None)).await;
+        assert!(r.is_err());
+        // The parent changes its key.
+        c.accept_terms(&w.alice, offer(0, 1, 1, t())).await.unwrap();
+        assert!(
+            c.accept_terms(&w.alice, offer(0, 1, 2, None))
+                .await
+                .is_err()
+        );
+
+        // A higher floor needs the child's consent.
+        let raised = offer(1, 1, 2, Some(keep(90)));
+        assert_eq!(c.accept_terms(&w.alice, raised).await, refused);
+        assert_eq!(c.control().parent().unwrap().floor, keep(30));
+        drop(c);
+
+        // All of it is in the log. The parent lets go.
+        let mut c = w.open().await.unwrap();
+        assert_eq!(c.control().parent().unwrap().floor, keep(30));
+        c.accept_terms(&w.alice, offer(1, 1, 2, None))
+            .await
+            .unwrap();
+        c.set_policy(&w.alice, keep(0)).await.unwrap();
+        assert!(c.control().parent().is_none());
     });
 }

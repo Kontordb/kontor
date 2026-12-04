@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::{CipherSuite, DigestBytes, RekeySecret};
-use kontor_page::entry::Origin;
+use kontor_page::entry::{Origin, SubjectRef};
 use kontor_page::manifest::{LogLink, Recert, SignedRecert, Verdict};
 use kontor_page::txn::repack;
 use kontor_types::{Epoch, PartitionId, Version};
@@ -32,7 +32,7 @@ use kontor_log::KvError;
 use kontor_log::check::check_pages;
 use kontor_log::codec::Writer;
 use kontor_log::log::{CommitFrame, NodeApi, REASON_REKEY};
-use kontor_log::state::LogState;
+use kontor_log::state::{LogState, ShredStatus};
 
 impl<S, N, B, E> Client<S, N, B, E>
 where
@@ -308,6 +308,18 @@ where
         Ok(())
     }
 
+    /// Whether a completed shred retired this subject key generation.
+    fn destroyed(&self, p: &PartitionId, tag: [u8; 16], generation: u32) -> bool {
+        let s = SubjectRef { tag, generation };
+        let Some(subjects) = self.local.subjects.get(p) else {
+            return false;
+        };
+        let shreds = self.local.log.parts.get(p).map(|x| x.shreds.iter());
+        shreds.into_iter().flatten().any(|r| {
+            r.status == ShredStatus::Complete && subjects.targets.get(&r.position) == Some(&s)
+        })
+    }
+
     /// Destroys keys no partition needs: those a re-key replaced. Keys of a
     /// later re-key than the log records stay. Either that re-key never took
     /// effect and they protect nothing, or the node is hiding it and they
@@ -334,6 +346,8 @@ where
                         doomed.push(*l);
                     }
                 }
+                // Another client completed the shred.
+                LeafLabel::Subject(p, tag, n) if self.destroyed(p, *tag, *n) => doomed.push(*l),
                 _ => {}
             }
         }

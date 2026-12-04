@@ -39,6 +39,17 @@ pub enum LeafLabel {
 }
 
 impl LeafLabel {
+    /// The partition the key is for.
+    pub const fn partition(&self) -> PartitionId {
+        match self {
+            Self::Blinding(p)
+            | Self::Epoch(p, _)
+            | Self::RekeyedEntry(p, ..)
+            | Self::RekeyedStructure(p, ..)
+            | Self::Subject(p, ..) => *p,
+        }
+    }
+
     fn write(&self, w: &mut Writer) {
         match self {
             Self::Blinding(p) => {
@@ -160,6 +171,39 @@ impl<S: CipherSuite> Custody<S> {
             None => None,
         })
     }
+}
+
+/// Wraps leaves under a key agreed with their recipient.
+pub(crate) fn pack<'a, S: CipherSuite>(
+    k: &WrapKey<S>,
+    leaves: impl Iterator<Item = (&'a LeafLabel, &'a LeafKey<S>)>,
+) -> Result<Vec<u8>, KvError> {
+    let mut w = Writer::new();
+    for (label, key) in leaves {
+        let mut ad = Writer::new();
+        label.write(&mut ad);
+        let ad = ad.finish();
+        w.put(&ad);
+        write_ct(&mut w, &wrap_leaf(k, &ad, key)?)?;
+    }
+    Ok(w.finish())
+}
+
+/// The leaves in what [`pack`] made.
+pub(crate) fn unpack<S: CipherSuite>(
+    k: &WrapKey<S>,
+    bytes: &[u8],
+) -> Result<Vec<(LeafLabel, LeafKey<S>)>, KvError> {
+    let mut r = Reader::new(bytes);
+    let mut leaves = Vec::new();
+    while r.remaining() > 0 {
+        let label = LeafLabel::read(&mut r)?;
+        let mut ad = Writer::new();
+        label.write(&mut ad);
+        let key = unwrap_leaf(k, &ad.finish(), &label, &read_ct(&mut r)?)?;
+        leaves.push((label, key));
+    }
+    Ok(leaves)
 }
 
 /// The tree with every key unwrapped, in memory.

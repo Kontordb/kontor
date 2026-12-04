@@ -14,6 +14,7 @@ use kontor_types::{
 
 use crate::KvError;
 use crate::codec::{Reader, Writer};
+use crate::domain::{Parent, Policy, Share, Terms};
 
 /// What a principal may do (D-145: delegates never rebuild).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,6 +83,12 @@ pub enum Body<S: CipherSuite> {
         /// The shred's log position.
         position: Version,
     },
+    /// Sets the domain's policy, which must meet its floor (D-23).
+    Policy(Policy),
+    /// Accepts a parent's terms (D-48). The policy must meet them already.
+    Accept(alloc::boxed::Box<Terms<S>>),
+    /// Records that a partition's keys go to another domain (D-22).
+    Share(Share<S::Digest>),
 }
 
 /// A signed control-log entry.
@@ -167,6 +174,16 @@ impl<S: CipherSuite> Body<S> {
                     .put(&partition.to_bytes())
                     .put(&position.to_be_bytes());
             }
+            Self::Policy(p) => p.write(w.u8(9)),
+            Self::Accept(t) => {
+                w.u8(10).put(&t.encode());
+            }
+            Self::Share(s) => {
+                w.u8(11)
+                    .put(&s.partition.to_bytes())
+                    .put(&s.to.to_bytes())
+                    .put(s.keys.as_ref());
+            }
         }
         Ok(())
     }
@@ -226,6 +243,14 @@ impl<S: CipherSuite> Body<S> {
                 partition: PartitionId::from_bytes(r.array()?),
                 position: kontor_types::Version::from_be_bytes(r.array()?),
             },
+            9 => Self::Policy(Policy::read(r)?),
+            10 => Self::Accept(alloc::boxed::Box::new(Terms::read(r)?)),
+            11 => Self::Share(Share {
+                partition: PartitionId::from_bytes(r.array()?),
+                to: DomainId::from_bytes(r.array()?),
+                keys: S::Digest::from_slice(r.take(<S::Digest as DigestBytes>::LEN)?)
+                    .ok_or(KvError::Corrupt)?,
+            }),
             _ => return Err(KvError::Corrupt),
         })
     }
@@ -320,6 +345,10 @@ pub struct Control<S: CipherSuite> {
     principals: BTreeMap<AuthorId, Principal<S>>,
     shred_grants: BTreeSet<AuthorId>,
     partitions: BTreeMap<PartitionId, PartitionConfig>,
+    policy: Policy,
+    parent: Option<Parent<S>>,
+    terms: u32,
+    shares: Vec<Share<S::Digest>>,
 }
 
 /// A principal's ID: its key ID.
@@ -345,12 +374,55 @@ impl<S: CipherSuite> Control<S> {
             principals: BTreeMap::new(),
             shred_grants: BTreeSet::new(),
             partitions: BTreeMap::new(),
+            policy: Policy::default(),
+            parent: None,
+            terms: 0,
+            shares: Vec::new(),
         }
     }
 
     /// The domain, once the genesis entry exists.
     pub const fn domain(&self) -> Option<DomainId> {
         self.domain
+    }
+
+    /// The domain's policy.
+    pub const fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    /// The domain above this one.
+    pub const fn parent(&self) -> Option<&Parent<S>> {
+        self.parent.as_ref()
+    }
+
+    /// How many terms this domain has accepted.
+    pub const fn terms(&self) -> u32 {
+        self.terms
+    }
+
+    /// Every time keys went to another domain, oldest first.
+    pub fn shares(&self) -> &[Share<S::Digest>] {
+        &self.shares
+    }
+
+    /// Whether a parent's terms can be accepted.
+    fn check_terms(&self, t: &Terms<S>) -> Result<(), KvError> {
+        if Some(t.child) != self.domain || t.parent == t.child || t.number != self.terms {
+            return Err(KvError::Unauthorized);
+        }
+        let key = match &self.parent {
+            Some(p) if p.domain != t.parent => return Err(KvError::Exists),
+            Some(p) => &p.key,
+            // The child's admins vouch for a new parent's first key.
+            None if t.floor.is_none() => return Err(KvError::Missing),
+            None => &t.next,
+        };
+        t.verify(key)?;
+        match &t.floor {
+            Some(f) if !self.policy.meets(f) => Err(KvError::Unauthorized),
+            _ => Ok(()),
+        }
     }
 
     /// Admin signatures a re-certification needs.
@@ -507,6 +579,19 @@ impl<S: CipherSuite> Control<S> {
             }
             Body::ShredComplete { partition, .. } => self.partitions.contains_key(partition),
             Body::Heartbeat => true,
+            Body::Policy(p) => {
+                if self.parent.as_ref().is_some_and(|x| !p.meets(&x.floor)) {
+                    return Err(KvError::Unauthorized);
+                }
+                true
+            }
+            Body::Accept(t) => {
+                self.check_terms(t)?;
+                true
+            }
+            Body::Share(s) => {
+                Some(s.to) != self.domain && self.partitions.contains_key(&s.partition)
+            }
         };
         if ok { Ok(()) } else { Err(KvError::Missing) }
     }
@@ -588,6 +673,16 @@ impl<S: CipherSuite> Control<S> {
                 c.epoch = *epoch;
             }
             Body::Heartbeat | Body::ShredComplete { .. } => {}
+            Body::Policy(p) => self.policy = *p,
+            Body::Accept(t) => {
+                self.terms = self.terms.checked_add(1).ok_or(KvError::TooLarge)?;
+                self.parent = t.floor.map(|floor| Parent {
+                    domain: t.parent,
+                    floor,
+                    key: t.next.clone(),
+                });
+            }
+            Body::Share(s) => self.shares.push(s.clone()),
         }
         self.head = e.chain()?;
         self.log_time = e.log_time;

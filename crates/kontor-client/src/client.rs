@@ -416,7 +416,11 @@ where
         Ok(())
     }
 
-    async fn sign_control(&mut self, admin: &Signer<S>, body: Body<S>) -> Result<(), KvError> {
+    pub(crate) async fn sign_control(
+        &mut self,
+        admin: &Signer<S>,
+        body: Body<S>,
+    ) -> Result<(), KvError> {
         self.live()?;
         let t = self.node.time().await?;
         let entry = self
@@ -1388,6 +1392,11 @@ where
             if self.verdict(p, at, &tx).await? != Verdict::Applied {
                 continue;
             }
+            for r in &tx.records {
+                if let RecordContent::Hidden { subject } = &r.content {
+                    self.shredded(p, *subject)?;
+                }
+            }
             apply_tx(&mut rows, &tx, &in_range);
         }
         Ok(rows
@@ -1457,6 +1466,18 @@ where
         Ok((rows, end))
     }
 
+    /// A row whose subject key is not held is gone if the subject was
+    /// shredded. Otherwise this client was never given the key, and must not
+    /// take the row for a missing one.
+    pub(crate) fn shredded(&self, p: PartitionId, s: SubjectRef) -> Result<(), KvError> {
+        let known = self.local.subjects.get(&p);
+        if known.is_some_and(|x| x.targets.values().any(|t| *t == s)) {
+            Ok(())
+        } else {
+            Err(KvError::KeyCustody)
+        }
+    }
+
     /// Verifies one leaf entry: a record against its author's statement, or
     /// a merged value against the accepted root. `None`: a shredded row.
     pub(crate) async fn verify_leaf_entry(
@@ -1484,7 +1505,7 @@ where
                     Some(s) if opened.needs_subject_key() => {
                         match k.subject_entry(p, addr.epoch, s) {
                             Some(sk) => opened.open_subject(&sk)?,
-                            None => return Ok((key, None)),
+                            None => return self.shredded(p, s).map(|()| (key, None)),
                         }
                     }
                     _ => opened,
@@ -1512,7 +1533,7 @@ where
                     None => entry.open(k.entry(p, epoch).ok_or(KvError::KeyCustody)?.get())?,
                     Some(s) => match k.subject_entry(p, epoch, s) {
                         Some(sk) => entry.open(&sk)?,
-                        None => return Ok((key, None)),
+                        None => return self.shredded(p, s).map(|()| (key, None)),
                     },
                 };
                 let part = self.part(&p)?;
@@ -1554,6 +1575,28 @@ where
     B: BlockStore,
     E: Entropy,
 {
+    /// A client that holds no keys yet, for a domain that will share some
+    /// with it ([`Client::receive_share`]).
+    pub async fn guest(
+        node: N,
+        home: Vec<B>,
+        mut entropy: E,
+        custody: Custody<S>,
+    ) -> Result<Self, KvError> {
+        let keys = KeyTree::new(&mut entropy)?;
+        let home = Store::new(home, node.page_size())?;
+        let mut client = Client {
+            node,
+            local: Local::new(home, entropy, custody, keys),
+        };
+        client.persist_keys().await?;
+        Ok(Self {
+            client,
+            checkpoint: None,
+            unusable: None,
+        })
+    }
+
     /// Reads the client's own storage: its keys and its checkpoint.
     pub async fn new(
         node: N,
@@ -1646,7 +1689,9 @@ where
         e.poison(r)?;
         let ids: Vec<PartitionId> = e.local.log.parts.keys().copied().collect();
         for p in &ids {
-            e.resolve_shreds(*p).await?;
+            if e.reads(*p) {
+                e.resolve_shreds(*p).await?;
+            }
         }
         e.clean_keys().await?;
         Ok(e)

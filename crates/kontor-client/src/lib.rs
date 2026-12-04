@@ -11,6 +11,7 @@ extern crate alloc;
 extern crate std;
 
 mod client;
+mod domains;
 mod keys;
 pub mod keytree;
 mod lru;

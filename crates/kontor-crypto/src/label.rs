@@ -52,11 +52,15 @@ pub enum Label {
     Frame,
     /// Associated data of a wrapped key in a key-deletion tree (D-53).
     KeyTree,
+    /// The key that wraps keys shared with another domain (D-22).
+    ShareKey,
+    /// Hash of keys shared with another domain, wrapped.
+    Share,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -81,6 +85,8 @@ impl Label {
         Self::KeyId,
         Self::Frame,
         Self::KeyTree,
+        Self::ShareKey,
+        Self::Share,
     ];
 
     /// The label's registered string.
@@ -110,6 +116,8 @@ impl Label {
             Self::KeyId => "kontor/v1/key-id",
             Self::Frame => "kontor/v1/frame",
             Self::KeyTree => "kontor/v1/key-tree",
+            Self::ShareKey => "kontor/v1/share-key",
+            Self::Share => "kontor/v1/share",
         }
     }
 }
@@ -137,11 +145,13 @@ pub enum SigContext {
     Recert,
     /// A control-log entry (D-150).
     Control,
+    /// Terms a parent domain offers a child (D-23).
+    Floor,
 }
 
 impl SigContext {
     /// Every context, for registry checks.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Txn,
         Self::Submit,
         Self::Grant,
@@ -151,6 +161,7 @@ impl SigContext {
         Self::Rebuild,
         Self::Recert,
         Self::Control,
+        Self::Floor,
     ];
 
     /// The context's registered string.
@@ -165,6 +176,7 @@ impl SigContext {
             Self::Rebuild => "rebuild",
             Self::Recert => "recert",
             Self::Control => "control",
+            Self::Floor => "floor",
         }
     }
 }
