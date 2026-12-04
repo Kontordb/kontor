@@ -659,8 +659,10 @@ version = "0.0.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
+ "kontor-ir",
  "kontor-log",
  "kontor-page",
+ "kontor-query",
  "kontor-types",
  "kontor-witness",
 ]
@@ -708,6 +710,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kontor-ir"
+version = "0.0.0"
+
+[[package]]
 name = "kontor-kv"
 version = "0.0.0"
 dependencies = [
@@ -715,11 +721,14 @@ dependencies = [
  "kontor-client",
  "kontor-crypto",
  "kontor-exec",
+ "kontor-ir",
  "kontor-log",
  "kontor-mls",
  "kontor-node",
  "kontor-page",
+ "kontor-query",
  "kontor-sim",
+ "kontor-sql",
  "kontor-types",
  "kontor-wire",
  "kontor-witness",
@@ -781,6 +790,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kontor-query"
+version = "0.0.0"
+dependencies = [
+ "kontor-ir",
+ "kontor-sql",
+ "kontor-types",
+]
+
+[[package]]
 name = "kontor-server"
 version = "0.0.0"
 dependencies = [
@@ -803,6 +821,13 @@ dependencies = [
  "kontor-caps",
  "kontor-exec",
  "kontor-types",
+]
+
+[[package]]
+name = "kontor-sql"
+version = "0.0.0"
+dependencies = [
+ "kontor-ir",
 ]
 
 [[package]]

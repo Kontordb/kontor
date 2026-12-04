@@ -26,6 +26,9 @@ Nothing here is usable yet.
 | `kontor-node` | `no_std` | Storage node: orders, stores and recovers the logs without holding any key (spec doc 15 §9) |
 | `kontor-wire` | `no_std` | Messages between a client and a storage node, and both ends of the exchange (spec doc 15 §9) |
 | `kontor-witness` | `no_std` | Witnesses that keep a storage node from showing old or different histories (C2SP protocol; spec doc 03 §2.2) |
+| `kontor-ir` | `no_std` | The public query representation, a draft, with its binary and text forms (spec doc 05 §7) |
+| `kontor-sql` | `no_std` | Parser for key-value and core relational SQL (spec doc 05, D-199) |
+| `kontor-query` | `no_std` | Plans queries with their tables' policies, and runs them on decrypted rows |
 | `kontor-client` | `no_std` | Client: keys, encryption, verified reads, deterministic cross-checked rebuilds, subjects and shreds, offline writes, re-keying (spec docs 04, 14, 15 §9) |
 | `kontor-kv` | `no_std` | Single-process engine: a client and a storage node in one, with crash recovery (`ENGINE.md`) |
 | `kontor-host-std` | `std` | Capabilities on a Unix host: file-backed `BlockStore` with `fsync` durability, OS entropy, system clocks; the composition root's building blocks (D-67) |

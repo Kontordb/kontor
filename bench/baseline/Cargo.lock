@@ -1235,8 +1235,10 @@ version = "0.0.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
+ "kontor-ir",
  "kontor-log",
  "kontor-page",
+ "kontor-query",
  "kontor-types",
  "kontor-witness",
 ]
@@ -1279,6 +1281,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kontor-ir"
+version = "0.0.0"
+
+[[package]]
 name = "kontor-kv"
 version = "0.0.0"
 dependencies = [
@@ -1317,6 +1323,14 @@ version = "0.0.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
+ "kontor-types",
+]
+
+[[package]]
+name = "kontor-query"
+version = "0.0.0"
+dependencies = [
+ "kontor-ir",
  "kontor-types",
 ]
 

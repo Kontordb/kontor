@@ -141,6 +141,20 @@ pub enum Body<S: CipherSuite> {
         /// Older ones that end now.
         withdrawn: Vec<S::Digest>,
     },
+    /// Sets the domain's tables.
+    Schema(Schema<S::Digest>),
+}
+
+/// Where the statements are that made the domain's tables. Everyone who can
+/// write to the partition could change them there, so only this version counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Schema<D> {
+    /// The partition.
+    pub partition: PartitionId,
+    /// The version.
+    pub version: Version,
+    /// Their hash, which says nothing about them.
+    pub hash: D,
 }
 
 /// The longest request for passes.
@@ -310,6 +324,12 @@ impl<S: CipherSuite> Body<S> {
                 write_digests::<S>(w, issued)?;
                 write_digests::<S>(w, withdrawn)?;
             }
+            Self::Schema(s) => {
+                w.u8(22)
+                    .put(&s.partition.to_bytes())
+                    .put(&s.version.to_be_bytes())
+                    .put(s.hash.as_ref());
+            }
         }
         Ok(())
     }
@@ -412,6 +432,12 @@ impl<S: CipherSuite> Body<S> {
                 issued: read_digests::<S>(r)?,
                 withdrawn: read_digests::<S>(r)?,
             },
+            22 => Self::Schema(Schema {
+                partition: PartitionId::from_bytes(r.array()?),
+                version: Version::from_be_bytes(r.array()?),
+                hash: S::Digest::from_slice(r.take(<S::Digest as DigestBytes>::LEN)?)
+                    .ok_or(KvError::Corrupt)?,
+            }),
             _ => return Err(KvError::Corrupt),
         })
     }
@@ -518,6 +544,7 @@ pub struct Control<S: CipherSuite> {
     auditor: Option<alloc::boxed::Box<EncapsKey>>,
     requests: BTreeMap<AuthorId, Vec<u8>>,
     passes: BTreeMap<S::Digest, LogTime>,
+    schema: Option<Schema<S::Digest>>,
 }
 
 /// A principal's ID: its key ID.
@@ -555,6 +582,7 @@ impl<S: CipherSuite> Control<S> {
             auditor: None,
             requests: BTreeMap::new(),
             passes: BTreeMap::new(),
+            schema: None,
         }
     }
 
@@ -586,6 +614,11 @@ impl<S: CipherSuite> Control<S> {
     /// How lost keys can be recovered, if a plan was ever set.
     pub fn recovery(&self) -> Option<&Recovery<S>> {
         self.recovery.as_deref()
+    }
+
+    /// Where the domain's tables are defined.
+    pub const fn schema(&self) -> Option<&Schema<S::Digest>> {
+        self.schema.as_ref()
     }
 
     /// Seals requests for passes to the auditor.
@@ -790,7 +823,9 @@ impl<S: CipherSuite> Control<S> {
                 }
                 true
             }
-            Body::ShredComplete { partition, .. } => self.partitions.contains_key(partition),
+            Body::ShredComplete { partition, .. } | Body::Schema(Schema { partition, .. }) => {
+                self.partitions.contains_key(partition)
+            }
             Body::Heartbeat | Body::Group(_) | Body::Auditor(_) | Body::Passes { .. } => true,
             Body::Request(m) => self.auditor.is_some() && m.len() <= MAX_REQUEST,
             Body::Keys { rekey, .. } => rekey.is_none_or(|p| self.partitions.contains_key(&p)),
@@ -956,6 +991,7 @@ impl<S: CipherSuite> Control<S> {
                 // Nobody can open them any more.
                 self.requests.clear();
             }
+            Body::Schema(s) => self.schema = Some(*s),
             Body::Request(m) => {
                 self.requests.insert(e.signer, m.clone());
             }

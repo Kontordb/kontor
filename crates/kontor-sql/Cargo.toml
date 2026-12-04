@@ -1,0 +1,15 @@
+[package]
+name = "kontor-sql"
+description = "Kontor's SQL front-end: key-value and core relational SQL, compiled to the query representation (spec doc 05, D-199)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-ir = { path = "../kontor-ir" }
+
+[lints]
+workspace = true

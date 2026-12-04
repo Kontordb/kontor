@@ -12,6 +12,7 @@ extern crate std;
 
 pub mod audit;
 mod client;
+pub mod database;
 mod domains;
 pub mod group;
 mod keys;

@@ -1,0 +1,700 @@
+//! Turns statements into steps whose names are resolved, with the policies of
+//! their tables, and finds which rows they need.
+
+use alloc::borrow::ToOwned as _;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::OnceCell;
+use core::mem;
+
+use kontor_ir::{Action, Expr as Ir, Join, Op, Query, Statement, Step as IrStep, Table, Value};
+
+use crate::eval::{Env, Expr, Step, Sub, eval, holds, parts, run, truth};
+use crate::row::{fits, key, write};
+use crate::{Catalog, QueryError, Row, TableInfo};
+
+/// Queries and expressions nest at most this deep, with their policies.
+const DEPTH: u32 = 100;
+
+/// Rows that a plan needs. It can be given more.
+#[derive(Debug)]
+pub struct Scan {
+    /// The table.
+    pub table: Table,
+    /// What the sealed columns have to be, where that is known.
+    pub sealed: Vec<Option<Value>>,
+    /// Where they start.
+    pub lo: Vec<u8>,
+    /// Where they end, or `None` for the one row at the start.
+    pub hi: Option<Vec<u8>>,
+    /// Columns that are compared with values.
+    bounds: Vec<(usize, Op, Value)>,
+}
+
+/// A changed row.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Change {
+    /// The row before, unless it is new.
+    pub old: Option<Row>,
+    /// The row after, unless it is removed.
+    pub new: Option<Row>,
+}
+
+/// A statement that is ready to run.
+#[derive(Debug)]
+pub struct Plan {
+    /// The names of the results.
+    pub columns: Vec<String>,
+    /// The rows it needs.
+    pub scans: Vec<Scan>,
+    steps: Vec<Step>,
+    write: Option<Write>,
+}
+
+/// How rows are written.
+#[derive(Debug)]
+struct Write {
+    table: Table,
+    kind: Kind,
+    columns: Vec<(String, kontor_ir::Type, bool)>,
+    checks: Vec<Expr>,
+    allowed: Option<Expr>,
+}
+
+#[derive(Debug)]
+enum Kind {
+    /// Where each value goes.
+    Insert(Vec<usize>),
+    /// Which columns get which values.
+    Update(Vec<(usize, Expr)>),
+    Delete,
+}
+
+impl Plan {
+    /// Plans a statement for `principal`.
+    pub fn new(
+        catalog: &Catalog,
+        s: &Statement,
+        params: &[Value],
+        principal: &[u8],
+    ) -> Result<Self, QueryError> {
+        let mut p = Planner {
+            catalog,
+            params,
+            principal,
+            scans: Vec::new(),
+            depth: DEPTH,
+            reach: usize::MAX,
+        };
+        let (steps, columns, write) = match s {
+            Statement::Select(q) => {
+                let out = p.query(q, None)?;
+                let names = out.columns.iter().map(|c| last(c).to_owned()).collect();
+                (out.steps, names, None)
+            }
+            Statement::Insert(table, columns, q) => {
+                let t = catalog.table(table)?;
+                let mut to = Vec::new();
+                for c in columns {
+                    let i = t.column(c)?;
+                    if to.contains(&i) {
+                        return Err(QueryError::Ambiguous(c.clone()));
+                    }
+                    to.push(i);
+                }
+                let out = p.query(q, None)?;
+                if out.columns.len() != to.len() {
+                    return Err(QueryError::Shape);
+                }
+                let w = p.write(t, Kind::Insert(to), Action::Insert)?;
+                (out.steps, Vec::new(), Some(w))
+            }
+            Statement::Update(table, set, filter) => {
+                let t = catalog.table(table)?;
+                let out = p.matching(t, filter, Action::Update)?;
+                let scope = Scope::new(&out.columns, None);
+                let mut to: Vec<(usize, Expr)> = Vec::new();
+                for (c, e) in set {
+                    let i = t.column(c)?;
+                    if to.iter().any(|(j, _)| *j == i) {
+                        return Err(QueryError::Ambiguous(c.clone()));
+                    }
+                    to.push((i, p.expr(e, &scope)?));
+                }
+                let w = p.write(t, Kind::Update(to), Action::Update)?;
+                (out.steps, Vec::new(), Some(w))
+            }
+            Statement::Delete(table, filter) => {
+                let t = catalog.table(table)?;
+                let out = p.matching(t, filter, Action::Delete)?;
+                let w = p.write(t, Kind::Delete, Action::Delete)?;
+                (out.steps, Vec::new(), Some(w))
+            }
+            Statement::CreateKeyspace(_)
+            | Statement::CreateTable(_)
+            | Statement::DropTable(_)
+            | Statement::CreatePartition(..)
+            | Statement::CreatePolicy(_) => return Err(QueryError::Shape),
+        };
+        let mut scans = p.scans;
+        for s in &mut scans {
+            s.narrow(catalog.table(&s.table)?);
+        }
+        Ok(Self {
+            columns,
+            scans,
+            steps,
+            write,
+        })
+    }
+
+    /// The table it writes to.
+    pub fn table(&self) -> Option<&Table> {
+        self.write.as_ref().map(|w| &w.table)
+    }
+
+    /// The resulting rows, or for a write the rows it is about. `loaded` has the
+    /// rows for each scan.
+    pub fn rows(&self, loaded: &[Vec<Row>]) -> Result<Vec<Row>, QueryError> {
+        run(&self.steps, None, loaded)
+    }
+
+    /// What a write changes. `loaded` has the rows for each scan.
+    pub fn changes(&self, loaded: &[Vec<Row>]) -> Result<Vec<Change>, QueryError> {
+        const fn env<'a>(row: &'a [Value], loaded: &'a [Vec<Row>]) -> Env<'a> {
+            Env {
+                row,
+                outer: None,
+                loaded,
+            }
+        }
+        let w = self.write.as_ref().ok_or(QueryError::Shape)?;
+        let mut out = Vec::new();
+        for row in self.rows(loaded)? {
+            let change = match &w.kind {
+                Kind::Delete => Change {
+                    old: Some(row),
+                    new: None,
+                },
+                Kind::Insert(to) => {
+                    let mut new: Row = w.columns.iter().map(|_| Value::Null).collect();
+                    for (i, v) in to.iter().zip(row) {
+                        *new.get_mut(*i).ok_or(QueryError::Corrupt)? = v;
+                    }
+                    Change {
+                        old: None,
+                        new: Some(new),
+                    }
+                }
+                Kind::Update(set) => {
+                    let mut new = row.clone();
+                    for (i, e) in set {
+                        let v = eval(e, &env(&row, loaded))?;
+                        *new.get_mut(*i).ok_or(QueryError::Corrupt)? = v;
+                    }
+                    Change {
+                        old: Some(row),
+                        new: Some(new),
+                    }
+                }
+            };
+            if let Some(new) = &change.new {
+                w.check(new, &env(new, loaded))?;
+            }
+            out.push(change);
+        }
+        Ok(out)
+    }
+}
+
+impl Write {
+    fn check(&self, row: &[Value], env: &Env<'_>) -> Result<(), QueryError> {
+        for ((name, ty, nullable), v) in self.columns.iter().zip(row) {
+            if *v == Value::Null {
+                if !nullable {
+                    return Err(QueryError::Null(name.clone()));
+                }
+            } else if !fits(*ty, v) {
+                return Err(QueryError::Type);
+            }
+        }
+        for c in &self.checks {
+            if truth(&eval(c, env)?)? == Some(false) {
+                return Err(QueryError::Check);
+            }
+        }
+        match &self.allowed {
+            Some(a) if !holds(a, env)? => Err(QueryError::Forbidden),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Scan {
+    /// Finds where the rows are.
+    fn narrow(&mut self, t: &TableInfo) {
+        let is = |i: usize, ops: &[Op]| {
+            let mut bounds = self.bounds.iter();
+            let found = bounds.find(|(j, op, _)| *j == i && ops.contains(op));
+            found.map(|(.., v)| v.clone())
+        };
+        self.sealed = t.sealed.iter().map(|i| is(*i, &[Op::Eq])).collect();
+        let mut values = Vec::new();
+        let mut rest = t.key.iter();
+        let next = loop {
+            let Some(i) = rest.next() else { break None };
+            match is(*i, &[Op::Eq]) {
+                Some(v) => values.push(v),
+                None => break Some(*i),
+            }
+        };
+        self.lo = key(t, &values);
+        let Some(i) = next else {
+            self.hi = None;
+            return;
+        };
+        let mut hi = self.lo.clone();
+        if let Some(v) = is(i, &[Op::Gt, Op::Ge]) {
+            write(&mut self.lo, &v);
+        }
+        if let Some(v) = is(i, &[Op::Lt, Op::Le]) {
+            write(&mut hi, &v);
+        }
+        self.hi = Some(after(hi));
+    }
+}
+
+/// Where keys end that start with this.
+fn after(mut prefix: Vec<u8>) -> Vec<u8> {
+    while let Some(b) = prefix.pop() {
+        if let Some(b) = b.checked_add(1) {
+            prefix.push(b);
+            break;
+        }
+    }
+    prefix
+}
+
+/// Whether `e` makes sense for a table's rows.
+pub(crate) fn check_row_expr(catalog: &Catalog, t: &TableInfo, e: &Ir) -> Result<(), QueryError> {
+    let mut p = Planner {
+        catalog,
+        params: &[],
+        principal: &[],
+        scans: Vec::new(),
+        depth: DEPTH,
+        reach: usize::MAX,
+    };
+    let columns = columns(t, &t.schema.table.name);
+    p.expr(e, &Scope::new(&columns, None)).map(drop)
+}
+
+/// The columns that names can refer to, from the inside out.
+struct Scope<'a> {
+    columns: &'a [String],
+    outer: Option<&'a Self>,
+    level: usize,
+}
+
+impl<'a> Scope<'a> {
+    const fn new(columns: &'a [String], outer: Option<&'a Self>) -> Self {
+        let level = match outer {
+            Some(o) => o.level.saturating_add(1),
+            None => 0,
+        };
+        Self {
+            columns,
+            outer,
+            level,
+        }
+    }
+}
+
+struct Planner<'a> {
+    catalog: &'a Catalog,
+    params: &'a [Value],
+    principal: &'a [u8],
+    scans: Vec<Scan>,
+    depth: u32,
+    /// The outermost level that the current query uses.
+    reach: usize,
+}
+
+/// A planned query.
+struct Planned {
+    steps: Vec<Step>,
+    columns: Vec<String>,
+    /// Scans whose rows are still whole, and where their columns start.
+    open: Vec<(usize, usize)>,
+}
+
+fn last(column: &str) -> &str {
+    column.rsplit_once('.').map_or(column, |(_, c)| c)
+}
+
+fn columns(t: &TableInfo, name: &str) -> Vec<String> {
+    let all = t.schema.columns.iter();
+    all.map(|c| format!("{name}.{}", c.name)).collect()
+}
+
+impl Planner<'_> {
+    fn deeper<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
+        let outer = self.depth;
+        self.depth = outer.checked_sub(1).ok_or(QueryError::Depth)?;
+        let out = f(self);
+        self.depth = outer;
+        out
+    }
+
+    /// How to write rows of `t`.
+    fn write(&mut self, t: &TableInfo, kind: Kind, action: Action) -> Result<Write, QueryError> {
+        let names = columns(t, &t.schema.table.name);
+        let scope = Scope::new(&names, None);
+        let checks = t.schema.checks.iter();
+        let checks = checks.map(|c| self.expr(c, &scope));
+        Ok(Write {
+            table: t.schema.table.clone(),
+            kind,
+            columns: t
+                .schema
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.ty, c.nullable))
+                .collect(),
+            checks: checks.collect::<Result<_, _>>()?,
+            allowed: match t.allowed(action) {
+                Some(e) => Some(self.expr(&e, &scope)?),
+                None => None,
+            },
+        })
+    }
+
+    /// The rows of `t` that a write is about.
+    fn matching(
+        &mut self,
+        t: &TableInfo,
+        filter: &Ir,
+        action: Action,
+    ) -> Result<Planned, QueryError> {
+        let mut out = self.scan(&t.schema.table, &t.schema.table.name)?;
+        for e in t.allowed(action).iter().chain([filter]) {
+            self.filter(&mut out, e, None)?;
+        }
+        Ok(out)
+    }
+
+    fn scan(&mut self, table: &Table, name: &str) -> Result<Planned, QueryError> {
+        let t = self.catalog.table(table)?;
+        let i = self.scans.len();
+        self.scans.push(Scan {
+            table: table.clone(),
+            sealed: Vec::new(),
+            lo: Vec::new(),
+            hi: None,
+            bounds: Vec::new(),
+        });
+        let mut out = Planned {
+            steps: vec![Step::Scan(i)],
+            columns: columns(t, &table.name),
+            open: vec![(i, 0)],
+        };
+        if let Some(e) = t.allowed(Action::Select) {
+            // A policy means the table itself, whatever the query calls it.
+            let reach = self.reach;
+            self.deeper(|p| p.filter(&mut out, &e, None))?;
+            self.reach = reach;
+        }
+        out.columns = columns(t, name);
+        Ok(out)
+    }
+
+    fn filter(
+        &mut self,
+        out: &mut Planned,
+        e: &Ir,
+        outer: Option<&Scope<'_>>,
+    ) -> Result<(), QueryError> {
+        let e = self.expr(e, &Scope::new(&out.columns, outer))?;
+        self.narrow(&e, &out.open);
+        out.steps.push(Step::Filter(e));
+        Ok(())
+    }
+
+    /// Notes which rows `e` can be true for. It is never true for nulls, so this
+    /// works for the right side of a left join too.
+    fn narrow(&mut self, e: &Expr, open: &[(usize, usize)]) {
+        for part in parts(e) {
+            let Expr::Call(op, args) = part else { continue };
+            let (op, cell, v) = match args.as_slice() {
+                [Expr::Cell(0, i), Expr::Value(v)] => (*op, *i, v),
+                [Expr::Value(v), Expr::Cell(0, i)] => {
+                    let op = match op {
+                        Op::Lt => Op::Gt,
+                        Op::Le => Op::Ge,
+                        Op::Gt => Op::Lt,
+                        Op::Ge => Op::Le,
+                        op => *op,
+                    };
+                    (op, *i, v)
+                }
+                _ => continue,
+            };
+            let known = matches!(op, Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge);
+            let from = open.iter().filter(|(_, start)| *start <= cell);
+            let Some((scan, start)) = from.max_by_key(|(_, start)| *start) else {
+                continue;
+            };
+            let Some(scan) = self.scans.get_mut(*scan) else {
+                continue;
+            };
+            let i = cell.saturating_sub(*start);
+            let t = self.catalog.table(&scan.table).ok();
+            let column = t.and_then(|t| t.schema.columns.get(i));
+            if known && column.is_some_and(|c| fits(c.ty, v)) {
+                scan.bounds.push((i, op, v.clone()));
+            }
+        }
+    }
+
+    fn query(&mut self, q: &Query, outer: Option<&Scope<'_>>) -> Result<Planned, QueryError> {
+        self.deeper(|p| {
+            let (first, rest) = q.0.split_first().ok_or(QueryError::Shape)?;
+            let mut out = p.first(first, outer)?;
+            for step in rest {
+                p.step(step, &mut out, outer)?;
+            }
+            Ok(out)
+        })
+    }
+
+    fn first(&mut self, s: &IrStep, outer: Option<&Scope<'_>>) -> Result<Planned, QueryError> {
+        match s {
+            IrStep::Scan(t, name) => self.scan(t, name),
+            IrStep::Values(names, rows) => {
+                if rows.iter().any(|r| r.len() != names.len()) {
+                    return Err(QueryError::Shape);
+                }
+                let scope = Scope::new(&[], outer);
+                let rows = rows.iter().map(|r| self.exprs(r, &scope));
+                Ok(Planned {
+                    steps: vec![Step::Values(rows.collect::<Result<_, _>>()?)],
+                    columns: names.clone(),
+                    open: Vec::new(),
+                })
+            }
+            IrStep::From(q, name) => {
+                let q = self.query(q, outer)?;
+                let named = |c: &String| format!("{name}.{}", last(c));
+                Ok(Planned {
+                    columns: q.columns.iter().map(named).collect(),
+                    steps: vec![Step::From(q.steps)],
+                    open: Vec::new(),
+                })
+            }
+            _ => Err(QueryError::Shape),
+        }
+    }
+
+    fn step(
+        &mut self,
+        s: &IrStep,
+        out: &mut Planned,
+        outer: Option<&Scope<'_>>,
+    ) -> Result<(), QueryError> {
+        let names =
+            |l: &[(String, Ir)]| -> Vec<String> { l.iter().map(|(n, _)| n.clone()).collect() };
+        let before = mem::take(&mut out.columns);
+        let scope = Scope::new(&before, outer);
+        let mut open = Vec::new();
+        let step = match s {
+            IrStep::Scan(..) | IrStep::Values(..) | IrStep::From(..) => {
+                return Err(QueryError::Shape);
+            }
+            IrStep::Filter(e) => {
+                let e = self.expr(e, &scope)?;
+                open = mem::take(&mut out.open);
+                self.narrow(&e, &open);
+                Step::Filter(e)
+            }
+            IrStep::Join(kind, q, on) => {
+                let other = self.query(q, outer)?;
+                let start = before.len();
+                let mut both = before.clone();
+                both.extend(other.columns.iter().cloned());
+                let on = self.expr(on, &Scope::new(&both, outer))?;
+                let shifted = |(scan, at): &(usize, usize)| (*scan, at.saturating_add(start));
+                let right: Vec<_> = other.open.iter().map(shifted).collect();
+                // A left join keeps left rows that do not match.
+                open = mem::take(&mut out.open);
+                let left = *kind == Join::Left;
+                let mut can = if left { Vec::new() } else { open.clone() };
+                can.extend(right.iter().copied());
+                self.narrow(&on, &can);
+                let equal = parts(&on).into_iter().filter_map(|e| match e {
+                    Expr::Call(Op::Eq, args) => match args.as_slice() {
+                        [Expr::Cell(0, a), Expr::Cell(0, b)] => {
+                            let (a, b) = (*a.min(b), *a.max(b));
+                            let b = b.checked_sub(start)?;
+                            (a < start).then_some((a, b))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let equal = equal.collect();
+                open.extend(right);
+                out.columns = both;
+                Step::Join {
+                    left,
+                    width: other.columns.len(),
+                    other: other.steps,
+                    equal,
+                    on,
+                }
+            }
+            IrStep::Group(keys, folds) => {
+                for (name, e) in keys {
+                    // A column can still be called by its table.
+                    let full = match e {
+                        Ir::Column(c) if c == name => match self.resolve(c, &scope)? {
+                            (0, i) => before.get(i),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    out.columns.push(full.unwrap_or(name).clone());
+                }
+                let keys = keys.iter().map(|(_, e)| self.expr(e, &scope));
+                let keys = keys.collect::<Result<_, _>>()?;
+                let mut of = Vec::new();
+                for (name, f, e) in folds {
+                    out.columns.push(name.clone());
+                    let e = e.as_ref().map(|e| self.expr(e, &scope));
+                    of.push((*f, e.transpose()?));
+                }
+                Step::Group(keys, of)
+            }
+            IrStep::Project(items) => {
+                out.columns = names(items);
+                let items = items.iter().map(|(_, e)| self.expr(e, &scope));
+                Step::Project(items.collect::<Result<_, _>>()?)
+            }
+            IrStep::Sort(by) => {
+                let by = by.iter().map(|(e, d)| Ok((self.expr(e, &scope)?, *d)));
+                Step::Sort(by.collect::<Result<_, QueryError>>()?)
+            }
+            IrStep::Distinct => Step::Distinct,
+            IrStep::Limit(n, skip) => {
+                let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+                Step::Limit(n.map_or(usize::MAX, size), size(*skip))
+            }
+            IrStep::Union(q) => {
+                let other = self.query(q, outer)?;
+                if other.columns.len() != before.len() {
+                    return Err(QueryError::Shape);
+                }
+                Step::Union(other.steps)
+            }
+        };
+        out.open = open;
+        if out.columns.is_empty() && !matches!(s, IrStep::Project(_) | IrStep::Group(..)) {
+            out.columns = before;
+        }
+        out.steps.push(step);
+        Ok(())
+    }
+
+    fn resolve(&mut self, name: &str, scope: &Scope<'_>) -> Result<(usize, usize), QueryError> {
+        let mut at = Some(scope);
+        let mut up = 0usize;
+        while let Some(s) = at {
+            let is = |c: &&String| {
+                c.as_str() == name
+                    || c.strip_suffix(name)
+                        .is_some_and(|table| table.ends_with('.'))
+            };
+            let mut found = s.columns.iter().enumerate().filter(|(_, c)| is(c));
+            if let Some((i, _)) = found.next() {
+                if found.next().is_some() {
+                    return Err(QueryError::Ambiguous(name.into()));
+                }
+                self.reach = self.reach.min(s.level);
+                return Ok((up, i));
+            }
+            up = up.saturating_add(1);
+            at = s.outer;
+        }
+        Err(QueryError::Unknown(name.into()))
+    }
+
+    fn exprs(&mut self, es: &[Ir], scope: &Scope<'_>) -> Result<Vec<Expr>, QueryError> {
+        es.iter().map(|e| self.expr(e, scope)).collect()
+    }
+
+    fn expr(&mut self, e: &Ir, scope: &Scope<'_>) -> Result<Expr, QueryError> {
+        self.deeper(|p| {
+            Ok(match e {
+                Ir::Value(v) => Expr::Value(v.clone()),
+                Ir::Param(n) => {
+                    let i = usize::try_from(*n).ok().and_then(|n| n.checked_sub(1));
+                    let v = i.and_then(|i| p.params.get(i));
+                    Expr::Value(v.ok_or(QueryError::Param(*n))?.clone())
+                }
+                Ir::Column(c) => {
+                    let (up, i) = p.resolve(c, scope)?;
+                    Expr::Cell(up, i)
+                }
+                Ir::Call(Op::Principal, args) if args.is_empty() => {
+                    Expr::Value(Value::Bytes(p.principal.to_vec()))
+                }
+                Ir::Call(op, args) => {
+                    let right = match op {
+                        Op::And | Op::Or => true,
+                        Op::In | Op::Coalesce | Op::Case => !args.is_empty(),
+                        Op::Principal => false,
+                        Op::Not | Op::IsNull | Op::Lower | Op::Upper | Op::Length | Op::Abs => {
+                            args.len() == 1
+                        }
+                        Op::Sub => matches!(args.len(), 1 | 2),
+                        _ => args.len() == 2,
+                    };
+                    if !right {
+                        return Err(QueryError::Type);
+                    }
+                    Expr::Call(*op, p.exprs(args, scope)?)
+                }
+                Ir::Scalar(q) => Expr::Scalar(p.sub(q, scope, Some(1))?),
+                Ir::Exists(q) => Expr::Exists(p.sub(q, scope, None)?),
+                Ir::Within(e, q) => {
+                    let e = Box::new(p.expr(e, scope)?);
+                    Expr::Within(e, p.sub(q, scope, Some(1))?)
+                }
+            })
+        })
+    }
+
+    fn sub(
+        &mut self,
+        q: &Query,
+        scope: &Scope<'_>,
+        width: Option<usize>,
+    ) -> Result<Sub, QueryError> {
+        let outer = mem::replace(&mut self.reach, usize::MAX);
+        let q = self.query(q, Some(scope))?;
+        let same = self.reach > scope.level;
+        self.reach = self.reach.min(outer);
+        if width.is_some_and(|w| w != q.columns.len()) {
+            return Err(QueryError::Shape);
+        }
+        Ok(Sub {
+            steps: q.steps,
+            same: same.then(OnceCell::new),
+        })
+    }
+}

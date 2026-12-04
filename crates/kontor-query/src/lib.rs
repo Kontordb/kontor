@@ -1,0 +1,71 @@
+//! Runs queries on a client (spec doc 05, D-20).
+//!
+//! A query is planned against the [`Catalog`], which adds the tables' policies
+//! (D-79). The plan says which rows to load, and then runs without further
+//! reads.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use kontor_ir::{IrError, Value};
+
+mod catalog;
+mod eval;
+mod plan;
+mod row;
+
+pub use catalog::{Catalog, Place, TableInfo};
+pub use plan::{Change, Plan, Scan};
+pub use row::{key, read_row, write_row};
+
+/// A row's values.
+pub type Row = Vec<Value>;
+
+/// Why a statement cannot run.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum QueryError {
+    /// Nothing has this name.
+    Unknown(String),
+    /// Several things have this name.
+    Ambiguous(String),
+    /// Something with this name exists already.
+    Exists(String),
+    /// A value has the wrong type, or a function the wrong arguments.
+    Type,
+    /// A number is out of range.
+    Range,
+    /// There is no value for this parameter.
+    Param(u32),
+    /// A column that needs a value has none.
+    Null(String),
+    /// A check failed.
+    Check,
+    /// A policy forbids it.
+    Forbidden,
+    /// A query has more than one row or column where one value is needed, or
+    /// rows that do not match.
+    Shape,
+    /// It nests too deeply.
+    Depth,
+    /// The stored form of something is malformed.
+    Corrupt,
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl core::error::Error for QueryError {}
+
+impl From<IrError> for QueryError {
+    fn from(_: IrError) -> Self {
+        Self::Corrupt
+    }
+}

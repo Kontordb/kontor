@@ -1,0 +1,409 @@
+//! Queries over rows in memory.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "test-only crate: a panic is a test failure (D-76)"
+)]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+
+use kontor_ir::Value::{Bool, Bytes, Int, Null, Text};
+use kontor_ir::{Statement, Table, Value};
+use kontor_query::{Catalog, Place, Plan, QueryError, Row, key, read_row, write_row};
+use kontor_types::{DomainId, PartitionId};
+
+const ME: &[u8] = b"me";
+
+#[derive(Default)]
+struct Db {
+    catalog: Catalog,
+    rows: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// How many rows the last statement loaded.
+    loaded: usize,
+}
+
+fn text(s: &str) -> Value {
+    Text(s.into())
+}
+
+impl Db {
+    fn new(schema: &[&str]) -> Self {
+        let mut db = Self::default();
+        for s in schema {
+            db.run(s, &[]).unwrap();
+        }
+        db
+    }
+
+    fn run(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>, QueryError> {
+        let s = kontor_sql::parse(sql).unwrap();
+        let ddl = matches!(
+            s,
+            Statement::CreateKeyspace(_)
+                | Statement::CreateTable(_)
+                | Statement::DropTable(_)
+                | Statement::CreatePartition(..)
+                | Statement::CreatePolicy(_)
+        );
+        if ddl {
+            let place = Place {
+                domain: DomainId::from_bytes([0; 16]),
+                partition: PartitionId::from_bytes([0; 16]),
+            };
+            return self.catalog.apply(&s, Some(place)).map(|()| Vec::new());
+        }
+        let plan = Plan::new(&self.catalog, &s, params, ME)?;
+        let mut loaded = Vec::new();
+        for s in &plan.scans {
+            let t = self.catalog.table(&s.table)?;
+            let hi = s.hi.clone().unwrap_or_else(|| [&s.lo[..], &[0]].concat());
+            let rows = self.rows.range(s.lo.clone()..hi);
+            let rows: Result<Vec<Row>, _> = rows.map(|(k, v)| read_row(t, k, v)).collect();
+            loaded.push(rows?);
+        }
+        self.loaded = loaded.iter().map(Vec::len).sum();
+        let Some(table) = plan.table() else {
+            return plan.rows(&loaded);
+        };
+        let t = self.catalog.table(table)?;
+        let changes = plan.changes(&loaded)?;
+        for old in changes.iter().filter_map(|c| c.old.as_ref()) {
+            self.rows.remove(&write_row(t, old).0);
+        }
+        for new in changes.iter().filter_map(|c| c.new.as_ref()) {
+            let (k, v) = write_row(t, new);
+            assert_eq!(read_row(t, &k, &v).as_ref(), Ok(new));
+            self.rows.insert(k, v);
+        }
+        Ok(Vec::new())
+    }
+
+    fn check(&mut self, sql: &str, want: &[&[Value]]) {
+        let got = self.run(sql, &[]);
+        let want: Vec<Row> = want.iter().map(|r| r.to_vec()).collect();
+        assert_eq!(got, Ok(want), "{sql}");
+    }
+}
+
+fn shop() -> Db {
+    Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.people (id INT PRIMARY KEY, name TEXT NOT NULL, age INT)",
+        "CREATE TABLE s.orders (person INT, n INT, amount INT CHECK (amount > 0), PRIMARY KEY (person, n))",
+        "INSERT INTO s.people (id, name, age) VALUES (1, 'Ann', 30), (2, 'Bo', NULL), (3, 'Cy', 20)",
+        "INSERT INTO s.orders (person, n, amount) VALUES (1, 1, 10), (1, 2, 20), (3, 1, 5), (-4, 1, 7)",
+    ])
+}
+
+#[test]
+fn answers() {
+    let mut db = shop();
+    db.check(
+        "SELECT name FROM s.people WHERE age > 20",
+        &[&[text("Ann")]],
+    );
+    db.check(
+        "SELECT id FROM s.people WHERE NOT age > 20 OR age IS NULL",
+        &[&[Int(2)], &[Int(3)]],
+    );
+    db.check(
+        "SELECT name, sum(amount) total, count(*) FROM s.people p JOIN s.orders o ON o.person = p.id GROUP BY name ORDER BY total DESC",
+        &[&[text("Ann"), Int(30), Int(2)], &[text("Cy"), Int(5), Int(1)]],
+    );
+    db.check(
+        "SELECT p.id, o.amount FROM s.people p LEFT JOIN s.orders o ON o.person = p.id AND o.n = 1",
+        &[&[Int(1), Int(10)], &[Int(2), Null], &[Int(3), Int(5)]],
+    );
+    // Conditions on the left side do not remove rows from a left join.
+    db.check(
+        "SELECT p.id, o.n FROM s.people p LEFT JOIN s.orders o ON o.person = p.id AND p.id = 3",
+        &[&[Int(1), Null], &[Int(2), Null], &[Int(3), Int(1)]],
+    );
+    db.check(
+        "SELECT p.id FROM s.people p LEFT JOIN s.orders o ON o.person = p.id WHERE o.person = 3",
+        &[&[Int(3)]],
+    );
+    db.check(
+        "SELECT name FROM s.people p WHERE EXISTS (SELECT * FROM s.orders WHERE person = p.id AND amount >= 20)",
+        &[&[text("Ann")]],
+    );
+    db.check(
+        "SELECT (SELECT max(amount) FROM s.orders WHERE person = p.id) m FROM s.people p ORDER BY m, id",
+        &[&[Null], &[Int(5)], &[Int(20)]],
+    );
+    db.check(
+        "SELECT id FROM s.people WHERE id IN (SELECT person FROM s.orders)",
+        &[&[Int(1)], &[Int(3)]],
+    );
+    // A null among the values makes it unknown whether others are in there.
+    db.check(
+        "SELECT id FROM s.people WHERE 7 NOT IN (SELECT age FROM s.people)",
+        &[],
+    );
+    db.check(
+        "SELECT id FROM s.people WHERE age NOT IN (30)",
+        &[&[Int(3)]],
+    );
+    db.check(
+        "SELECT count(*), count(age), sum(age), min(name), max(age) FROM s.people",
+        &[&[Int(3), Int(2), Int(50), text("Ann"), Int(30)]],
+    );
+    db.check(
+        "SELECT count(*), sum(age) FROM s.people WHERE id > 9",
+        &[&[Int(0), Null]],
+    );
+    db.check("SELECT age FROM s.people WHERE id > 9 GROUP BY age", &[]);
+    db.check(
+        "SELECT p.name FROM s.people p GROUP BY name HAVING min(age) > 25",
+        &[&[text("Ann")]],
+    );
+    db.check(
+        "SELECT id FROM s.people UNION SELECT person FROM s.orders ORDER BY id DESC LIMIT 2 OFFSET 1",
+        &[&[Int(2)], &[Int(1)]],
+    );
+    db.check(
+        "SELECT q.n FROM (SELECT count(*) n FROM s.people) q WHERE n = 3",
+        &[&[Int(3)]],
+    );
+    db.check(
+        "SELECT 7 / -2, 7 % -2, -7 % 2, 'a' || 'b'",
+        &[&[Int(-3), Int(1), Int(-1), text("ab")]],
+    );
+    db.check(
+        "SELECT CASE WHEN NULL THEN 1 WHEN true THEN 2 END, coalesce(NULL, 3)",
+        &[&[Int(2), Int(3)]],
+    );
+    for (s, p, want) in [
+        ("", "", true),
+        ("", "%", true),
+        ("", "_", false),
+        ("abc", "a%", true),
+        ("abc", "%b%", true),
+        ("abc", "%b", false),
+        ("aXbXc", "a%X_", true),
+        ("aab", "%ab", true),
+        ("abc", "abc%%", true),
+        ("aé", "a_", true),
+    ] {
+        let got = db.run("SELECT $1 LIKE $2", &[text(s), text(p)]);
+        assert_eq!(got, Ok(vec![vec![Bool(want)]]), "{s} {p}");
+    }
+}
+
+#[test]
+fn loads_only_what_it_needs() {
+    let mut db = shop();
+    for (sql, want) in [
+        ("SELECT * FROM s.orders", 4),
+        ("SELECT * FROM s.orders WHERE person = 1", 2),
+        ("SELECT * FROM s.orders WHERE 1 = person AND n = 2", 1),
+        ("SELECT * FROM s.orders WHERE person < 0", 1),
+        ("SELECT * FROM s.orders WHERE person > 1", 3),
+        ("SELECT * FROM s.orders WHERE person > 1 AND person <= 2", 2),
+        ("SELECT * FROM s.orders WHERE person = 1 OR n = 2", 4),
+        (
+            "SELECT * FROM s.people p JOIN s.orders o ON p.id = o.person WHERE p.id = 1 AND o.person = 1",
+            3,
+        ),
+        (
+            "UPDATE s.orders SET amount = 9 WHERE person = 1 AND n = 1",
+            1,
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM s.people LIMIT 1) p WHERE id = 3",
+            3,
+        ),
+    ] {
+        db.run(sql, &[]).unwrap();
+        assert_eq!(db.loaded, want, "{sql}");
+    }
+}
+
+#[test]
+fn writes() {
+    let mut db = shop();
+    db.run(
+        "UPDATE s.people SET id = id + 1, age = id WHERE id > 1",
+        &[],
+    )
+    .unwrap();
+    db.check(
+        "SELECT id, age FROM s.people",
+        &[&[Int(1), Int(30)], &[Int(3), Int(2)], &[Int(4), Int(3)]],
+    );
+    db.run("DELETE FROM s.people WHERE age < 10", &[]).unwrap();
+    db.run("INSERT INTO s.people (name, id) SELECT 'n', person FROM s.orders WHERE n = 2 AND person = $1", &[Int(1)]).unwrap();
+    db.check("SELECT * FROM s.people", &[&[Int(1), text("n"), Null]]);
+    for (sql, want) in [
+        (
+            "INSERT INTO s.people (id) VALUES (5)",
+            QueryError::Null("name".into()),
+        ),
+        (
+            "INSERT INTO s.people (id, name) VALUES ('x', 'y')",
+            QueryError::Type,
+        ),
+        (
+            "INSERT INTO s.people (id, name) VALUES (1)",
+            QueryError::Shape,
+        ),
+        (
+            "INSERT INTO s.people (id, id) VALUES (1, 2)",
+            QueryError::Ambiguous("id".into()),
+        ),
+        ("UPDATE s.orders SET amount = 0", QueryError::Check),
+        (
+            "UPDATE s.orders SET amount = amount + 9223372036854775807",
+            QueryError::Range,
+        ),
+        ("SELECT 1 / 0", QueryError::Range),
+        ("SELECT 1 = 'a'", QueryError::Type),
+        (
+            "SELECT nope FROM s.people",
+            QueryError::Unknown("nope".into()),
+        ),
+        (
+            "SELECT id FROM s.people a, s.people b",
+            QueryError::Ambiguous("id".into()),
+        ),
+        (
+            "SELECT (SELECT id FROM s.people UNION SELECT 9)",
+            QueryError::Shape,
+        ),
+        ("SELECT $1", QueryError::Param(1)),
+        (
+            "CREATE TABLE s.people (id INT PRIMARY KEY)",
+            QueryError::Exists("people".into()),
+        ),
+        (
+            "CREATE TABLE t.people (id INT PRIMARY KEY)",
+            QueryError::Unknown("t".into()),
+        ),
+        (
+            "CREATE TABLE s.x (id INT PRIMARY KEY, id INT)",
+            QueryError::Ambiguous("id".into()),
+        ),
+        (
+            "CREATE TABLE s.x (id INT PRIMARY KEY, r TEXT) SEALED BY (r)",
+            QueryError::Null("r".into()),
+        ),
+        (
+            "CREATE TABLE s.x (id INT PRIMARY KEY, CHECK (z > 1))",
+            QueryError::Unknown("z".into()),
+        ),
+    ] {
+        assert_eq!(db.run(sql, &[]), Err(want), "{sql}");
+    }
+}
+
+/// No query gets around a policy (D-79).
+#[test]
+fn policies_apply_everywhere() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.notes (id INT PRIMARY KEY, owner BYTES NOT NULL)",
+        "INSERT INTO s.notes (id, owner) VALUES (1, X'6d65'), (2, X'00'), (3, X'6d65')",
+        "CREATE POLICY own ON s.notes USING (owner = current_principal()) ADVISORY",
+    ]);
+    let mine: &[&[Value]] = &[&[Int(1)], &[Int(3)]];
+    db.check("SELECT id FROM s.notes", mine);
+    db.check("SELECT id FROM s.notes WHERE id = 2 OR true", mine);
+    db.check("SELECT x.id FROM (SELECT * FROM s.notes) x", mine);
+    db.check("SELECT count(*) FROM s.notes a, s.notes b", &[&[Int(4)]]);
+    db.check("SELECT (SELECT count(*) FROM s.notes)", &[&[Int(2)]]);
+    db.check(
+        "SELECT EXISTS (SELECT * FROM s.notes WHERE id = 2)",
+        &[&[Bool(false)]],
+    );
+    db.check(
+        "SELECT 0 UNION ALL SELECT id FROM s.notes WHERE id < 3",
+        &[&[Int(0)], &[Int(1)]],
+    );
+    // The name that a query gives the table changes nothing.
+    db.check(
+        "SELECT notes.id FROM (VALUES (X'6d65')) v JOIN s.notes ON true",
+        mine,
+    );
+    db.check(
+        "SELECT (SELECT count(*) FROM s.notes n) FROM (SELECT X'00' AS owner) o",
+        &[&[Int(2)]],
+    );
+    db.run("DELETE FROM s.notes WHERE id < 3", &[]).unwrap();
+    db.run("UPDATE s.notes SET id = 9", &[]).unwrap();
+    assert_eq!(db.rows.len(), 2);
+    for sql in [
+        "INSERT INTO s.notes (id, owner) VALUES (4, X'00')",
+        "UPDATE s.notes SET owner = X'00'",
+    ] {
+        assert_eq!(db.run(sql, &[]), Err(QueryError::Forbidden));
+    }
+    // With any policy, what none allows is forbidden.
+    db.run("CREATE TABLE s.log (id INT PRIMARY KEY)", &[])
+        .unwrap();
+    db.run(
+        "CREATE POLICY add ON s.log FOR INSERT USING (id > 0) DELEGATED",
+        &[],
+    )
+    .unwrap();
+    db.run("INSERT INTO s.log (id) VALUES (1)", &[]).unwrap();
+    db.check("SELECT * FROM s.log", &[]);
+    // Policies that need themselves do not go on forever.
+    db.run(
+        "CREATE POLICY p ON s.log USING (EXISTS (SELECT * FROM s.log)) ADVISORY",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(db.run("SELECT * FROM s.log", &[]), Err(QueryError::Depth));
+}
+
+#[test]
+fn keys_sort_like_values() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.i (a INT, b INT, PRIMARY KEY (a, b))",
+        "CREATE TABLE s.b (a BYTES, b INT, PRIMARY KEY (a, b))",
+    ]);
+    let bytes = [
+        &[][..],
+        &[0],
+        &[0, 0],
+        &[0, 1],
+        &[0, 0xff],
+        &[1],
+        &[0xff],
+        &[0xff, 0],
+    ];
+    let ints = [i64::MIN, -256, -1, 0, 1, 255, 256, i64::MAX];
+    for (table, values) in [
+        ("i", ints.map(Int).to_vec()),
+        ("b", bytes.map(|b| Bytes(b.to_vec())).to_vec()),
+    ] {
+        let name = Table {
+            keyspace: "s".into(),
+            name: table.into(),
+        };
+        let t = db.catalog.table(&name).unwrap();
+        let all: Vec<Row> = values
+            .iter()
+            .flat_map(|a| ints.map(|b| vec![a.clone(), Int(b)]))
+            .collect();
+        let mut sorted = all.clone();
+        sorted.sort();
+        let keys: Vec<Vec<u8>> = sorted.iter().map(|r| key(t, r)).collect();
+        assert!(keys.is_sorted_by(|a, b| a < b));
+        for r in &all {
+            let (k, v) = write_row(t, r);
+            assert_eq!(read_row(t, &k, &v).as_ref(), Ok(r));
+            db.rows.insert(k, v);
+        }
+        for v in &values {
+            let sql = format!("SELECT * FROM s.{table} WHERE a <= $1");
+            let got = db.run(&sql, core::slice::from_ref(v)).unwrap();
+            let want = sorted.iter().filter(|r| r.first() <= Some(v));
+            assert!(got.iter().eq(want));
+            assert_eq!(db.loaded, got.len());
+        }
+    }
+}

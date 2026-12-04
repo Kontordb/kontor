@@ -19,8 +19,11 @@ kontor-types = { path = "../kontor-types" }
 [dev-dependencies]
 kontor-exec = { path = "../kontor-exec" }
 kontor-sim = { path = "../kontor-sim" }
+kontor-ir = { path = "../kontor-ir" }
 kontor-mls = { path = "../kontor-mls" }
 kontor-page = { path = "../kontor-page" }
+kontor-query = { path = "../kontor-query" }
+kontor-sql = { path = "../kontor-sql" }
 kontor-wire = { path = "../kontor-wire" }
 kontor-witness = { path = "../kontor-witness" }
 

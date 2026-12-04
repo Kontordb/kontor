@@ -1,0 +1,58 @@
+; Kontor's query representation (spec doc 05 §7, RFC 8610). A draft.
+; The encoding is core deterministic CBOR (RFC 8949 §4.2.1). Other forms are
+; refused.
+
+statement = query / insert / update / delete / create-keyspace / create-table
+          / drop-table / create-partition / create-policy
+
+name  = #6.39(tstr)                 ; an identifier
+table = name                        ; "keyspace.name"
+value = null / bool / int64 / tstr / bstr
+int64 = -9223372036854775808..9223372036854775807
+count = 0..9223372036854775807
+
+insert           = [h<"insert">, table, [* name], query]
+update           = [h<"update">, table, [* named], expr]
+delete           = [h<"delete">, table, expr]
+create-keyspace  = [h<"create-keyspace">, name]
+drop-table       = [h<"drop-table">, table]
+create-partition = [h<"create-partition">, table, [* value], ? bstr .size 16]
+create-table     = [h<"create-table">, table, [* column],
+                    [h<"key">, * name], [h<"check">, * expr],
+                    [h<"sealed">, * name], [h<"subject">, ? name]]
+column           = [name, type, ? h<"nullable">]
+type             = h<"bool"> / h<"int"> / h<"text"> / h<"bytes"> / h<"uuid">
+create-policy    = [h<"create-policy">, name, table, action, expr, enforced]
+action           = h<"all"> / h<"select"> / h<"insert"> / h<"update">
+                 / h<"delete">
+enforced         = h<"advisory"> / h<"delegated">
+
+query = [h<"select">, * step]
+step  = [h<"scan">, table, name]
+      / [h<"values">, [* name], * [* expr]]
+      / [h<"from">, query, name]
+      / [h<"join">, h<"inner"> / h<"left">, query, expr]
+      / [h<"filter">, expr]
+      / [h<"group">, [* named], * [name, fold, ? expr]]
+      / [h<"project">, * named]
+      / [h<"distinct">]
+      / [h<"sort">, * [expr, h<"asc"> / h<"desc">]]
+      / [h<"limit">, count / null, count]
+      / [h<"union">, query]
+fold  = h<"count"> / h<"sum"> / h<"min"> / h<"max">
+named = [name, expr]
+
+expr = value
+     / name                         ; a column
+     / [h<"param">, 0..4294967295]
+     / [h<"scalar">, query]
+     / [h<"exists">, query]
+     / [h<"within">, expr, query]
+     / [op, * expr]
+op   = h<"="> / h<"<>"> / h<"<"> / h<"<="> / h<">"> / h<">="> / h<"+"> / h<"-">
+     / h<"*"> / h<"/"> / h<"%"> / h<"and"> / h<"or"> / h<"not"> / h<"is-null">
+     / h<"in"> / h<"concat"> / h<"like"> / h<"lower"> / h<"upper">
+     / h<"length"> / h<"abs"> / h<"coalesce"> / h<"case">
+     / h<"current-principal">
+
+h<text> = #6.39(text)

@@ -1,0 +1,563 @@
+//! Tables and queries over a domain's partitions (spec doc 05).
+//!
+//! The statements that made the tables are rows of their own partition. An
+//! admin signs which version of them counts.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use kontor_caps::{BlockStore, Entropy};
+use kontor_crypto::{CipherSuite, CryptoError, Label, hash};
+use kontor_ir::{Statement, Table, Value};
+use kontor_log::KvError;
+use kontor_log::codec::{Reader, Writer};
+use kontor_log::control::{Body, Mode, Schema};
+use kontor_log::log::NodeApi;
+use kontor_query::{Catalog, Change, Place, Plan, QueryError, Row, Scan};
+use kontor_query::{read_row, write_row};
+use kontor_types::{DomainId, KeyspaceId, PartitionId};
+
+use crate::client::Value as Stored;
+use crate::{Client, Op, Signer, Txn};
+
+/// How much of a statement is in one row. Rows have to fit into a page.
+const CHUNK: usize = 1024;
+
+/// Why a statement failed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DbError {
+    /// The client or the storage node refused it. After [`KvError::Conflict`],
+    /// the transaction can be tried again.
+    Kv(KvError),
+    /// The statement is wrong, or breaks a rule.
+    Query(QueryError),
+    /// There is a row with this key already.
+    Duplicate,
+    /// There is no partition for a row, or no access to it.
+    NoPlace,
+    /// A transaction can only use one partition.
+    Spans,
+    /// It needs a transaction, or there is one already.
+    Transaction,
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl core::error::Error for DbError {}
+
+impl From<KvError> for DbError {
+    fn from(e: KvError) -> Self {
+        Self::Kv(e)
+    }
+}
+
+impl From<QueryError> for DbError {
+    fn from(e: QueryError) -> Self {
+        Self::Query(e)
+    }
+}
+
+/// What a statement did.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Answer {
+    /// The columns' names.
+    pub columns: Vec<String>,
+    /// The rows.
+    pub rows: Vec<Row>,
+    /// How many rows it changed.
+    pub changed: usize,
+}
+
+/// A transaction that was begun.
+enum Open {
+    /// Nothing was read yet.
+    Empty,
+    /// In this partition.
+    In(Place, Txn),
+}
+
+/// A transaction and the client it runs on.
+type Entered<'a, S, N, B, E> = (&'a mut Client<S, N, B, E>, &'a mut Txn);
+
+/// A domain's tables. Rows sealed for fewer people are in other domains, and
+/// those that were not attached are left out.
+pub struct Database<S: CipherSuite, N, B, E> {
+    home: DomainId,
+    clients: BTreeMap<DomainId, Client<S, N, B, E>>,
+    catalog: Catalog,
+    /// The statements it is made of, and where they are from.
+    made: Vec<Made>,
+    from: Option<Schema<S::Digest>>,
+    open: Option<Open>,
+}
+
+/// A schema statement as it is stored: random bytes that hide it from the
+/// storage node, which sees its hash, the place it made, and the statement.
+struct Made(Vec<u8>);
+
+impl Made {
+    fn new(
+        entropy: &mut impl Entropy,
+        place: Option<Place>,
+        s: &Statement,
+    ) -> Result<Self, KvError> {
+        let mut salt = [0; 32];
+        entropy.fill(&mut salt).map_err(CryptoError::Entropy)?;
+        let mut w = Writer::new();
+        w.put(&salt).u8(u8::from(place.is_some()));
+        if let Some(p) = place {
+            w.put(&p.domain.to_bytes()).put(&p.partition.to_bytes());
+        }
+        w.bytes32(&s.encode())?;
+        Ok(Self(w.finish()))
+    }
+
+    fn read(&self) -> Result<(Option<Place>, &[u8]), KvError> {
+        let mut r = Reader::new(&self.0);
+        r.array::<32>()?;
+        let place = match r.u8()? {
+            0 => None,
+            _ => Some(Place {
+                domain: DomainId::from_bytes(r.array()?),
+                partition: PartitionId::from_bytes(r.array()?),
+            }),
+        };
+        let s = r.bytes32()?;
+        r.finish()?;
+        Ok((place, s))
+    }
+
+    fn apply(&self, catalog: &mut Catalog) -> Result<(), DbError> {
+        let (place, s) = self.read()?;
+        let s = Statement::decode(s).map_err(QueryError::from)?;
+        Ok(catalog.apply(&s, place)?)
+    }
+}
+
+/// The rows that `made` is stored as.
+fn stored(made: &[Made]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut rows = BTreeMap::new();
+    for (i, m) in (0u32..).zip(made) {
+        for (j, part) in (0u32..).zip(m.0.chunks(CHUNK)) {
+            let key = [i.to_be_bytes(), j.to_be_bytes()].concat();
+            rows.insert(key, part.to_vec());
+        }
+    }
+    rows
+}
+
+fn digest<S: CipherSuite>(made: &[Made]) -> S::Digest {
+    let parts: Vec<&[u8]> = made.iter().map(|m| m.0.as_slice()).collect();
+    hash::<S>(Label::Schema, &parts)
+}
+
+/// What a data subject is called when its rows are shredded (D-18).
+pub fn subject(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Null => Vec::new(),
+        Value::Bool(b) => vec![u8::from(*b)],
+        Value::Int(n) => n.to_be_bytes().to_vec(),
+        Value::Text(s) => s.as_bytes().to_vec(),
+        Value::Bytes(b) => b.clone(),
+    }
+}
+
+/// Adds what the transaction wrote to what it read.
+fn overlay(txn: &Txn, lo: &[u8], hi: Option<&[u8]>, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>) {
+    let within = |k: &[u8]| hi.map_or(k == lo, |hi| lo <= k && k < hi);
+    for op in &txn.ops {
+        match op {
+            Op::Put { key, value, .. } if within(key) => {
+                rows.insert(key.clone(), value.clone());
+            }
+            Op::Delete { key, .. } if within(key) => {
+                rows.remove(key);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<S, N, B, E> Database<S, N, B, E>
+where
+    S: CipherSuite,
+    N: NodeApi<S>,
+    B: BlockStore,
+    E: Entropy,
+{
+    /// The tables of a client's domain.
+    pub fn new(home: Client<S, N, B, E>) -> Result<Self, KvError> {
+        let id = home.control().domain().ok_or(KvError::Missing)?;
+        Ok(Self {
+            home: id,
+            clients: BTreeMap::from([(id, home)]),
+            catalog: Catalog::default(),
+            made: Vec::new(),
+            from: None,
+            open: None,
+        })
+    }
+
+    /// The tables as of the last statement.
+    pub const fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Adds the rows that are sealed for another domain.
+    pub fn attach(&mut self, client: Client<S, N, B, E>) -> Result<(), KvError> {
+        let id = client.control().domain().ok_or(KvError::Missing)?;
+        if self.clients.contains_key(&id) {
+            return Err(KvError::Exists);
+        }
+        self.clients.insert(id, client);
+        Ok(())
+    }
+
+    /// Gives a client back. Its rows are left out from now on.
+    pub fn detach(&mut self, id: DomainId) -> Option<Client<S, N, B, E>> {
+        self.clients.remove(&id)
+    }
+
+    /// The client for a domain.
+    pub fn client(&mut self, id: DomainId) -> Result<&mut Client<S, N, B, E>, KvError> {
+        self.clients.get_mut(&id).ok_or(KvError::Missing)
+    }
+
+    /// Catches up with the log, and with changes to the tables.
+    async fn refresh(&mut self) -> Result<(), DbError> {
+        for c in self.clients.values_mut() {
+            Box::pin(c.catch_up()).await?;
+        }
+        let home = self.home;
+        let now = self.client(home)?.control().schema().copied();
+        if now == self.from {
+            return Ok(());
+        }
+        let mut made = Vec::new();
+        if let Some(s) = now {
+            let rows = self
+                .client(home)?
+                .scan(s.partition, &[], None, Some(s.version))
+                .await?;
+            for (k, v) in rows {
+                let Stored::Bytes(v) = v else {
+                    return Err(KvError::Corrupt.into());
+                };
+                if k.ends_with(&[0; 4]) {
+                    made.push(Made(v));
+                } else {
+                    made.last_mut().ok_or(KvError::Corrupt)?.0.extend(v);
+                }
+            }
+            if digest::<S>(&made) != s.hash {
+                return Err(KvError::Corrupt.into());
+            }
+        }
+        let mut catalog = Catalog::default();
+        for m in &made {
+            m.apply(&mut catalog)?;
+        }
+        self.catalog = catalog;
+        self.made = made;
+        self.from = now;
+        Ok(())
+    }
+
+    /// Runs a schema statement. The rebuilders check new partitions.
+    pub async fn define(
+        &mut self,
+        admin: &Signer<S>,
+        rebuilders: [&Signer<S>; 2],
+        s: &Statement,
+    ) -> Result<(), DbError> {
+        if self.open.is_some() {
+            return Err(DbError::Transaction);
+        }
+        self.refresh().await?;
+        let domain = match s {
+            Statement::CreateKeyspace(_) | Statement::CreatePartition(.., None) => Some(self.home),
+            Statement::CreatePartition(.., Some(d)) => Some(DomainId::from_bytes(*d)),
+            _ => None,
+        };
+        // Try it first: partitions cannot be removed.
+        let mut place = domain.map(|domain| Place {
+            domain,
+            partition: PartitionId::from_bytes([0; 16]),
+        });
+        let mut catalog = Catalog::default();
+        for m in &self.made {
+            m.apply(&mut catalog)?;
+        }
+        catalog.apply(s, place)?;
+        let home = self.home;
+        if let Some(p) = &mut place {
+            p.partition = self.create(p.domain, admin, rebuilders).await?;
+        }
+        let store = match self.from {
+            Some(f) => f.partition,
+            None => self.create(home, admin, rebuilders).await?,
+        };
+        let c = self.client(home)?;
+        let new = Made::new(&mut c.local.entropy, place, s)?;
+        self.made.push(new);
+        let out = self.publish(admin, store).await;
+        // Whatever happened, read it again.
+        self.from = None;
+        self.made.clear();
+        out?;
+        self.refresh().await
+    }
+
+    async fn create(
+        &mut self,
+        domain: DomainId,
+        admin: &Signer<S>,
+        rebuilders: [&Signer<S>; 2],
+    ) -> Result<PartitionId, KvError> {
+        let c = self.client(domain)?;
+        let mut id = [0; 16];
+        c.local
+            .entropy
+            .fill(&mut id)
+            .map_err(CryptoError::Entropy)?;
+        let keyspace = KeyspaceId::from_bytes(id);
+        Box::pin(c.create_partition(admin, keyspace, Mode::Serializable, rebuilders)).await
+    }
+
+    /// Stores the statements, and signs them.
+    async fn publish(&mut self, admin: &Signer<S>, partition: PartitionId) -> Result<(), DbError> {
+        let want = stored(&self.made);
+        let hash = digest::<S>(&self.made);
+        let home = self.home;
+        let c = self.client(home)?;
+        let mut txn = c.begin(partition)?;
+        // Others can write there, so nothing is left of what they wrote.
+        let rows = c.txn_scan(&mut txn, &[], None).await?;
+        let mut same = BTreeSet::new();
+        for (k, v) in rows {
+            match want.get(&k) {
+                Some(w) if v == Stored::Bytes(w.clone()) => {
+                    same.insert(k);
+                }
+                Some(_) => {}
+                None => txn.delete(&k),
+            }
+        }
+        for (k, v) in want.iter().filter(|(k, _)| !same.contains(*k)) {
+            txn.put(k, v);
+        }
+        let version = Box::pin(c.commit(txn, admin)).await?.position;
+        let schema = Schema {
+            partition,
+            version,
+            hash,
+        };
+        Ok(c.sign_control(admin, Body::Schema(schema)).await?)
+    }
+
+    /// Begins a transaction, which can use one partition.
+    pub async fn begin(&mut self) -> Result<(), DbError> {
+        if self.open.is_some() {
+            return Err(DbError::Transaction);
+        }
+        self.refresh().await?;
+        self.open = Some(Open::Empty);
+        Ok(())
+    }
+
+    /// Commits it.
+    pub async fn commit(&mut self, who: &Signer<S>) -> Result<(), DbError> {
+        match self.open.take().ok_or(DbError::Transaction)? {
+            Open::In(place, txn) if !txn.ops.is_empty() => {
+                Box::pin(self.client(place.domain)?.commit(txn, who)).await?;
+            }
+            Open::In(..) | Open::Empty => {}
+        }
+        Ok(())
+    }
+
+    /// Ends it without changes.
+    pub fn roll_back(&mut self) {
+        self.open = None;
+    }
+
+    /// Runs a statement in the transaction, or in one of its own.
+    pub async fn run(
+        &mut self,
+        who: &Signer<S>,
+        s: &Statement,
+        params: &[Value],
+    ) -> Result<Answer, DbError> {
+        let alone = self.open.is_none();
+        if alone {
+            self.refresh().await?;
+        }
+        let plan = Plan::new(&self.catalog, s, params, &who.id().to_bytes())?;
+        // Reads outside of a transaction see all partitions at the same time.
+        let reads = alone && plan.table().is_none();
+        if alone && !reads {
+            self.open = Some(Open::Empty);
+        }
+        let before = match &self.open {
+            Some(Open::In(_, txn)) => txn.ops.len(),
+            _ => 0,
+        };
+        let out = Box::pin(self.execute(&plan, reads)).await;
+        if out.is_err()
+            && let Some(Open::In(_, txn)) = &mut self.open
+        {
+            txn.ops.truncate(before);
+        }
+        if alone && !reads {
+            if out.is_ok() {
+                self.commit(who).await?;
+            }
+            self.open = None;
+        }
+        out
+    }
+
+    async fn execute(&mut self, plan: &Plan, reads: bool) -> Result<Answer, DbError> {
+        let mut loaded = Vec::new();
+        for s in &plan.scans {
+            loaded.push(self.load(s, reads).await?);
+        }
+        let Some(table) = plan.table() else {
+            return Ok(Answer {
+                columns: plan.columns.clone(),
+                rows: plan.rows(&loaded)?,
+                changed: 0,
+            });
+        };
+        let changes = plan.changes(&loaded)?;
+        self.write(table, &changes).await?;
+        Ok(Answer {
+            changed: changes.len(),
+            ..Answer::default()
+        })
+    }
+
+    /// The transaction, which is in `place` from now on.
+    fn enter(&mut self, place: Place) -> Result<Entered<'_, S, N, B, E>, DbError> {
+        let c = self.clients.get_mut(&place.domain);
+        let c = c.ok_or(DbError::NoPlace)?;
+        let open = self.open.as_mut().ok_or(DbError::Transaction)?;
+        if matches!(open, Open::Empty) {
+            *open = Open::In(place, c.begin(place.partition)?);
+        }
+        match open {
+            Open::In(p, txn) if *p == place => Ok((c, txn)),
+            _ => Err(DbError::Spans),
+        }
+    }
+
+    async fn load(&mut self, s: &Scan, reads: bool) -> Result<Vec<Row>, DbError> {
+        let t = self.catalog.table(&s.table)?;
+        let matches = |values: &Row| {
+            let known = s.sealed.iter().zip(values);
+            let mut known = known.filter_map(|(want, v)| Some((want.as_ref()?, v)));
+            known.all(|(want, v)| want == v)
+        };
+        let places: Vec<Place> = t
+            .places
+            .iter()
+            .filter(|(values, p)| matches(values) && self.clients.contains_key(&p.domain))
+            .map(|(_, p)| *p)
+            .collect();
+        let mut out = Vec::new();
+        for p in places {
+            let hi = s.hi.as_deref();
+            let found = if reads {
+                let c = self.client(p.domain)?;
+                match hi {
+                    Some(_) => c.scan(p.partition, &s.lo, hi, None).await?,
+                    None => {
+                        let v = c.get(p.partition, &s.lo, None).await?;
+                        v.map(|v| (s.lo.clone(), v)).into_iter().collect()
+                    }
+                }
+            } else {
+                let (c, txn) = self.enter(p)?;
+                match hi {
+                    Some(_) => c.txn_scan(txn, &s.lo, hi).await?,
+                    None => {
+                        let v = c.txn_get(txn, &s.lo).await?;
+                        v.map(|v| (s.lo.clone(), v)).into_iter().collect()
+                    }
+                }
+            };
+            let mut rows = BTreeMap::new();
+            for (k, v) in found {
+                let Stored::Bytes(v) = v else {
+                    return Err(KvError::Corrupt.into());
+                };
+                rows.insert(k, v);
+            }
+            if !reads {
+                overlay(self.enter(p)?.1, &s.lo, hi, &mut rows);
+            }
+            let t = self.catalog.table(&s.table)?;
+            for (k, v) in &rows {
+                out.push(read_row(t, k, v)?);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn write(&mut self, table: &Table, changes: &[Change]) -> Result<(), DbError> {
+        let t = self.catalog.table(table)?;
+        let subject = |row: &Row| t.subject.and_then(|i| row.get(i)).map(subject);
+        let mut deletes = Vec::new();
+        let mut puts = Vec::new();
+        for c in changes {
+            let old = c
+                .old
+                .as_ref()
+                .map(|old| (t.place(old), write_row(t, old).0));
+            let new = c.new.as_ref().map(|new| (t.place(new), write_row(t, new)));
+            let stays = match (&old, &new) {
+                (Some((p, k)), Some((q, (l, _)))) => p == q && k == l,
+                _ => false,
+            };
+            if let (Some((place, key)), Some(row), false) = (old, &c.old, stays) {
+                let subject = subject(row);
+                deletes.push((place, Op::Delete { key, subject }));
+            }
+            if let (Some((place, (key, value))), Some(row)) = (new, &c.new) {
+                let subject = subject(row);
+                let op = Op::Put {
+                    key: key.clone(),
+                    value,
+                    subject,
+                };
+                puts.push((place, key, stays, op));
+            }
+        }
+        for (place, op) in deletes {
+            self.enter(place.ok_or(DbError::NoPlace)?)?.1.write(op);
+        }
+        for (place, key, stays, op) in puts {
+            let (c, txn) = self.enter(place.ok_or(DbError::NoPlace)?)?;
+            if !stays {
+                let mut there = BTreeMap::new();
+                if c.txn_get(txn, &key).await?.is_some() {
+                    there.insert(key.clone(), Vec::new());
+                }
+                overlay(txn, &key, None, &mut there);
+                if !there.is_empty() {
+                    return Err(DbError::Duplicate);
+                }
+            }
+            txn.write(op);
+        }
+        Ok(())
+    }
+}

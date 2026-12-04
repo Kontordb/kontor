@@ -1,0 +1,19 @@
+[package]
+name = "kontor-query"
+description = "Plans and runs queries over rows that a Kontor client has decrypted (spec doc 05)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-ir = { path = "../kontor-ir" }
+kontor-types = { path = "../kontor-types" }
+
+[dev-dependencies]
+kontor-sql = { path = "../kontor-sql" }
+
+[lints]
+workspace = true

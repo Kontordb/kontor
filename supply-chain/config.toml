@@ -34,6 +34,9 @@ criteria = ["safe-to-deploy", "no-ambient-authority"]
 [policy.kontor-host-std]
 criteria = "safe-to-deploy"
 
+[policy.kontor-ir]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+
 [policy.kontor-kv]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
@@ -49,8 +52,14 @@ criteria = ["safe-to-deploy", "no-ambient-authority"]
 [policy.kontor-page]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
+[policy.kontor-query]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+
 [policy.kontor-server]
 criteria = "safe-to-deploy"
+
+[policy.kontor-sql]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
 
 [policy.kontor-types]
 criteria = ["safe-to-deploy", "no-ambient-authority"]

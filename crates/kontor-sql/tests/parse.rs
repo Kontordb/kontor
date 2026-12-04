@@ -1,0 +1,121 @@
+//! What SQL means, in the query representation's text form.
+
+const GOOD: &[(&str, &str)] = &[
+    (
+        "SELECT id, amount * 2 AS twice FROM billing.orders WHERE amount > 100 AND region = 'eu' -- note",
+        "(select (scan billing.orders orders) (filter (and (> amount 100) (= region \"eu\"))) (project (id id) (twice (* amount 2))))",
+    ),
+    ("select * from a.b;", "(select (scan a.b b))"),
+    (
+        "SELECT o.region, count(*) n, sum(amount) FROM a.orders AS o GROUP BY o.region HAVING count(*) > 1 ORDER BY n DESC, 1 LIMIT 5 OFFSET 2",
+        "(select (scan a.orders o) (group ((o.region o.region)) ($0 count) ($1 sum amount)) (filter (> $0 1)) (sort ($0 desc) (o.region asc)) (project (region o.region) (n $0) (column3 $1)) (limit 5 2))",
+    ),
+    (
+        "SELECT x % 2, max(x) FROM a.b GROUP BY x % 2",
+        "(select (scan a.b b) (group (($key0 (% x 2))) ($0 max x)) (project (column1 $key0) (column2 $0)))",
+    ),
+    (
+        "SELECT a.id FROM k.a LEFT JOIN k.b ON a.id = b.id, k.c WHERE b.id IS NULL",
+        "(select (scan k.a a) (join left (select (scan k.b b)) (= a.id b.id)) (join inner (select (scan k.c c)) true) (filter (is-null b.id)) (project (id a.id)))",
+    ),
+    (
+        "SELECT DISTINCT t.x FROM a.b t ORDER BY t.x",
+        "(select (scan a.b t) (project (x t.x)) (distinct) (sort (x asc)))",
+    ),
+    (
+        "SELECT x FROM a.b UNION SELECT y FROM a.c ORDER BY x LIMIT 1",
+        "(select (scan a.b b) (project (x x)) (union (select (scan a.c c) (project (y y)))) (distinct) (sort (x asc)) (limit 1 0))",
+    ),
+    (
+        "SELECT 1 + 2 * 3 - 4, -5, -x, NOT a OR b AND c = 1",
+        "(select (values () ()) (project (column1 (- (+ 1 (* 2 3)) 4)) (column2 -5) (column3 (- x)) (column4 (or (not a) (and b (= c 1))))))",
+    ),
+    (
+        "SELECT * FROM a.b WHERE x NOT IN (1, $2) AND y BETWEEN 1 AND 2 AND EXISTS (SELECT * FROM a.c) AND z IN (SELECT q FROM a.c)",
+        "(select (scan a.b b) (filter (and (not (in x 1 (param 2))) (and (>= y 1) (<= y 2)) (exists (select (scan a.c c))) (within z (select (scan a.c c) (project (q q)))))))",
+    ),
+    (
+        "SELECT CASE x WHEN 1 THEN 'one' ELSE lower(\"Name\") END AS w, 'it''s', X'00fF', NULL FROM a.b",
+        "(select (scan a.b b) (project (w (case (= x 1) \"one\" (lower Name))) (column2 \"it's\") (column3 #00ff) (column4 null)))",
+    ),
+    (
+        "SELECT (SELECT max(x) FROM a.c), -9223372036854775808",
+        "(select (values () ()) (project (column1 (scalar (select (scan a.c c) (group () ($0 max x)) (project (column1 $0))))) (column2 -9223372036854775808)))",
+    ),
+    (
+        "INSERT INTO a.b (id, name) VALUES ($1, 'x'), (uuid '00000000-0000-0000-0000-0000000000ff', NULL)",
+        "(insert a.b (id name) (select (values (column1 column2) ((param 1) \"x\") (#000000000000000000000000000000ff null))))",
+    ),
+    (
+        "UPDATE a.b SET n = n + 1, m = NULL WHERE id = 1",
+        "(update a.b ((n (+ n 1)) (m null)) (= id 1))",
+    ),
+    ("DELETE FROM a.b", "(delete a.b true)"),
+    (
+        "CREATE KEYSPACE billing MODE SERIALIZABLE RETENTION FOREVER",
+        "(create-keyspace billing)",
+    ),
+    (
+        "CREATE TABLE b.orders (id UUID PRIMARY KEY, customer UUID NOT NULL, region TEXT, amount INT CHECK (amount > 0)) SEALED BY (region) SEALED BY SUBJECT (customer)",
+        "(create-table b.orders ((id uuid) (customer uuid) (region text nullable) (amount int nullable)) (key id) (check (> amount 0)) (sealed region) (subject customer))",
+    ),
+    (
+        "CREATE PARTITION OF b.orders FOR ('eu')",
+        "(create-partition b.orders (\"eu\"))",
+    ),
+    (
+        "CREATE PARTITION OF b.orders FOR ('eu') IN DOMAIN uuid '000102030405060708090a0b0c0d0e0f'",
+        "(create-partition b.orders (\"eu\") #000102030405060708090a0b0c0d0e0f)",
+    ),
+    (
+        "CREATE POLICY own ON b.orders FOR SELECT USING (owner = current_principal()) ADVISORY",
+        "(create-policy own b.orders select (= owner (current-principal)) advisory)",
+    ),
+];
+
+#[test]
+fn means_what_it_should() {
+    for (sql, want) in GOOD {
+        let got = kontor_sql::parse(sql).map(|s| s.to_string());
+        assert_eq!(got.as_deref(), Ok(*want), "{sql}");
+    }
+}
+
+#[test]
+fn refuses_the_rest() {
+    for (sql, at) in [
+        ("", 0),
+        ("SELECT", 6),
+        ("SELECT 1 1", 9),
+        ("SELECT * FROM orders", 20),
+        ("SELECT * FROM a.b RIGHT JOIN a.c ON true", 18),
+        ("SELECT * FROM a.b ORDER BY 1", 28),
+        ("SELECT count(*) FROM a.b WHERE count(*) > 1", 37),
+        ("SELECT sum(count(*)) FROM a.b", 17),
+        ("SELECT * FROM a.b GROUP BY x", 28),
+        ("SELECT avg(x) FROM a.b", 7),
+        ("SELECT 99999999999999999999", 7),
+        ("SELECT 'open", 8),
+        ("SELECT \"a.b\"", 7),
+        ("SELECT 1; SELECT 2", 10),
+        ("UPDATE a.b SET x = max(x)", 23),
+        ("CREATE TABLE a.b (x INT)", 24),
+        ("CREATE TABLE a.b (x DECIMAL PRIMARY KEY)", 20),
+        ("CREATE KEYSPACE a MODE MERGEABLE", 23),
+        // Nobody should take it for more than it is (D-79).
+        ("CREATE POLICY p ON a.b USING (true)", 35),
+    ] {
+        assert_eq!(
+            kontor_sql::parse(sql).err().map(|e| e.at),
+            Some(at),
+            "{sql}"
+        );
+    }
+    for long in [
+        format!("SELECT {}1{}", "(".repeat(100_000), ")".repeat(100_000)),
+        format!("SELECT {}1", "- ".repeat(100_000)),
+        format!("SELECT 1{}", "+ 1".repeat(1_000)),
+    ] {
+        assert!(kontor_sql::parse(&long).is_err());
+    }
+}
