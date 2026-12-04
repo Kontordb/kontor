@@ -21,9 +21,8 @@ use crate::store::Frame;
 
 /// What a client asks of a storage node (spec doc 15 §9.2).
 ///
-/// A node in the same process hands back each entry it appends, already
-/// checked. A remote one returns `None`: the client reads the entry from the
-/// log and checks it, along with any others it has not seen.
+/// Requests that append answer with a [`Reply`]. Sending one again is safe:
+/// what is already in the log is refused.
 pub trait NodeApi<S: CipherSuite>: PageSource<S> {
     /// Fails if this node can no longer be used.
     fn live(&self) -> Result<(), KvError>;
@@ -35,14 +34,14 @@ pub trait NodeApi<S: CipherSuite>: PageSource<S> {
     fn append_control(
         &mut self,
         entry: ControlEntry<S>,
-    ) -> impl Future<Output = Result<Option<Appended<S>>, KvError>>;
+    ) -> impl Future<Output = Result<Reply<S>, KvError>>;
 
     /// Orders a transaction.
     fn order(
         &mut self,
         manifest: SignedLogManifest<S>,
         pages: Vec<Vec<u8>>,
-    ) -> impl Future<Output = Result<Option<Appended<S>>, KvError>>;
+    ) -> impl Future<Output = Result<Reply<S>, KvError>>;
 
     /// Accepts a tree two members rebuilt alike (D-116).
     fn accept(
@@ -50,7 +49,7 @@ pub trait NodeApi<S: CipherSuite>: PageSource<S> {
         p: PartitionId,
         a: Rebuilt<S>,
         b: Rebuilt<S>,
-    ) -> impl Future<Output = Result<Option<Appended<S>>, KvError>>;
+    ) -> impl Future<Output = Result<Reply<S>, KvError>>;
 
     /// Stores a re-key's new pages and rewrite frames. They take effect only
     /// with the re-certification that follows.
@@ -61,16 +60,25 @@ pub trait NodeApi<S: CipherSuite>: PageSource<S> {
     ) -> impl Future<Output = Result<(), KvError>>;
 
     /// Switches a partition to its stored rewrites.
-    fn recertify(
-        &mut self,
-        frame: &[u8],
-    ) -> impl Future<Output = Result<Option<Appended<S>>, KvError>>;
+    fn recertify(&mut self, frame: &[u8]) -> impl Future<Output = Result<Reply<S>, KvError>>;
 
     /// Reclaims pages nothing refers to any more (D-121).
     fn reclaim(&mut self, dead: &[S::Digest]) -> impl Future<Output = Result<(), KvError>>;
 
     /// The first log frame at or after `from`.
     fn frame(&mut self, from: u64) -> impl Future<Output = Result<Option<Frame>, KvError>>;
+}
+
+/// What became of something a client asked a node to append.
+pub enum Reply<S: CipherSuite> {
+    /// Appended, by a node in the same process: here it is, checked.
+    Appended(Appended<S>),
+    /// Appended, according to a remote node. The client reads the entry from
+    /// the log and checks it, along with any others it has not seen.
+    Logged,
+    /// The connection broke, so an earlier attempt may have succeeded. If the
+    /// entry is not in the log, this is the error.
+    Unsure(KvError),
 }
 
 /// An entry the node appended, live or read back during recovery, for a

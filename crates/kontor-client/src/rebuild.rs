@@ -575,8 +575,11 @@ where
         self.live()?;
         let root = a.manifest.hash::<S>()?;
         let accepted = Box::pin(self.node.accept(p, a, b)).await?;
-        if !self.settle(accepted).await? {
-            confirm(self.part(&p)?.accepted.iter().any(|x| *x.hash() == root))?;
+        if let Some(missing) = self.settle(accepted).await? {
+            confirm(
+                self.part(&p)?.accepted.iter().any(|x| *x.hash() == root),
+                missing,
+            )?;
         }
         Box::pin(self.save_checkpoint()).await
     }

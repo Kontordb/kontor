@@ -279,8 +279,8 @@ where
             .bytes32(&b.signature.encode())?;
         let frame = w.finish();
         let appended = Box::pin(self.node.recertify(&frame)).await?;
-        if !self.settle(appended).await? {
-            confirm(self.part(&p)?.rekeys == n)?;
+        if let Some(missing) = self.settle(appended).await? {
+            confirm(self.part(&p)?.rekeys == n, missing)?;
         }
 
         // Reclaim the old pages (D-121) and destroy the old keys.

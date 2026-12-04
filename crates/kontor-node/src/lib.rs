@@ -20,7 +20,7 @@ use kontor_log::KvError;
 use kontor_log::check::{PageSource, check_tx};
 use kontor_log::codec::Writer;
 use kontor_log::control::Entry as ControlEntry;
-use kontor_log::log::{Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, Rekeyed};
+use kontor_log::log::{Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, Rekeyed, Reply};
 use kontor_log::state::{Commit, LogState};
 use kontor_log::store::{
     F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Frame, Scan, Store,
@@ -314,16 +314,13 @@ where
     }
 
     /// Appends a control entry durably, then applies it.
-    async fn append_control(
-        &mut self,
-        entry: ControlEntry<S>,
-    ) -> Result<Option<Appended<S>>, KvError> {
+    async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<Reply<S>, KvError> {
         self.live()?;
         self.state.control.check(&entry)?;
         let bytes = entry.encode()?;
         self.write_frame(F_CONTROL, &bytes).await?;
         self.state.apply_control(&entry)?;
-        Ok(Some(Appended::Control(Box::new(entry))))
+        Ok(Reply::Appended(Appended::Control(Box::new(entry))))
     }
 
     /// Orders a built transaction: the checks a storage node makes, then
@@ -333,7 +330,7 @@ where
         &mut self,
         signed: SignedLogManifest<S>,
         pages: Vec<Vec<u8>>,
-    ) -> Result<Option<Appended<S>>, KvError> {
+    ) -> Result<Reply<S>, KvError> {
         self.live()?;
         let submitter = signed.submitter();
         let key = self.state.control.writer(&submitter)?;
@@ -376,7 +373,7 @@ where
         };
         self.state
             .apply_commit(p, commit.clone(), &checked.statement)?;
-        Ok(Some(Appended::Commit {
+        Ok(Reply::Appended(Appended::Commit {
             partition: p,
             commit,
             statement: Box::new(checked.statement),
@@ -391,7 +388,7 @@ where
         p: PartitionId,
         a: Rebuilt<S>,
         b: Rebuilt<S>,
-    ) -> Result<Option<Appended<S>>, KvError> {
+    ) -> Result<Reply<S>, KvError> {
         self.live()?;
         if a.manifest != b.manifest {
             return Err(KvError::Mismatch);
@@ -425,7 +422,7 @@ where
         let accepted = Rc::new(accepted);
         let by = [a.signature.rebuilder, b.signature.rebuilder];
         self.state.apply_accept(p, Rc::clone(&accepted), by)?;
-        Ok(Some(Appended::Accept(Acceptance {
+        Ok(Reply::Appended(Appended::Accept(Acceptance {
             partition: p,
             root: accepted,
             by,
@@ -459,11 +456,11 @@ where
     }
 
     /// Switches a partition to the keys and pages of its staged rewrites.
-    async fn recertify(&mut self, frame: &[u8]) -> Result<Option<Appended<S>>, KvError> {
+    async fn recertify(&mut self, frame: &[u8]) -> Result<Reply<S>, KvError> {
         self.live()?;
         let r = self.check_recert(frame)?;
         self.write_frame(F_RECERT, frame).await?;
-        self.apply_recert(r).map(Some)
+        self.apply_recert(r).map(Reply::Appended)
     }
 
     /// Reclaims pages nothing refers to any more (D-121).

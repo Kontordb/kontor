@@ -10,7 +10,9 @@ use kontor_caps::{Share, SpawnError, Spawner, TaskId};
 use kontor_exec::{ExecSpawner, Executor, Step};
 use kontor_types::PageSize;
 
-use crate::{DiskFaults, SeededSchedule, SimClock, SimDisk, SimEntropy, SimRng};
+use crate::{
+    DiskFaults, NetFaults, SeededSchedule, SimClock, SimDisk, SimEntropy, SimLink, SimRng,
+};
 
 /// How a simulated run ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -87,6 +89,11 @@ impl Sim {
     /// A seeded entropy capability with its own stream.
     pub fn entropy(&mut self) -> SimEntropy {
         SimEntropy::new(self.rng.fork())
+    }
+
+    /// A new network link with its own fault stream.
+    pub fn link(&mut self, faults: NetFaults) -> SimLink {
+        SimLink::new(self.clock(), faults, self.rng.fork())
     }
 
     /// A new disk with its own fault stream.

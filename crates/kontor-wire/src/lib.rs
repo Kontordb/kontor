@@ -23,7 +23,7 @@ use kontor_log::KvError;
 use kontor_log::check::PageSource;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::Entry as ControlEntry;
-use kontor_log::log::{Appended, NodeApi, Rebuilt, padded, trimmed};
+use kontor_log::log::{NodeApi, Rebuilt, Reply, padded, trimmed};
 use kontor_log::store::Frame;
 
 const HELLO: u8 = 1;
@@ -54,10 +54,15 @@ const ERRORS: [KvError; 13] = [
     KvError::Io(IoError::Device),
 ];
 
+/// How often a request is sent before giving up on the connection.
+const ATTEMPTS: u32 = 8;
+
 /// Carries a request to a storage node and brings back the answer.
 pub trait Transport {
-    /// Sends `request` and waits for the answer.
-    fn call(&mut self, request: Vec<u8>) -> impl Future<Output = Result<Vec<u8>, KvError>>;
+    /// Sends `request` and waits for the answer. An [`KvError::Io`] means the
+    /// connection broke: the node may have acted on the request or not. The
+    /// next call connects again.
+    fn call(&mut self, request: &[u8]) -> impl Future<Output = Result<Vec<u8>, KvError>>;
 }
 
 /// A storage node reached through a transport.
@@ -70,7 +75,7 @@ pub struct Remote<S, T> {
 impl<S: CipherSuite, T: Transport> Remote<S, T> {
     /// Connects, and learns the node's page size.
     pub async fn connect(mut transport: T) -> Result<Self, KvError> {
-        let answer = call(&mut transport, request(HELLO)).await?;
+        let answer = call(&mut transport, request(HELLO)).await.0?;
         let mut r = Reader::new(&answer);
         let page_size = PageSize::from_bytes(r.u32()?).ok_or(KvError::Corrupt)?;
         r.finish()?;
@@ -82,13 +87,22 @@ impl<S: CipherSuite, T: Transport> Remote<S, T> {
     }
 
     async fn call(&mut self, w: Writer) -> Result<Vec<u8>, KvError> {
-        call(&mut self.transport, w).await
+        call(&mut self.transport, w).await.0
     }
 
     /// Sends a request whose answer has no fields.
     async fn tell(&mut self, w: Writer) -> Result<(), KvError> {
         Reader::new(&self.call(w).await?).finish()?;
         Ok(())
+    }
+
+    /// Sends a request to append something to the log.
+    async fn append(&mut self, w: Writer) -> Result<Reply<S>, KvError> {
+        match call(&mut self.transport, w).await {
+            (Ok(_), _) => Ok(Reply::Logged),
+            (Err(e), true) => Ok(Reply::Unsure(e)),
+            (Err(e), false) => Err(e),
+        }
     }
 }
 
@@ -98,8 +112,24 @@ fn request(tag: u8) -> Writer {
     w
 }
 
-async fn call<T: Transport>(t: &mut T, w: Writer) -> Result<Vec<u8>, KvError> {
-    let mut answer = t.call(w.finish()).await?;
+/// Sends a request until it is answered. Also returns whether the connection
+/// broke on the way, so that the node may have acted on it before.
+async fn call<T: Transport>(t: &mut T, w: Writer) -> (Result<Vec<u8>, KvError>, bool) {
+    let request = w.finish();
+    let mut broke = None;
+    for _ in 0..ATTEMPTS {
+        match t.call(&request).await {
+            Ok(answer) => return (result(answer), broke.is_some()),
+            Err(KvError::Io(e)) => broke = Some(e),
+            Err(e) => return (Err(e), broke.is_some()),
+        }
+    }
+    let e = broke.unwrap_or(IoError::Device);
+    (Err(KvError::Io(e)), true)
+}
+
+/// The fields of an answer, or the error it reports.
+fn result(mut answer: Vec<u8>) -> Result<Vec<u8>, KvError> {
     let code = *answer.first().ok_or(KvError::Corrupt)?;
     match usize::from(code).checked_sub(1) {
         None => Ok(answer.split_off(1)),
@@ -148,26 +178,23 @@ impl<S: CipherSuite, T: Transport> NodeApi<S> for Remote<S, T> {
         Ok(t)
     }
 
-    async fn append_control(
-        &mut self,
-        entry: ControlEntry<S>,
-    ) -> Result<Option<Appended<S>>, KvError> {
+    async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<Reply<S>, KvError> {
         let mut w = request(CONTROL);
         w.put(&entry.encode()?);
-        self.tell(w).await.map(|()| None)
+        self.append(w).await
     }
 
     async fn order(
         &mut self,
         manifest: SignedLogManifest<S>,
         pages: Vec<Vec<u8>>,
-    ) -> Result<Option<Appended<S>>, KvError> {
+    ) -> Result<Reply<S>, KvError> {
         let mut w = request(ORDER);
         w.bytes32(&manifest.encode()?)?.len32(pages.len())?;
         for p in &pages {
             w.bytes32(trimmed(p))?;
         }
-        self.tell(w).await.map(|()| None)
+        self.append(w).await
     }
 
     async fn accept(
@@ -175,7 +202,7 @@ impl<S: CipherSuite, T: Transport> NodeApi<S> for Remote<S, T> {
         p: PartitionId,
         a: Rebuilt<S>,
         b: Rebuilt<S>,
-    ) -> Result<Option<Appended<S>>, KvError> {
+    ) -> Result<Reply<S>, KvError> {
         let mut w = request(ACCEPT);
         w.put(&p.to_bytes());
         // Both must have rebuilt the same pages, so one copy is enough.
@@ -187,7 +214,7 @@ impl<S: CipherSuite, T: Transport> NodeApi<S> for Remote<S, T> {
         for (n, bytes, _) in &a.pages {
             w.put(&n.to_be_bytes()).bytes32(trimmed(bytes))?;
         }
-        self.tell(w).await.map(|()| None)
+        self.append(w).await
     }
 
     async fn put_rewrites(&mut self, pages: &[&[u8]], frames: &[Vec<u8>]) -> Result<(), KvError> {
@@ -203,10 +230,10 @@ impl<S: CipherSuite, T: Transport> NodeApi<S> for Remote<S, T> {
         self.tell(w).await
     }
 
-    async fn recertify(&mut self, frame: &[u8]) -> Result<Option<Appended<S>>, KvError> {
+    async fn recertify(&mut self, frame: &[u8]) -> Result<Reply<S>, KvError> {
         let mut w = request(RECERTIFY);
         w.put(frame);
-        self.tell(w).await.map(|()| None)
+        self.append(w).await
     }
 
     async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {

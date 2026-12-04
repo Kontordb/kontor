@@ -23,7 +23,7 @@ use crate::tree::{Pages, Tree, leaf_id};
 use kontor_log::KvError;
 use kontor_log::codec::Reader;
 use kontor_log::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
-use kontor_log::log::{Appended, CommitFrame, NodeApi};
+use kontor_log::log::{Appended, CommitFrame, NodeApi, Reply};
 use kontor_log::state::{Checkpoint, Flag, LogState, Part};
 use kontor_log::store::{
     F_ACCEPT, F_CHECKPOINT, F_COMMIT, F_CONTROL, F_KEYTREE, F_RECERT, F_REWRITE, F_TOMBSTONE,
@@ -396,9 +396,9 @@ where
     pub(crate) async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<(), KvError> {
         let (pos, chain) = (entry.pos, entry.chain()?);
         let appended = Box::pin(self.node.append_control(entry)).await?;
-        if !self.settle(appended).await? {
+        if let Some(missing) = self.settle(appended).await? {
             let i = usize::try_from(pos.to_u64()).map_err(|_| KvError::Corrupt)?;
-            confirm(self.local.log.control_heads.get(i) == Some(&chain))?;
+            confirm(self.local.log.control_heads.get(i) == Some(&chain), missing)?;
         }
         Ok(())
     }
@@ -1036,12 +1036,13 @@ where
         let sent = built.manifest.encode()?;
         let pages = built.pages.into_iter().map(|(b, _)| b).collect();
         let appended = Box::pin(self.node.order(built.manifest, pages)).await?;
-        let checked = self.settle(appended).await?;
+        let missing = self.settle(appended).await?;
         let part = self.part(&p)?;
-        let position = *part.by_tx.get(&tx).ok_or(KvError::Corrupt)?;
-        if !checked {
-            let c = part.commit(position).ok_or(KvError::Corrupt)?;
-            confirm(c.manifest.signed().encode()? == sent)?;
+        let position = part.by_tx.get(&tx).copied();
+        let position = position.ok_or(missing.unwrap_or(KvError::Corrupt))?;
+        if let Some(missing) = missing {
+            let c = part.commit(position).ok_or(missing)?;
+            confirm(c.manifest.signed().encode()? == sent, missing)?;
         }
         self.resolve_shreds(p).await?;
         Ok(Ack {
@@ -1098,14 +1099,17 @@ where
         Ok(())
     }
 
-    /// Follows what a request appended. A node in this process hands it back
-    /// checked; otherwise the client reads it from the log, and the caller
-    /// must check that what it sent is there. Returns which it was.
-    pub(crate) async fn settle(&mut self, a: Option<Appended<S>>) -> Result<bool, KvError> {
-        match a {
-            Some(a) => self.follow(a).map(|()| true),
-            None => Box::pin(self.catch_up()).await.map(|()| false),
-        }
+    /// Follows what a request appended. If the node did not hand it back, the
+    /// caller must check that it is in the log, which has now been read. The
+    /// error is for when it is not.
+    pub(crate) async fn settle(&mut self, r: Reply<S>) -> Result<Option<KvError>, KvError> {
+        let missing = match r {
+            Reply::Appended(a) => return self.follow(a).map(|()| None),
+            Reply::Logged => KvError::Corrupt,
+            Reply::Unsure(e) => e,
+        };
+        Box::pin(self.catch_up()).await?;
+        Ok(Some(missing))
     }
 
     /// Follows every log frame this client has not seen, checking each one:
@@ -1529,9 +1533,9 @@ where
     }
 }
 
-/// Fails if the node acknowledged something its log does not hold.
-pub(crate) const fn confirm(there: bool) -> Result<(), KvError> {
-    if there { Ok(()) } else { Err(KvError::Corrupt) }
+/// Fails with `missing` unless what the client sent is in the log.
+pub(crate) const fn confirm(there: bool, missing: KvError) -> Result<(), KvError> {
+    if there { Ok(()) } else { Err(missing) }
 }
 
 /// A row while reading: `value: None` means deleted.

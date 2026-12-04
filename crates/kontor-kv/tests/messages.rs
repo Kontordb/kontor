@@ -22,7 +22,8 @@ use kontor_log::log::{CommitFrame, NodeApi as _};
 use kontor_log::store::{F_COMMIT, F_CONTROL, Frame, Store};
 use kontor_node::Node;
 use kontor_sim::{
-    ClockFaults, DiskFaults, Sim, SimBlockStore, SimDisk, SimEntropy, SimRng, SimWallClock,
+    ClockFaults, DiskFaults, NetFaults, PerMillion, Sim, SimBlockStore, SimDisk, SimEntropy,
+    SimLink, SimRng, SimWallClock,
 };
 use kontor_types::{DomainId, KeyspaceId, PageSize};
 use kontor_wire::{Remote, Transport, serve};
@@ -39,6 +40,7 @@ struct Wire {
     node: Rc<Cell<Option<Server>>>,
     /// Acknowledge everything, but pass on nothing that changes the log.
     lying: Rc<Cell<bool>>,
+    link: SimLink,
 }
 
 impl Wire {
@@ -46,19 +48,22 @@ impl Wire {
         Self {
             node: Rc::clone(&self.node),
             lying: Rc::clone(&self.lying),
+            link: self.link.share(),
         }
     }
 }
 
 impl Transport for Wire {
-    async fn call(&mut self, request: Vec<u8>) -> Result<Vec<u8>, KvError> {
+    async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
         // Requests 4 to 9 write.
         if self.lying.get() && (4..=9).contains(request.first().unwrap()) {
             return Ok(vec![0]);
         }
+        self.link.trip().await.map_err(KvError::Io)?;
         let mut node = self.node.take().unwrap();
-        let answer = serve::<S, _>(&mut node, &request).await;
+        let answer = serve::<S, _>(&mut node, request).await;
         self.node.set(Some(node));
+        self.link.trip().await.map_err(KvError::Io)?;
         Ok(answer)
     }
 }
@@ -76,7 +81,7 @@ struct World {
 }
 
 impl World {
-    fn new(sim: &mut Sim) -> Self {
+    fn new(sim: &mut Sim, net: NetFaults) -> Self {
         let disk = sim.disk(SIZE, 64, DiskFaults::NONE);
         let clock = SimWallClock::new(
             sim.clock(),
@@ -91,6 +96,7 @@ impl World {
             wire: Wire {
                 node: Rc::new(Cell::new(Some(Node::new(store, vec![clock.share()])))),
                 lying: Rc::default(),
+                link: sim.link(net),
             },
             disk,
             clock,
@@ -156,8 +162,16 @@ impl World {
 }
 
 fn run<Fut: Future<Output = ()> + 'static>(seed: u64, f: impl FnOnce(World) -> Fut) {
+    run_over(NetFaults::NONE, seed, f);
+}
+
+fn run_over<Fut: Future<Output = ()> + 'static>(
+    net: NetFaults,
+    seed: u64,
+    f: impl FnOnce(World) -> Fut,
+) {
     let mut sim = Sim::new(seed);
-    let world = World::new(&mut sim);
+    let world = World::new(&mut sim, net);
     sim.run(f(world)).unwrap().completed().unwrap();
 }
 
@@ -319,4 +333,44 @@ fn a_connected_client_notices_a_lost_commit() {
         let r = c.commit(t, &w.dave).await;
         assert!(r.is_err(), "{r:?}");
     });
+}
+
+/// Requests and answers get lost. Each commit still happens exactly once,
+/// since the client finds out from the log whether a lost one did.
+#[test]
+fn a_breaking_network_loses_and_repeats_nothing() {
+    let net = NetFaults {
+        max_delay_ms: 50,
+        breaks: PerMillion::new(50_000).unwrap(),
+    };
+    for seed in 0..40 {
+        run_over(net, seed, |mut w| async move {
+            let mut c = w.create().await;
+            let both = [&w.alice, &w.bob];
+            let p = c
+                .create_partition(&w.alice, KS, Mode::Mergeable, both)
+                .await
+                .unwrap();
+            for round in 1..=3 {
+                for _ in 0..5 {
+                    let mut t = c.begin(p).unwrap();
+                    t.write(Op::Add {
+                        key: b"n".to_vec(),
+                        delta: 1,
+                        subject: None,
+                    });
+                    c.commit(t, &w.dave).await.unwrap();
+                }
+                let want = Ok(Some(Value::Counter(round * 5)));
+                assert_eq!(c.get(p, b"n", None).await, want);
+                c.rekey(p, &w.alice, both, &both).await.unwrap();
+                assert_eq!(c.get(p, b"n", None).await, want);
+            }
+            assert!(w.wire.link.broken() > 0);
+            drop(c);
+            let mut c = w.open().await.unwrap();
+            let want = Ok(Some(Value::Counter(15)));
+            assert_eq!(c.get(p, b"n", None).await, want);
+        });
+    }
 }
