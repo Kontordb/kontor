@@ -167,7 +167,9 @@ pub struct Share<D> {
     pub partition: PartitionId,
     /// The domain that may read it.
     pub to: DomainId,
-    /// The hash of the wrapped keys. The keys themselves are never logged: a
-    /// storage node would keep them after they were destroyed (D-118).
+    /// The hash of the wrapped keys. The keys themselves are not logged: the
+    /// other domain keeps the key that opens them, so a storage node's copy
+    /// would outlive their destruction (D-118). Messages to the domain's own
+    /// group are logged, because members delete what opens those.
     pub keys: D,
 }
