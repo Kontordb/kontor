@@ -813,12 +813,15 @@ fn model_under_faults() {
 /// that frame garbled and voided seven acknowledged commits; the scan now
 /// reads again positions that look like a transient fault. 181: recovery
 /// took the key tree's root out of custody, then hit an I/O error, and the
-/// keys were gone; custody now keeps the root until recovery succeeds.
+/// keys were gone; custody now keeps the root until recovery succeeds. 1917:
+/// recovery relied on a tree whose page a crash had left on one mirror, and
+/// that copy rotted before it was copied; then the repeated rebuild did not
+/// write the page again, since its hash was indexed.
 #[test]
 fn seeds_that_found_bugs() {
     for seed in [
-        25, 27, 42, 181, 586, 663, 1582, 1931, 2260, 2616, 2895, 1_000_132, 1_000_673, 1_002_716,
-        2_001_752,
+        25, 27, 42, 181, 586, 663, 1582, 1917, 1931, 2260, 2616, 2895, 1_000_132, 1_000_673,
+        1_002_716, 2_001_752,
     ] {
         assert_eq!(run_seeds(seed..seed + 1), Ok(()), "seed {seed}");
     }

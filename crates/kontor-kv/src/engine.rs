@@ -1512,7 +1512,8 @@ where
         let mut first = scan.end;
         let mut stopped = None;
         for f in scan.frames {
-            let r = match e.node.replay(f.id, f.kind, &f.payload).await {
+            let last = applied.saturating_add(1) == total;
+            let r = match e.node.replay(f.id, f.kind, &f.payload, last).await {
                 Ok(Some(appended)) => e.follow(appended),
                 Ok(None) => Ok(()),
                 Err(err) => Err(err),

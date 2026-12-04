@@ -43,6 +43,11 @@ re-key whose old keys are already destroyed.
   first good read: a page recovered from one mirror, its other copy
   unsynced and lost in the crash, is otherwise one fault from loss, and
   the scrub's own read of that copy could be the fault.
+- **The newest tree** may have been interrupted by a crash, with a page on
+  one mirror only. Recovery copies its pages to every mirror before
+  relying on it, and drops the tree if one cannot be read: it is a cache
+  of the log, so nothing acknowledged is lost. Saving a page always writes
+  it, even if its hash is already indexed.
 - **Opened tree pages** are cached by the client, verified and decrypted, up to 4,096
   of them by default (64 MiB of 16 KiB pages; `Engine::set_page_cache`
   changes it). At 100,000 rows, raising it from 1,024 took point reads

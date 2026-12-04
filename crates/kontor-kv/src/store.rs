@@ -135,13 +135,14 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         Ok(out)
     }
 
-    /// Stores a page unless a copy with this hash is already indexed.
+    /// Stores a page on every mirror.
     pub(crate) async fn put_page(&mut self, bytes: &[u8]) -> Result<S::Digest, KvError> {
         let h = page_hash::<S>(bytes);
-        if !self.pages.contains_key(&h) {
-            let at = self.append_all(bytes).await?;
-            self.pages.insert(h, at);
-        }
+        // Always written, even if the page is already indexed: that happens
+        // when a save a crash interrupted is repeated, and the copies it
+        // left may be on one mirror only, or damaged.
+        let at = self.append_all(bytes).await?;
+        self.pages.insert(h, at);
         Ok(h)
     }
 

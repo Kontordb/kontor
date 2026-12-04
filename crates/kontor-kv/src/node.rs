@@ -313,7 +313,7 @@ where
     }
 
     /// Replays an accept frame; returns what it accepted, and from whom.
-    fn replay_accept(&mut self, payload: &[u8]) -> Result<Appended<S>, KvError> {
+    async fn replay_accept(&mut self, payload: &[u8], last: bool) -> Result<Appended<S>, KvError> {
         let mut r = Reader::new(payload);
         let p = PartitionId::from_bytes(r.array()?);
         let manifest = RebuildManifest::decode(r.bytes32()?)?;
@@ -322,6 +322,16 @@ where
         r.finish()?;
         if !manifest.pages.iter().all(|(_, h)| self.store.has_page(h)) {
             return Err(KvError::DataLoss);
+        }
+        if last {
+            // A crash while the tree was being saved can leave a page on one
+            // mirror only. It must be on all of them before anything relies
+            // on it: were that copy to rot first, every read would fail. The
+            // tree is a cache of the log, so one with a lost page is dropped
+            // instead, and nothing acknowledged goes with it.
+            for (_, h) in &manifest.pages {
+                self.store.replicate(h).await?;
+            }
         }
         let acc = Rc::new(self.state.verify_accept(p, manifest, &a, &b)?);
         let by = [a.rebuilder, b.rebuilder];
@@ -448,12 +458,14 @@ where
     }
 
     /// Applies a frame read back from storage; returns what a client has to
-    /// follow, if anything.
+    /// follow, if anything. `last` is whether it is the newest frame, which
+    /// a crash may have interrupted.
     pub(crate) async fn replay(
         &mut self,
         id: u64,
         kind: u8,
         payload: &[u8],
+        last: bool,
     ) -> Result<Option<Appended<S>>, KvError> {
         match kind {
             F_CONTROL => {
@@ -462,7 +474,7 @@ where
                 Ok(Some(Appended::Control(Box::new(entry))))
             }
             F_COMMIT => self.replay_commit(id, payload).await.map(Some),
-            F_ACCEPT => self.replay_accept(payload).map(Some),
+            F_ACCEPT => self.replay_accept(payload, last).await.map(Some),
             F_REWRITE => self.replay_rewrite(payload).map(|()| None),
             F_RECERT => self.replay_recert(payload).await.map(Some),
             F_TOMBSTONE => self.replay_tombstone(payload).map(|()| None),
