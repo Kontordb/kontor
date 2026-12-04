@@ -14,11 +14,12 @@ use core::cell::{Cell, RefCell};
 
 use kontor_caps::{
     BlockReader as _, BlockStore as _, IoError, MonoDuration, MonotonicClock as _, PageBuf,
-    SegmentPos, Share as _,
+    PeerIdentity, SegmentPos, Share as _,
 };
+use kontor_client::audit::{Event, What, Who};
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Op, Opening, Signer, Value};
-use kontor_crypto::{HolderKey, V1Chacha, kem, sig};
+use kontor_crypto::{HolderKey, Pass, V1Chacha, kem, sig};
 use kontor_kv::{Engine, KvError, Mirrors};
 use kontor_log::check::PageSource as _;
 use kontor_log::codec::Reader;
@@ -26,7 +27,9 @@ use kontor_log::control::{Body, Entry, Mode, Role};
 use kontor_log::domain::{Policy, Terms};
 use kontor_log::log::{CommitFrame, NodeApi as _};
 use kontor_log::recovery::{Approval, Holder, Kind, Plan, Rule};
-use kontor_log::store::{F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, Frame, Store};
+use kontor_log::store::{
+    F_ACCEPT, F_COMMIT, F_CONTROL, F_RECEIPTS, F_RECERT, F_REWRITE, Frame, Store,
+};
 use kontor_mls::MlsMember;
 use kontor_node::Node;
 use kontor_sim::{
@@ -34,12 +37,13 @@ use kontor_sim::{
     SimEntropy, SimLink, SimRng, SimWallClock,
 };
 use kontor_types::{DomainId, KeyspaceId, LogTime, PageSize, PartitionId};
-use kontor_wire::{Remote, Transport, serve};
+use kontor_wire::{Passed, Remote, Transport, serve};
 use kontor_witness::note::{NoteKey, Verifier};
 use kontor_witness::tree::Hash;
 use kontor_witness::{Cosigner, Heads, Response, Witness};
 
 type S = V1Chacha;
+const DEVICE: PeerIdentity = PeerIdentity::from_bytes([5; 32]);
 type Server = Node<S, SimBlockStore, SimWallClock>;
 type Remotely = Client<S, Remote<S, Wire>, SimBlockStore, SimEntropy>;
 
@@ -55,6 +59,8 @@ struct Wire {
     /// Acknowledge requests with these numbers, but do not pass them on.
     lying: Rc<Cell<(u8, u8)>>,
     link: SimLink,
+    /// Whom the node takes the client for.
+    device: Rc<Cell<Option<PeerIdentity>>>,
     /// Every request sent.
     sent: Rc<RefCell<Vec<Vec<u8>>>>,
     /// Damages this many answers in a million.
@@ -90,6 +96,7 @@ impl Wire {
             sent: Rc::clone(&self.sent),
             mangle: Rc::clone(&self.mangle),
             rng: Rc::clone(&self.rng),
+            device: Rc::clone(&self.device),
             forge: Rc::clone(&self.forge),
         }
     }
@@ -113,7 +120,7 @@ impl Transport for Wire {
         }
         self.link.trip().await.map_err(KvError::Io)?;
         let mut node = self.node.take().unwrap();
-        let mut answer = serve::<S, _>(&mut node, request).await;
+        let mut answer = serve::<S, _>(&mut node, self.device.get(), request).await;
         self.node.set(Some(node));
         self.damage(&mut answer);
         if let Some(f) = self.forge.borrow_mut().as_mut() {
@@ -154,6 +161,7 @@ impl World {
                 node: Rc::new(Cell::new(Some(Node::new(store, vec![clock.share()])))),
                 lying: Rc::new(Cell::new(HONEST)),
                 link: sim.link(net),
+                device: Rc::new(Cell::new(Some(DEVICE))),
                 sent: Rc::default(),
                 mangle: Rc::default(),
                 rng: Rc::new(RefCell::new(SimRng::from_seed(sim.seed()))),
@@ -481,7 +489,7 @@ fn damaged_messages_do_no_harm() {
                 for _ in 0..4 {
                     let mut r = r.clone();
                     mangle(&mut w.wire.rng.borrow_mut(), &mut r);
-                    serve::<S, _>(&mut node, &r).await;
+                    serve::<S, _>(&mut node, Some(DEVICE), &r).await;
                 }
             }
             w.wire.node.set(Some(node));
@@ -1469,5 +1477,108 @@ fn recovery_rules_nest() {
             let r = Box::pin(g.recover(&d.signer, &secret, &approvals, Box::new(me))).await;
             assert_eq!(r.is_ok(), works, "{by:?}");
         }
+    });
+}
+
+/// Reads are on record, and only the auditor can tell whose pass was used
+/// (D-15, D-229).
+#[test]
+fn reads_are_audited() {
+    run(24, |mut w| async move {
+        let mut e = w.entropy.pop().unwrap();
+        let mut a = Box::pin(w.create()).await;
+        let both = [&w.alice, &w.bob];
+        let mode = Mode::Serializable;
+        let p = Box::pin(a.create_partition(&w.alice, KS, mode, both)).await;
+        let p = p.unwrap();
+        put(&mut a, p, &w.dave, b"a", b"a").await;
+        let x = a.rebuild(p, &w.alice).await.unwrap();
+        let y = a.rebuild(p, &w.bob).await.unwrap();
+        let page = x.pages.first().unwrap().2;
+        a.accept(p, x, y).await.unwrap();
+
+        let (auditor, _) = HolderKey::<S>::generate(&mut e).unwrap();
+        assert!(a.request_passes(&w.dave).await.is_err());
+        a.set_auditor(&w.alice, &auditor.seal).await.unwrap();
+        let mut passes = a.request_passes(&w.dave).await.unwrap();
+        a.request_passes(&w.bob).await.unwrap();
+        let mut node = Remote::<S, _>::connect(w.wire.share()).await.unwrap();
+        let now = node.time().await.unwrap();
+        let until = LogTime::from_u64(now.to_u64().saturating_add(3 * 3_600_000));
+
+        // A device that the node does not know needs a pass.
+        w.wire.device.set(None);
+        let pass = passes.pop().unwrap();
+        let connect = |pass: &Pass| {
+            let pass = Pass::from_bytes(*pass.to_bytes());
+            let transport = w.wire.share();
+            Remote::<S, _>::connect(Passed { transport, pass })
+        };
+        let refused = Some(KvError::Unauthorized);
+        assert_eq!(connect(&pass).await.err(), refused);
+        assert_eq!(a.catch_up().await.err(), refused);
+        w.wire.device.set(Some(DEVICE));
+        let none = HolderKey::<S>::generate(&mut e).unwrap().0;
+        assert_eq!(a.issue_passes(&w.alice, &none, until).await, Ok(0));
+        assert_eq!(a.issue_passes(&w.alice, &auditor, until).await, Ok(2));
+        w.wire.device.set(None);
+        let mut reader = connect(&pass).await.unwrap();
+        reader.page(&page).await.unwrap();
+        w.wire.device.set(Some(DEVICE));
+        w.sleep(1).await;
+        a.get(p, b"a", None).await.unwrap();
+        a.catch_up().await.unwrap();
+        let mut node = w.wire.node.take().unwrap();
+        node.log_receipts().await.unwrap();
+        w.wire.node.set(Some(node));
+
+        for (key, who) in [
+            (Some(&auditor), Who::Principal(w.dave.id())),
+            (Some(&none), Who::Unknown),
+            (None, Who::Unknown),
+        ] {
+            let log = a.audit(key).await.unwrap();
+            let read = |by| {
+                log.iter().any(|e| {
+                    e.who == by
+                        && matches!(&e.what, What::Read(Some(q), h) if *q == p && h.contains(&page))
+                })
+            };
+            assert!(read(who));
+            assert!(!read(Who::Principal(w.bob.id())));
+            assert!(log.iter().any(|e| e.who == Who::Device(DEVICE)));
+            let wrote = |e: &Event<S>| matches!(e.what, What::Commit(q, _) if q == p);
+            let mut writes = log.iter().filter(|e| wrote(e));
+            assert_eq!(writes.next().unwrap().who, Who::Principal(w.dave.id()));
+        }
+
+        // The node cannot change its receipts afterwards.
+        w.wire.forge.replace(Some(Box::new(|r, answer| {
+            if r.first() == Some(&10) && answer.get(9) == Some(&F_RECEIPTS) {
+                *answer.last_mut().unwrap() ^= 1;
+            }
+        })));
+        let r = a.audit(Some(&auditor)).await;
+        assert_eq!(r.err(), Some(KvError::Fork));
+        w.wire.forge.replace(None);
+
+        // Passes end, sooner if they are withdrawn.
+        w.wire.device.set(None);
+        let mut other = connect(passes.first().unwrap()).await.unwrap();
+        other.page(&page).await.unwrap();
+        w.wire.device.set(Some(DEVICE));
+        a.withdraw_passes(&w.alice, &auditor, w.bob.id())
+            .await
+            .unwrap();
+        other.page(&page).await.unwrap();
+        a.withdraw_passes(&w.alice, &auditor, w.dave.id())
+            .await
+            .unwrap();
+        assert_eq!(other.page(&page).await.err(), refused);
+        let mut more = a.request_passes(&w.dave).await.unwrap();
+        a.issue_passes(&w.alice, &auditor, until).await.unwrap();
+        let mut other = connect(&more.pop().unwrap()).await.unwrap();
+        w.sleep(3).await;
+        assert_eq!(other.page(&page).await.err(), refused);
     });
 }

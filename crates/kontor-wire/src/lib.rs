@@ -14,18 +14,19 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use kontor_caps::{Dialer, IoError, PeerIdentity, PeerLink};
-use kontor_crypto::{CipherSuite, DigestBytes};
+use kontor_crypto::{CipherSuite, DigestBytes, Pass};
 use kontor_page::manifest::{RebuildManifest, RebuildSignature, SignedLogManifest};
 use kontor_page::page::page_hash;
 use kontor_types::{LogTime, PageNo, PageSize, PartitionId};
 use kontor_witness::{Cosigner, Response};
 
 use kontor_log::KvError;
+use kontor_log::audit::Audited;
 use kontor_log::check::PageSource;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::Entry as ControlEntry;
 use kontor_log::log::{NodeApi, Rebuilt, Reply, padded, trimmed};
-use kontor_log::store::Frame;
+use kontor_log::store::{F_RECEIPTS, Frame};
 
 const HELLO: u8 = 1;
 const PAGE: u8 = 2;
@@ -108,6 +109,44 @@ impl<S: CipherSuite, T: Transport> Remote<S, T> {
     }
 }
 
+/// Shows a pass with every request, instead of relying on who the node takes
+/// the client for.
+pub struct Passed<T> {
+    /// Carries the requests.
+    pub transport: T,
+    /// The pass.
+    pub pass: Pass,
+}
+
+impl<T: Transport> Transport for Passed<T> {
+    async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
+        let mut r = request.to_vec();
+        if r.pop() == Some(0) {
+            r.extend_from_slice(self.pass.to_bytes());
+            r.push(1);
+        }
+        self.transport.call(&r).await
+    }
+}
+
+/// Reads over one transport and writes over another. Writes are signed, so a
+/// node that gets both over one connection learns who reads.
+pub struct Split<R, W> {
+    /// For reads.
+    pub reads: R,
+    /// For everything else.
+    pub writes: W,
+}
+
+impl<R: Transport, W: Transport> Transport for Split<R, W> {
+    async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
+        match request.first() {
+            Some(&(HELLO | PAGE | TIME | FRAME)) => self.reads.call(request).await,
+            _ => self.writes.call(request).await,
+        }
+    }
+}
+
 fn request(tag: u8) -> Writer {
     let mut w = Writer::new();
     w.u8(tag);
@@ -171,7 +210,9 @@ pub fn encode_response(r: &Response) -> Vec<u8> {
 
 /// Sends a request until it is answered. Also returns whether the connection
 /// broke on the way, so that the node may have acted on it before.
-async fn call<T: Transport>(t: &mut T, w: Writer) -> (Result<Vec<u8>, KvError>, bool) {
+async fn call<T: Transport>(t: &mut T, mut w: Writer) -> (Result<Vec<u8>, KvError>, bool) {
+    // No pass. `Passed` puts one here.
+    w.u8(0);
     let request = w.finish();
     let mut broke = None;
     for _ in 0..ATTEMPTS {
@@ -318,12 +359,18 @@ impl<S: CipherSuite, T: Transport> NodeApi<S> for Remote<S, T> {
     }
 }
 
-/// Answers one request with `node`.
-pub async fn serve<S: CipherSuite, N: NodeApi<S>>(node: &mut N, request: &[u8]) -> Vec<u8> {
+/// Answers one request with `node`. `device` is whom the connection proves it
+/// is from, if the node's operator allows that device. Anyone else needs a
+/// pass.
+pub async fn serve<S, N>(node: &mut N, device: Option<PeerIdentity>, request: &[u8]) -> Vec<u8>
+where
+    S: CipherSuite,
+    N: NodeApi<S> + Audited<S>,
+{
     let mut answer = alloc::vec![0];
     // Boxed, as are the calls in it: a caller would otherwise hold the
     // futures of every kind of request on its stack.
-    match Box::pin(handle(node, request)).await {
+    match Box::pin(handle(node, device, request)).await {
         Ok(body) => answer.extend_from_slice(&body),
         Err(e) => {
             let i = ERRORS.iter().position(|x| *x == e).or(match e {
@@ -339,10 +386,29 @@ pub async fn serve<S: CipherSuite, N: NodeApi<S>>(node: &mut N, request: &[u8]) 
     answer
 }
 
-async fn handle<S: CipherSuite, N: NodeApi<S>>(
+/// The request and the pass shown with it.
+fn split_pass(request: &[u8]) -> Result<(&[u8], Option<Pass>), KvError> {
+    match request.split_last() {
+        Some((0, r)) => Ok((r, None)),
+        Some((1, r)) => {
+            let (r, pass) = r.split_last_chunk().ok_or(KvError::Corrupt)?;
+            Ok((r, Some(Pass::from_bytes(*pass))))
+        }
+        _ => Err(KvError::Corrupt),
+    }
+}
+
+async fn handle<S, N>(
     node: &mut N,
+    device: Option<PeerIdentity>,
     request: &[u8],
-) -> Result<Vec<u8>, KvError> {
+) -> Result<Vec<u8>, KvError>
+where
+    S: CipherSuite,
+    N: NodeApi<S> + Audited<S>,
+{
+    let (request, pass) = split_pass(request)?;
+    let reader = node.admit(device, pass.as_ref())?;
     let mut r = Reader::new(request);
     let size = node.page_size();
     let digest = |r: &mut Reader<'_>| {
@@ -357,7 +423,9 @@ async fn handle<S: CipherSuite, N: NodeApi<S>>(
         PAGE => {
             let h = digest(&mut r)?;
             r.finish()?;
-            out.put(trimmed(&Box::pin(node.page(&h)).await?));
+            let page = Box::pin(node.page(&h)).await?;
+            node.served_page(reader, h).await?;
+            out.put(trimmed(&page));
         }
         TIME => {
             r.finish()?;
@@ -411,6 +479,10 @@ async fn handle<S: CipherSuite, N: NodeApi<S>>(
             let from = u64::from_be_bytes(r.array()?);
             r.finish()?;
             if let Some(f) = Box::pin(node.frame(from)).await? {
+                // Reading receipts would otherwise make more of them.
+                if f.kind != F_RECEIPTS {
+                    node.served_frame(reader, f.id).await?;
+                }
                 out.put(&f.id.to_be_bytes())
                     .u8(f.kind)
                     .bytes32(&f.payload)?;

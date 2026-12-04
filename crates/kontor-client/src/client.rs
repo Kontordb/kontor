@@ -28,8 +28,8 @@ use kontor_log::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
 use kontor_log::log::{Appended, CommitFrame, NodeApi, Reply};
 use kontor_log::state::{Checkpoint, Flag, LogState, Part};
 use kontor_log::store::{
-    F_ACCEPT, F_CHECKPOINT, F_COMMIT, F_CONTROL, F_KEYTREE, F_RECERT, F_REWRITE, F_TOMBSTONE,
-    F_VOID, Frame, Store,
+    F_ACCEPT, F_CHECKPOINT, F_COMMIT, F_CONTROL, F_KEYTREE, F_RECEIPTS, F_RECERT, F_REWRITE,
+    F_TOMBSTONE, F_VOID, Frame, Store,
 };
 use kontor_log::verify::{AcceptFrame, Rewrites, verify_commit};
 use kontor_witness::note::{Checkpoint as Head, NoteKey, Verifier};
@@ -228,8 +228,8 @@ pub(crate) struct Local<S: CipherSuite, B, E> {
     pub(crate) next_frame: u64,
     /// The tree over the log's frames, for witnesses, and the first frame not
     /// in it yet.
-    history: History,
-    history_next: u64,
+    pub(crate) history: History,
+    pub(crate) history_next: u64,
     /// How much of it a witness has cosigned.
     witnessed: u64,
     /// Rewrites read from a remote node, until their re-certification.
@@ -1306,7 +1306,7 @@ where
                     None
                 }
                 F_RECERT => Some(Appended::Rekey(local.rewrites.verify(log, &f.payload)?)),
-                F_TOMBSTONE | F_VOID => None,
+                F_TOMBSTONE | F_VOID | F_RECEIPTS => None,
                 _ => return Err(KvError::Corrupt),
             };
             if let Some(a) = a {

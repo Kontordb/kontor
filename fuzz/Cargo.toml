@@ -12,6 +12,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+kontor-caps = { path = "../crates/kontor-caps" }
 kontor-crypto = { path = "../crates/kontor-crypto" }
 kontor-log = { path = "../crates/kontor-log" }
 kontor-node = { path = "../crates/kontor-node" }

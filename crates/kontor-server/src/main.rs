@@ -3,7 +3,7 @@
 //! ```text
 //! kontor-server --listen <address> --key <file> --data <directory>...
 //!               --client <identity>... [--suite aes|chacha|fips]
-//!               [--page-size <bytes>]
+//!               [--page-size <bytes>] [--passes]
 //! kontor-server --listen <address> --key <file> --data <directory>
 //!               --client <identity>... --witness <name>
 //!               --log <origin>=<key>...
@@ -12,6 +12,10 @@
 //! Each `--data` directory of a node is a mirror; give two or more, on
 //! different disks. The key file is created if it does not exist. Once it
 //! answers, it prints `<identity> <address>`: what clients need to reach it.
+//!
+//! With `--passes`, devices that are not named with `--client` can connect too.
+//! They need a pass from the domain for every request (D-229), and the node
+//! cannot tell who they are.
 //!
 //! With `--witness`, it keeps an eye on storage nodes instead (D-125): run it
 //! where they have no power over it. `--log` names a log and the public key
@@ -59,6 +63,7 @@ struct Options {
     page_size: PageSize,
     witness: Option<String>,
     logs: Vec<Verifier>,
+    passes: bool,
 }
 
 fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -67,7 +72,12 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let (mut witness, mut logs) = (None, Vec::new());
     let (mut suite, mut page_size) = ("aes".to_owned(), PageSize::DEFAULT);
     let mut args = args.skip(1);
+    let mut passes = false;
     while let Some(name) = args.next() {
+        if name == "--passes" {
+            passes = true;
+            continue;
+        }
         let value = args.next().ok_or(format!("{name} needs a value"))?;
         let bad = || format!("{name}: cannot use {value}");
         match name.as_str() {
@@ -105,6 +115,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
         page_size,
         witness,
         logs,
+        passes,
     })
 }
 
@@ -163,7 +174,9 @@ fn secret(path: &Path) -> Result<[u8; 32], String> {
 )]
 fn listen(o: &Options, seed: &[u8; 32]) -> Result<TlsServer, String> {
     let key = TransportKey::from_seed(seed).map_err(|e| e.to_string())?;
-    let server = TlsServer::listen(o.listen, &key, o.clients.clone()).map_err(|e| e.to_string())?;
+    let anyone = o.passes && o.witness.is_none();
+    let clients = (!anyone).then(|| o.clients.clone());
+    let server = TlsServer::listen(o.listen, &key, clients).map_err(|e| e.to_string())?;
     println!("{} {}", hex(&key.identity().to_bytes()), server.address());
     Ok(server)
 }
@@ -181,7 +194,8 @@ async fn node<S: CipherSuite>(o: Options) -> Result<(), String> {
         .map_err(|e| format!("recovery: {e:?}"))?;
     let server = listen(&o, &seed)?;
     while let Some(request) = server.next() {
-        let answer = kontor_wire::serve::<S, _>(&mut node, &request.message).await;
+        let device = Some(request.peer).filter(|p| o.clients.contains(p));
+        let answer = kontor_wire::serve::<S, _>(&mut node, device, &request.message).await;
         request.answer(answer);
         if node.poisoned() {
             return Err("storage failed".into());

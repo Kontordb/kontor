@@ -24,7 +24,12 @@ fn run<T: 'static>(f: impl Future<Output = T> + 'static) -> T {
 
 /// A node with key 1 that answers client 2 with its own messages, backwards.
 fn server() -> TlsServer {
-    TlsServer::listen("127.0.0.1:0", &key(1), BTreeSet::from([key(2).identity()])).unwrap()
+    TlsServer::listen(
+        "127.0.0.1:0",
+        &key(1),
+        Some(BTreeSet::from([key(2).identity()])),
+    )
+    .unwrap()
 }
 
 #[expect(clippy::disallowed_methods, reason = "a test's other machine")]

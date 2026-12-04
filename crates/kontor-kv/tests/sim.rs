@@ -32,7 +32,7 @@ use alloc::rc::Rc;
 use core::cell::RefCell;
 use core::ops::{Deref, DerefMut};
 
-use kontor_caps::{BlockReader, BlockStore, IoError, PageBuf, SegmentPos, Synced};
+use kontor_caps::{BlockReader, BlockStore, IoError, PageBuf, PeerIdentity, SegmentPos, Synced};
 
 use kontor_caps::Share as _;
 use kontor_client::{Client, Opening};
@@ -51,6 +51,7 @@ use kontor_types::{DomainId, KeyspaceId, PageSize, PartitionId};
 use kontor_wire::{Remote, Transport, serve};
 
 type S = V1Chacha;
+const DEVICE: PeerIdentity = PeerIdentity::from_bytes([5; 32]);
 type Server = Node<S, Traced, SimWallClock>;
 
 /// How a run is put together: where the client's storage node is.
@@ -114,7 +115,7 @@ struct Wire {
 impl Transport for Wire {
     async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
         self.link.trip().await.map_err(KvError::Io)?;
-        let answer = serve::<S, _>(&mut self.node, request).await;
+        let answer = serve::<S, _>(&mut self.node, Some(DEVICE), request).await;
         self.link.trip().await.map_err(KvError::Io)?;
         Ok(answer)
     }

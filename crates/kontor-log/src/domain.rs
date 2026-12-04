@@ -17,8 +17,6 @@ pub struct Policy {
     pub recovery: bool,
     /// An escrow party takes part in recovery. Never the parent (D-128).
     pub escrow: bool,
-    /// Every operation is audited (D-15).
-    pub audit: bool,
     /// Days that history is kept at least.
     pub retention: u32,
 }
@@ -28,14 +26,12 @@ impl Policy {
     pub const fn meets(&self, floor: &Self) -> bool {
         self.recovery >= floor.recovery
             && self.escrow >= floor.escrow
-            && self.audit >= floor.audit
             && self.retention >= floor.retention
     }
 
     pub(crate) fn write(&self, w: &mut Writer) {
         w.u8(u8::from(self.recovery))
             .u8(u8::from(self.escrow))
-            .u8(u8::from(self.audit))
             .u32(self.retention);
     }
 
@@ -43,7 +39,6 @@ impl Policy {
         Ok(Self {
             recovery: flag(r)?,
             escrow: flag(r)?,
-            audit: flag(r)?,
             retention: r.u32()?,
         })
     }

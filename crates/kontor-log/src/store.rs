@@ -45,6 +45,8 @@ pub const F_TOMBSTONE: u8 = 7;
 pub const F_VOID: u8 = 8;
 /// Frame kind of a client's checkpoint, on its own mirrors.
 pub const F_CHECKPOINT: u8 = 9;
+/// What the node served, and to whom (D-15).
+pub const F_RECEIPTS: u8 = 10;
 
 /// A frame read back during recovery.
 pub struct Frame {

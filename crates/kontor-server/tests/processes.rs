@@ -20,12 +20,14 @@ use std::process::{Child, Command, Stdio};
 use kontor_caps::{PeerIdentity, Share as _};
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Opening, Signer, Value};
-use kontor_crypto::{V1Aes, sig};
+use kontor_crypto::{HolderKey, V1Aes, sig};
 use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{FileBlockStore, OsEntropy, TlsDialer, TransportKey};
+use kontor_log::KvError;
 use kontor_log::control::{Mode, Role};
-use kontor_types::{DomainId, KeyspaceId, PageSize};
-use kontor_wire::{Dialed, Remote, RemoteWitness};
+use kontor_log::log::NodeApi as _;
+use kontor_types::{DomainId, KeyspaceId, LogTime, PageSize};
+use kontor_wire::{Dialed, Passed, Remote, RemoteWitness};
 use kontor_witness::note::{NoteKey, Verifier};
 
 type S = V1Aes;
@@ -53,7 +55,7 @@ fn hex(id: PeerIdentity) -> String {
 fn node(dir: &Path, listen: &str, client: PeerIdentity) -> Server {
     let (a, b) = (dir.join("a"), dir.join("b"));
     let mirrors = ["--data", a.to_str().unwrap(), "--data", b.to_str().unwrap()];
-    let more = [&["--page-size", "4096"], &mirrors[..]].concat();
+    let more = [&["--page-size", "4096", "--passes"], &mirrors[..]].concat();
     start(&dir.join("node.key"), listen, client, &more)
 }
 
@@ -178,6 +180,26 @@ fn a_client_outlives_its_node() {
                 let want = Some(Value::Bytes(vec![i; 100]));
                 assert_eq!(c.get(p, &[i], None).await, Ok(want));
             }
+
+            // A device that the node does not know needs a pass.
+            let unknown = || {
+                let key = TransportKey::from_seed(&[8; 32]).unwrap();
+                let dialer = TlsDialer::new(key, BTreeMap::from([(node_id, address)]));
+                Dialed::new(dialer, node_id)
+            };
+            let r = Remote::<S, _>::connect(unknown()).await;
+            assert_eq!(r.err(), Some(KvError::Unauthorized));
+            let mut e = OsEntropy::open().unwrap();
+            let (auditor, _) = HolderKey::<S>::generate(&mut e).unwrap();
+            c.set_auditor(&alice, &auditor.seal).await.unwrap();
+            let pass = c.request_passes(&bob).await.unwrap().pop().unwrap();
+            let until = LogTime::from_u64(u64::MAX);
+            c.issue_passes(&alice, &auditor, until).await.unwrap();
+            let transport = unknown();
+            let mut r = Remote::<S, _>::connect(Passed { transport, pass })
+                .await
+                .unwrap();
+            assert!(r.frame(0).await.unwrap().is_some());
             drop((server, notary));
         })
         .unwrap()

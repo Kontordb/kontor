@@ -1,9 +1,10 @@
 //! Links over TLS 1.3 (D-197).
 //!
 //! The key exchange is X25519MLKEM768 and nothing else. Each end proves it
-//! holds an Ed25519 key (raw public keys, RFC 7250), and each accepts only
-//! peers it knows: the client the node it dials, the node the clients it was
-//! given. There are no certificates and no session resumption.
+//! holds an Ed25519 key (raw public keys, RFC 7250). A client accepts only the
+//! node it dials. A node accepts only the clients it was given, or everyone if
+//! it checks passes instead (D-229). There are no certificates and no session
+//! resumption.
 //!
 //! Messages are a 4-byte length and that many bytes.
 
@@ -109,17 +110,17 @@ fn provider() -> Arc<CryptoProvider> {
     })
 }
 
-/// Accepts peers on a list, whichever end they are at.
+/// Accepts peers on a list, whichever end they are at, or any peer.
 #[derive(Debug)]
 struct Known {
-    peers: BTreeSet<PeerIdentity>,
+    peers: Option<BTreeSet<PeerIdentity>>,
     provider: Arc<CryptoProvider>,
 }
 
 impl Known {
     fn check(&self, cert: &CertificateDer<'_>) -> Result<(), Error> {
         identity(cert)
-            .filter(|i| self.peers.contains(i))
+            .filter(|i| self.peers.as_ref().is_none_or(|p| p.contains(i)))
             .map(|_| ())
             .ok_or(Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
@@ -326,7 +327,7 @@ impl TlsDialer {
         let address = self.addresses.get(&peer).ok_or(io::ErrorKind::NotFound)?;
         let provider = provider();
         let known = Known {
-            peers: BTreeSet::from([peer]),
+            peers: Some(BTreeSet::from([peer])),
             provider: Arc::clone(&provider),
         };
         let resolver =
@@ -422,7 +423,8 @@ pub struct TlsServer {
 }
 
 impl TlsServer {
-    /// Listens on `address`, as the holder of `key`, for `clients`.
+    /// Listens on `address`, as the holder of `key`, for `clients`, or for
+    /// anyone.
     #[expect(
         clippy::disallowed_methods,
         reason = "this module implements the PeerLink capability (D-66)"
@@ -430,7 +432,7 @@ impl TlsServer {
     pub fn listen(
         address: impl ToSocketAddrs,
         key: &TransportKey,
-        clients: BTreeSet<PeerIdentity>,
+        clients: Option<BTreeSet<PeerIdentity>>,
     ) -> io::Result<Self> {
         let provider = provider();
         let known = Known {

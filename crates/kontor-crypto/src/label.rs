@@ -62,11 +62,13 @@ pub enum Label {
     Holder,
     /// Detects a mistyped recovery code.
     HolderCheck,
+    /// What the log says of a pass (D-229).
+    Pass,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -96,6 +98,7 @@ impl Label {
         Self::RecoveryInbox,
         Self::Holder,
         Self::HolderCheck,
+        Self::Pass,
     ];
 
     /// The label's registered string.
@@ -130,6 +133,7 @@ impl Label {
             Self::RecoveryInbox => "kontor/v1/recovery-inbox",
             Self::Holder => "kontor/v1/holder",
             Self::HolderCheck => "kontor/v1/holder-check",
+            Self::Pass => "kontor/v1/pass",
         }
     }
 }

@@ -128,7 +128,23 @@ pub enum Body<S: CipherSuite> {
         /// What they approved.
         approvals: Vec<Approval<S>>,
     },
+    /// Sets who can tell whose a pass is, by the key that seals requests.
+    Auditor(alloc::boxed::Box<EncapsKey>),
+    /// Asks for passes (D-229). Only the auditor can read which.
+    Request(Vec<u8>),
+    /// Issues passes, in an order that says nothing.
+    Passes {
+        /// When they end.
+        until: LogTime,
+        /// The new ones.
+        issued: Vec<S::Digest>,
+        /// Older ones that end now.
+        withdrawn: Vec<S::Digest>,
+    },
 }
+
+/// The longest request for passes.
+const MAX_REQUEST: usize = 4096;
 
 /// A signed control-log entry.
 pub struct Entry<S: CipherSuite> {
@@ -151,6 +167,23 @@ fn write_vk<S: CipherSuite>(w: &mut Writer, k: &sig::VerifyingKey<S>) {
 
 fn read_vk<S: CipherSuite>(r: &mut Reader<'_>) -> Result<sig::VerifyingKey<S>, KvError> {
     Ok(sig::VerifyingKey::from_bytes(&r.array()?)?)
+}
+
+fn write_digests<S: CipherSuite>(w: &mut Writer, all: &[S::Digest]) -> Result<(), KvError> {
+    w.len32(all.len())?;
+    for h in all {
+        w.put(h.as_ref());
+    }
+    Ok(())
+}
+
+fn read_digests<S: CipherSuite>(r: &mut Reader<'_>) -> Result<Vec<S::Digest>, KvError> {
+    let mut all = Vec::new();
+    for _ in 0..r.len32()? {
+        let h = r.take(<S::Digest as DigestBytes>::LEN)?;
+        all.push(S::Digest::from_slice(h).ok_or(KvError::Corrupt)?);
+    }
+    Ok(all)
 }
 
 fn write_approvals<S: CipherSuite>(w: &mut Writer, all: &[Approval<S>]) -> Result<(), KvError> {
@@ -254,18 +287,28 @@ impl<S: CipherSuite> Body<S> {
                 write_approvals(w, approvals)?;
             }
             Self::Slot { next, inbox, pages } => {
-                w.u8(16)
-                    .u8(u8::from(*next))
-                    .put(&inbox.to_bytes())
-                    .len32(pages.len())?;
-                for h in pages {
-                    w.put(h.as_ref());
-                }
+                w.u8(16).u8(u8::from(*next)).put(&inbox.to_bytes());
+                write_digests::<S>(w, pages)?;
             }
             Self::Present(a) => a.write(w.u8(17)),
             Self::Restore { key, approvals } => {
                 write_vk(w.u8(18), key);
                 write_approvals(w, approvals)?;
+            }
+            Self::Auditor(key) => {
+                w.u8(19).put(&key.to_bytes());
+            }
+            Self::Request(m) => {
+                w.u8(20).bytes32(m)?;
+            }
+            Self::Passes {
+                until,
+                issued,
+                withdrawn,
+            } => {
+                w.u8(21).put(&until.to_be_bytes());
+                write_digests::<S>(w, issued)?;
+                write_digests::<S>(w, withdrawn)?;
             }
         }
         Ok(())
@@ -354,17 +397,20 @@ impl<S: CipherSuite> Body<S> {
                     _ => return Err(KvError::Corrupt),
                 };
                 let inbox = alloc::boxed::Box::new(EncapsKey::from_bytes(&r.array()?)?);
-                let mut pages = Vec::new();
-                for _ in 0..r.len32()? {
-                    let h = r.take(<S::Digest as DigestBytes>::LEN)?;
-                    pages.push(S::Digest::from_slice(h).ok_or(KvError::Corrupt)?);
-                }
+                let pages = read_digests::<S>(r)?;
                 Self::Slot { next, inbox, pages }
             }
             17 => Self::Present(alloc::boxed::Box::new(Approval::read(r)?)),
             18 => Self::Restore {
                 key: alloc::boxed::Box::new(read_vk(r)?),
                 approvals: read_approvals(r)?,
+            },
+            19 => Self::Auditor(alloc::boxed::Box::new(EncapsKey::from_bytes(&r.array()?)?)),
+            20 => Self::Request(r.bytes32()?.to_vec()),
+            21 => Self::Passes {
+                until: LogTime::from_be_bytes(r.array()?),
+                issued: read_digests::<S>(r)?,
+                withdrawn: read_digests::<S>(r)?,
             },
             _ => return Err(KvError::Corrupt),
         })
@@ -469,6 +515,9 @@ pub struct Control<S: CipherSuite> {
     terms: u32,
     shares: Vec<Share<S::Digest>>,
     recovery: Option<alloc::boxed::Box<Recovery<S>>>,
+    auditor: Option<alloc::boxed::Box<EncapsKey>>,
+    requests: BTreeMap<AuthorId, Vec<u8>>,
+    passes: BTreeMap<S::Digest, LogTime>,
 }
 
 /// A principal's ID: its key ID.
@@ -503,6 +552,9 @@ impl<S: CipherSuite> Control<S> {
             terms: 0,
             shares: Vec::new(),
             recovery: None,
+            auditor: None,
+            requests: BTreeMap::new(),
+            passes: BTreeMap::new(),
         }
     }
 
@@ -534,6 +586,21 @@ impl<S: CipherSuite> Control<S> {
     /// How lost keys can be recovered, if a plan was ever set.
     pub fn recovery(&self) -> Option<&Recovery<S>> {
         self.recovery.as_deref()
+    }
+
+    /// Seals requests for passes to the auditor.
+    pub fn auditor(&self) -> Option<&EncapsKey> {
+        self.auditor.as_deref()
+    }
+
+    /// Each principal's request for passes, if it waits for an admin.
+    pub const fn requests(&self) -> &BTreeMap<AuthorId, Vec<u8>> {
+        &self.requests
+    }
+
+    /// Whether a pass counts at log time `now`.
+    pub fn passes(&self, pass: &S::Digest, now: LogTime) -> bool {
+        self.passes.get(pass).is_some_and(|until| now <= *until)
     }
 
     fn recoverable(&self) -> Result<&Recovery<S>, KvError> {
@@ -664,6 +731,11 @@ impl<S: CipherSuite> Control<S> {
             (Body::Genesis { admins, .. }, None) => admins.first().ok_or(KvError::Corrupt)?,
             (Body::Genesis { .. }, Some(_)) | (_, None) => return Err(KvError::Corrupt),
             (Body::Keys { .. } | Body::Present(_), Some(_)) => self.writer(&e.signer)?,
+            (Body::Request(_), Some(_)) => {
+                let roles = [Role::Delegate, Role::Member, Role::Admin];
+                let p = self.active(&e.signer, &roles);
+                &p.ok_or(KvError::Unauthorized)?.key
+            }
             // Not a principal yet.
             (Body::Restore { key, .. }, Some(_)) => key,
             (_, Some(_)) => self
@@ -719,7 +791,8 @@ impl<S: CipherSuite> Control<S> {
                 true
             }
             Body::ShredComplete { partition, .. } => self.partitions.contains_key(partition),
-            Body::Heartbeat | Body::Group(_) => true,
+            Body::Heartbeat | Body::Group(_) | Body::Auditor(_) | Body::Passes { .. } => true,
+            Body::Request(m) => self.auditor.is_some() && m.len() <= MAX_REQUEST,
             Body::Keys { rekey, .. } => rekey.is_none_or(|p| self.partitions.contains_key(&p)),
             Body::Policy(p) => {
                 if self.parent.as_ref().is_some_and(|x| !p.meets(&x.floor)) {
@@ -876,6 +949,27 @@ impl<S: CipherSuite> Control<S> {
                     revoked: None,
                 };
                 self.principals.insert(id_of(key), admin);
+            }
+            Body::Auditor(key) => {
+                let key = EncapsKey::from_bytes(&key.to_bytes())?;
+                self.auditor = Some(alloc::boxed::Box::new(key));
+                // Nobody can open them any more.
+                self.requests.clear();
+            }
+            Body::Request(m) => {
+                self.requests.insert(e.signer, m.clone());
+            }
+            Body::Passes {
+                until,
+                issued,
+                withdrawn,
+            } => {
+                self.passes
+                    .retain(|p, t| *t >= e.log_time && !withdrawn.contains(p));
+                self.passes.extend(issued.iter().map(|p| (*p, *until)));
+                if !issued.is_empty() {
+                    self.requests.clear();
+                }
             }
         }
         self.head = e.chain()?;

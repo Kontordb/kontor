@@ -11,19 +11,21 @@ use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-use kontor_caps::{BlockStore, WallClock};
-use kontor_crypto::{CipherSuite, DigestBytes};
+use kontor_caps::{BlockStore, PeerIdentity, WallClock};
+use kontor_crypto::{CipherSuite, DigestBytes, Pass};
 use kontor_page::manifest::{LogLink, SignedLogManifest};
 use kontor_types::{LogTime, PageSize, PartitionId};
 
 use kontor_log::KvError;
+use kontor_log::audit::{Audited, Reader, Receipts};
 use kontor_log::check::{PageSource, check_tx};
 use kontor_log::codec::Writer;
 use kontor_log::control::{Body, Entry as ControlEntry};
 use kontor_log::log::{Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, Rekeyed, Reply};
 use kontor_log::state::{Commit, LogState};
 use kontor_log::store::{
-    F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Frame, Scan, Store,
+    F_ACCEPT, F_COMMIT, F_CONTROL, F_RECEIPTS, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Frame,
+    Scan, Store,
 };
 use kontor_log::verify::{AcceptFrame, Rewrites, verify_commit};
 
@@ -60,7 +62,17 @@ pub struct Node<S: CipherSuite, B, W> {
     last_time: LogTime,
     clock_disagreements: u64,
     poisoned: bool,
+    /// What was served since the last receipts were logged, how many pages of
+    /// it, and when it began.
+    receipts: Receipts<S>,
+    served: u32,
+    since: LogTime,
 }
+
+/// Receipts are logged after this many pages, or this many milliseconds. A
+/// crash loses those that are not.
+const RECEIPT_PAGES: u32 = 1024;
+const RECEIPT_AGE: u64 = 60_000;
 
 impl<S: CipherSuite, B, W> Node<S, B, W> {
     /// A node over `store`, whose frames are replayed next.
@@ -73,6 +85,9 @@ impl<S: CipherSuite, B, W> Node<S, B, W> {
             last_time: LogTime::ZERO,
             clock_disagreements: 0,
             poisoned: false,
+            receipts: Receipts::default(),
+            served: 0,
+            since: LogTime::ZERO,
         }
     }
 }
@@ -241,6 +256,30 @@ where
         Ok(Appended::Rekey(r))
     }
 
+    /// Logs what was served since the last time. To be called before the
+    /// node stops.
+    pub async fn log_receipts(&mut self) -> Result<(), KvError> {
+        let receipts = core::mem::take(&mut self.receipts);
+        self.served = 0;
+        if receipts.served.is_empty() {
+            return Ok(());
+        }
+        self.write_frame(F_RECEIPTS, &receipts.encode()?).await
+    }
+
+    async fn keep_receipt(&mut self) -> Result<(), KvError> {
+        let now = self.log_time();
+        if self.receipts.until == LogTime::ZERO {
+            self.since = now;
+        }
+        self.receipts.until = now;
+        let age = now.to_u64().saturating_sub(self.since.to_u64());
+        if self.served >= RECEIPT_PAGES || age >= RECEIPT_AGE {
+            self.log_receipts().await?;
+        }
+        Ok(())
+    }
+
     /// Every page the current logs and trees refer to.
     fn referenced(&self) -> BTreeSet<S::Digest> {
         let mut pages = BTreeSet::new();
@@ -300,7 +339,7 @@ where
                 self.apply_recert(r).map(Some)
             }
             F_TOMBSTONE => self.replay_tombstone(payload).map(|()| None),
-            F_VOID => Ok(None),
+            F_VOID | F_RECEIPTS => Ok(None),
             _ => Err(KvError::Corrupt),
         }
     }
@@ -537,6 +576,42 @@ where
         // client that read it would take a lost commit for a done one.
         self.live()?;
         self.store.frame(from).await
+    }
+}
+
+impl<S, B, W> Audited<S> for Node<S, B, W>
+where
+    S: CipherSuite,
+    B: BlockStore,
+    W: WallClock,
+{
+    fn admit(
+        &mut self,
+        device: Option<PeerIdentity>,
+        pass: Option<&Pass>,
+    ) -> Result<Reader<S::Digest>, KvError> {
+        let Some(pass) = pass else {
+            let device = device.ok_or(KvError::Unauthorized)?;
+            return Ok(Reader::Device(device.to_bytes()));
+        };
+        let id = pass.id::<S>();
+        let now = self.log_time();
+        if self.state.control.passes(&id, now) {
+            Ok(Reader::Pass(id))
+        } else {
+            Err(KvError::Unauthorized)
+        }
+    }
+
+    async fn served_page(&mut self, r: Reader<S::Digest>, page: S::Digest) -> Result<(), KvError> {
+        self.receipts.page(r, page);
+        self.served = self.served.saturating_add(1);
+        self.keep_receipt().await
+    }
+
+    async fn served_frame(&mut self, r: Reader<S::Digest>, id: u64) -> Result<(), KvError> {
+        self.receipts.frame(r, id);
+        self.keep_receipt().await
     }
 }
 

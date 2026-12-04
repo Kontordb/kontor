@@ -4,6 +4,7 @@
 
 #![no_main]
 
+use kontor_caps::PeerIdentity;
 use kontor_crypto::V1Chacha;
 use kontor_log::KvError;
 use kontor_log::check::PageSource as _;
@@ -16,6 +17,7 @@ use kontor_wire::{Remote, Transport, serve};
 use libfuzzer_sys::fuzz_target;
 
 type S = V1Chacha;
+const DEVICE: PeerIdentity = PeerIdentity::from_bytes([5; 32]);
 
 /// Answers the greeting properly, and everything else with the input.
 struct Canned {
@@ -39,11 +41,11 @@ fuzz_target!(|data: &[u8]| {
         let Ok(store) = Store::new(vec![disk.store()], PageSize::MIN) else { return };
         let mut node: Node<S, _, _> = Node::new(store, vec![clock]);
         if side & 1 == 0 {
-            serve::<S, _>(&mut node, &rest).await;
+            serve::<S, _>(&mut node, Some(DEVICE), &rest).await;
             return;
         }
-        // The client's greeting is the one-byte request 1.
-        let hello = Some(serve::<S, _>(&mut node, &[1]).await);
+        // The client's greeting is the request 1, without a pass.
+        let hello = Some(serve::<S, _>(&mut node, Some(DEVICE), &[1, 0]).await);
         let canned = Canned { hello, answer: rest };
         let Ok(mut r) = Remote::<S, _>::connect(canned).await else { return };
         let _ = r.frame(0).await;
