@@ -2,6 +2,7 @@
 //! completion (spec doc 10 §4, doc 14 §4; D-116, D-156, D-182, D-185,
 //! D-195).
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -211,7 +212,7 @@ where
                 return Ok(Verdict::Mismatch);
             };
             if let Some(sub) = subject
-                && self.part(&p)?.retired_before(*sub, tx.position)
+                && self.client.subjects(p).retired_before(*sub, tx.position)
             {
                 return Ok(Verdict::Mismatch);
             }
@@ -583,7 +584,7 @@ where
         a: Rebuilt<S>,
         b: Rebuilt<S>,
     ) -> Result<(), KvError> {
-        let end = self.node.accept(p, a, b).await?;
+        let end = Box::pin(self.node.accept(p, a, b)).await?;
         self.client.cache(p).verdicts.retain(|v, _| *v > end);
         Ok(())
     }
@@ -605,8 +606,8 @@ where
     ) -> Result<crate::Ack<S::Digest>, KvError> {
         self.live()?;
         let tag = self.subject_tag(p, subject)?;
+        let generation = self.client.subjects(p).generation(&tag);
         let part = self.part(&p)?;
-        let generation = part.generations.get(&tag).copied().unwrap_or(0);
         let target = SubjectRef { tag, generation };
         let location = part.location;
         let head = part.head();
@@ -654,7 +655,8 @@ where
         p: PartitionId,
     ) -> Result<usize, KvError> {
         self.live()?;
-        let part = self.part(&p)?;
+        let targets = &self.client.subjects(p).targets;
+        let part = self.node.part(&p)?;
         let accepted_end = part
             .accepted
             .last()
@@ -674,7 +676,7 @@ where
                     })
                     .all(|(_, v)| *v >= s.position)
             })
-            .filter_map(|s| s.target.map(|t| (s.position, t)))
+            .filter_map(|s| targets.get(&s.position).map(|t| (s.position, *t)))
             .collect();
         for (position, t) in &ready {
             let label = LeafLabel::Subject(p, t.tag, t.generation);

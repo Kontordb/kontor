@@ -532,3 +532,33 @@ fn rollback_is_detected() {
         assert_eq!(r.err(), Some(KvError::KeyCustody));
     });
 }
+
+/// Callers hold an engine call's future by value, often several at once,
+/// so a large one overflows a thread's stack (M1 stage 2a did, at 2 MiB).
+#[test]
+fn futures_stay_small() {
+    run(40, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let t = kv.begin(p).unwrap();
+        let mut sizes = vec![("commit", size_of_val(&kv.commit(t, &w.dave)))];
+        sizes.push(("get", size_of_val(&kv.get(p, b"a", None))));
+        sizes.push(("scan", size_of_val(&kv.scan(p, b"a", None, None))));
+        sizes.push(("rebuild", size_of_val(&kv.rebuild(p, &w.alice))));
+        let a = kv.rebuild(p, &w.alice).await.unwrap();
+        let b = kv.rebuild(p, &w.bob).await.unwrap();
+        sizes.push(("accept", size_of_val(&kv.accept(p, a, b))));
+        sizes.push(("rotate_epoch", size_of_val(&kv.rotate_epoch(&w.alice, p))));
+        sizes.push(("shred", size_of_val(&kv.shred(&w.alice, p, b"s"))));
+        sizes.push((
+            "complete_shreds",
+            size_of_val(&kv.complete_shreds(&w.alice, p)),
+        ));
+        for (call, size) in sizes {
+            assert!(size <= 8 * 1024, "{call}'s future is {size} bytes");
+        }
+    });
+}

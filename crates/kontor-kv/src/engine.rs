@@ -1,6 +1,7 @@
 //! The engine: control operations, the commit path, verified reads, and
 //! crash recovery.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -244,8 +245,6 @@ pub(crate) struct TxView<S: CipherSuite> {
 
 pub(crate) struct ShredRec {
     pub(crate) position: Version,
-    /// The generation retired, once the shred record was read.
-    pub(crate) target: Option<SubjectRef>,
     pub(crate) status: ShredStatus,
 }
 
@@ -258,7 +257,6 @@ pub(crate) struct Part<S: CipherSuite> {
     pub(crate) by_tx: BTreeMap<(AuthorId, Seq), Version>,
     pub(crate) resolver: Resolver,
     pub(crate) accepted: Vec<AcceptedRoot<S>>,
-    pub(crate) generations: BTreeMap<[u8; 16], u32>,
     pub(crate) shreds: Vec<ShredRec>,
     pub(crate) progress: BTreeMap<AuthorId, Version>,
     pub(crate) flags: Vec<Flag>,
@@ -305,13 +303,6 @@ impl<S: CipherSuite> Part<S> {
                     .map(|(_, d)| *d)
             })
     }
-
-    /// Whether `s` was retired by a shred before position `v`.
-    pub(crate) fn retired_before(&self, s: SubjectRef, v: Version) -> bool {
-        self.shreds
-            .iter()
-            .any(|r| r.target == Some(s) && r.position < v)
-    }
 }
 
 /// The engine for one domain: a storage node and a client in one process
@@ -330,6 +321,8 @@ pub(crate) struct Client<S: CipherSuite, E> {
     pub(crate) keys: KeyTree<S>,
     pub(crate) next_seq: BTreeMap<AuthorId, Seq>,
     pub(crate) pending: Pending<S>,
+    /// What each partition's shreds retired.
+    pub(crate) subjects: BTreeMap<PartitionId, Subjects>,
     /// Per-partition caches of what this client has decrypted and verified.
     pub(crate) caches: BTreeMap<PartitionId, PartCache<S>>,
     /// Tree pages already verified and opened, so a read need not fetch,
@@ -338,6 +331,28 @@ pub(crate) struct Client<S: CipherSuite, E> {
     /// page's hash, as `Page::is_root_of` and `Page::is_child_of` require;
     /// a hit is still checked against where it is used.
     pub(crate) opened: crate::lru::Lru<crate::tree::CacheKey<S::Digest>, crate::tree::Shared<S>>,
+}
+
+/// What a partition's shreds retired, as a key holder reads it from the
+/// shred records. A storage node knows only that a shred was ordered.
+#[derive(Default)]
+pub(crate) struct Subjects {
+    /// The subject key generation each shred retired, once read.
+    pub(crate) targets: BTreeMap<Version, SubjectRef>,
+    /// Each shredded subject's current generation, by subject tag.
+    pub(crate) generations: BTreeMap<[u8; 16], u32>,
+}
+
+impl Subjects {
+    /// Whether `s` was retired by a shred before position `v`.
+    pub(crate) fn retired_before(&self, s: SubjectRef, v: Version) -> bool {
+        self.targets.range(..v).any(|(_, t)| *t == s)
+    }
+
+    /// The generation new writes for subject `tag` use.
+    pub(crate) fn generation(&self, tag: &[u8; 16]) -> u32 {
+        self.generations.get(tag).copied().unwrap_or(0)
+    }
 }
 
 /// What a client keeps per partition so it need not decrypt and verify
@@ -372,9 +387,15 @@ impl<S: CipherSuite, E> Client<S, E> {
             keys,
             next_seq: BTreeMap::new(),
             pending: Pending::default(),
+            subjects: BTreeMap::new(),
             caches: BTreeMap::new(),
             opened: crate::lru::Lru::new(crate::store::OPENED_PAGES),
         }
+    }
+
+    /// What partition `p`'s shreds retired, created empty on first use.
+    pub(crate) fn subjects(&mut self, p: PartitionId) -> &mut Subjects {
+        self.subjects.entry(p).or_default()
     }
 
     /// The caches for partition `p`, created empty on first use.
@@ -711,7 +732,7 @@ where
     /// The current generation of a subject, creating its secret if needed.
     async fn subject_ref(&mut self, p: PartitionId, subject: &[u8]) -> Result<SubjectRef, KvError> {
         let tag = self.subject_tag(p, subject)?;
-        let generation = self.part(&p)?.generations.get(&tag).copied().unwrap_or(0);
+        let generation = self.client.subjects(p).generation(&tag);
         let label = LeafLabel::Subject(p, tag, generation);
         if self.client.keys.get(&label).is_none() {
             let s = kontor_crypto::SubjectSecret::generate(&mut self.client.entropy)?;
@@ -1045,8 +1066,11 @@ where
         prepared: &Prepared<S>,
         submitter: &Signer<S>,
     ) -> Result<Ack<S::Digest>, KvError> {
-        let built = self.assemble(prepared, submitter)?;
-        self.order(built).await
+        let order = {
+            let built = self.assemble(prepared, submitter)?;
+            Box::pin(self.order(built))
+        };
+        order.await
     }
 
     /// Encrypts a prepared transaction under the current epoch without
@@ -1101,7 +1125,9 @@ where
     /// Orders a built transaction: the storage-node checks, conflict
     /// resolution, then durable append (doc 04 §2–§3, D-185, D-191).
     pub async fn order(&mut self, built: BuiltTx<S>) -> Result<Ack<S::Digest>, KvError> {
-        let (ack, statement) = self.node.order(built).await?;
+        // Boxed: the future holds signatures and pages by value, and every
+        // caller up to the application would hold it on its stack.
+        let (ack, statement) = Box::pin(self.node.order(built)).await?;
         // The statement was just verified (signatures, pages, chain), so
         // reads of the transaction's rows from the tree can check them
         // against it without loading and verifying the transaction again.
@@ -1144,12 +1170,14 @@ where
     /// Reads the records of shreds not yet read, which needs keys, and
     /// advances their subjects' generations.
     pub(crate) async fn resolve_shreds(&mut self, p: PartitionId) -> Result<(), KvError> {
+        let read = &self.client.subjects(p).targets;
         let todo: Vec<Version> = self
+            .node
             .part(&p)?
             .shreds
             .iter()
-            .filter(|s| s.target.is_none())
             .map(|s| s.position)
+            .filter(|v| !read.contains_key(v))
             .collect();
         for v in todo {
             let tx = self.view(p, v).await?;
@@ -1157,15 +1185,13 @@ where
                 RecordContent::Known { record, .. } => record.shred_target(),
                 RecordContent::Hidden { .. } => None,
             });
-            let part = self.part_mut(&p)?;
             if let Some(t) = target {
-                let g = part.generations.entry(t.tag).or_insert(0);
+                let subjects = self.client.subjects(p);
+                let g = subjects.generations.entry(t.tag).or_insert(0);
                 if t.generation >= *g {
                     *g = t.generation.saturating_add(1);
                 }
-            }
-            for s in part.shreds.iter_mut().filter(|s| s.position == v) {
-                s.target = target;
+                subjects.targets.insert(v, t);
             }
         }
         Ok(())

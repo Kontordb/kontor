@@ -209,7 +209,6 @@ where
         if s.kind == TxKind::Shred {
             part.shreds.push(ShredRec {
                 position: link.position,
-                target: None,
                 status: ShredStatus::Pending,
             });
         }
@@ -321,7 +320,6 @@ where
                         by_tx: BTreeMap::new(),
                         resolver: Resolver::default(),
                         accepted: Vec::new(),
-                        generations: BTreeMap::new(),
                         shreds: Vec::new(),
                         progress: BTreeMap::new(),
                         flags: Vec::new(),
