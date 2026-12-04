@@ -1,0 +1,260 @@
+//! What the verified logs say: the control log and, per partition, the
+//! transaction log, conflict resolver, accepted roots, shreds and rebuild
+//! progress. It is a function of the entries applied, in order, and needs
+//! no keys, so a storage node and a client that apply the same entries
+//! hold the same state (spec doc 15 §9.1).
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+use kontor_crypto::{CipherSuite, DigestBytes};
+use kontor_page::entry::Limits;
+use kontor_page::header::Location;
+use kontor_page::log::{TxKind, VerifiedStatement};
+use kontor_page::manifest::{
+    AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, Verdict, VerifiedLogManifest,
+};
+use kontor_types::{AuthorId, ControlPos, PartitionId, Version};
+
+use crate::KvError;
+use crate::control::{Body, Control, Entry as ControlEntry, Mode};
+use crate::engine::{Checkpoint, Commit, Flag, Part, ShredRec, ShredStatus};
+use crate::resolver::Resolver;
+
+/// The state the verified logs lead to.
+pub(crate) struct LogState<S: CipherSuite> {
+    pub(crate) control: Control<S>,
+    pub(crate) control_heads: Vec<S::Digest>,
+    pub(crate) parts: BTreeMap<PartitionId, Part<S>>,
+}
+
+impl<S: CipherSuite> LogState<S> {
+    pub(crate) fn new() -> Self {
+        Self {
+            control: Control::new(),
+            control_heads: Vec::new(),
+            parts: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn part(&self, p: &PartitionId) -> Result<&Part<S>, KvError> {
+        self.parts.get(p).ok_or(KvError::Missing)
+    }
+
+    pub(crate) fn part_mut(&mut self, p: &PartitionId) -> Result<&mut Part<S>, KvError> {
+        self.parts.get_mut(p).ok_or(KvError::Missing)
+    }
+
+    /// The ordering checks. `fresh` is false during recovery, when the
+    /// epoch may since have rotated.
+    pub(crate) fn admit(
+        &self,
+        p: PartitionId,
+        manifest: &VerifiedLogManifest<S>,
+        statement: &VerifiedStatement<S>,
+        position: Version,
+        fresh: bool,
+    ) -> Result<(), KvError> {
+        let part = self.part(&p)?;
+        let config = self.control.partition(&p).ok_or(KvError::Missing)?;
+        let m = manifest.manifest();
+        let s = statement.statement();
+        if m.location != part.location {
+            return Err(KvError::Unauthorized);
+        }
+        if fresh && m.epoch != config.epoch {
+            return Err(KvError::RetiredEpoch);
+        }
+        self.control.writer(&manifest.signed().submitter())?;
+        match s.kind {
+            TxKind::Shred => {
+                self.control.shredder(&s.author)?;
+            }
+            _ => {
+                self.control.writer(&s.author)?;
+            }
+        }
+        if manifest.signed().submitter() != s.author && s.kind != TxKind::Mergeable {
+            return Err(KvError::Unauthorized);
+        }
+        match (part.mode, s.kind) {
+            (Mode::Serializable, TxKind::Serializable | TxKind::Shred)
+            | (Mode::Mergeable, TxKind::Mergeable | TxKind::Shred) => {}
+            _ => return Err(KvError::Unauthorized),
+        }
+        if part.resolver.is_used(s.author, s.seq) {
+            return Err(KvError::Duplicate);
+        }
+        if s.read_version >= position {
+            return Err(KvError::Corrupt);
+        }
+        if s.kind == TxKind::Serializable {
+            part.resolver.check(&s.read_set, s.read_version)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_checkpoint(&self, cp: &Checkpoint<S::Digest>) -> Result<(), KvError> {
+        let (pos, head) = cp.control;
+        if pos != ControlPos::ZERO {
+            let i = usize::try_from(pos.to_u64())
+                .map_err(|_| KvError::Rollback)?
+                .checked_sub(1)
+                .ok_or(KvError::Rollback)?;
+            if self.control_heads.get(i) != Some(&head) {
+                return Err(KvError::Rollback);
+            }
+        }
+        for (p, v, chain) in &cp.logs {
+            let part = self.parts.get(p).ok_or(KvError::Rollback)?;
+            if *v > part.head() || part.chain_at(*v) != *chain {
+                return Err(KvError::Rollback);
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends a checked transaction to partition `p`'s log state.
+    pub(crate) fn apply_commit(
+        &mut self,
+        p: PartitionId,
+        link: LogLink<S::Digest>,
+        manifest: VerifiedLogManifest<S>,
+        statement: &VerifiedStatement<S>,
+    ) -> Result<(), KvError> {
+        let s = statement.statement();
+        let part = self.part_mut(&p)?;
+        if link.position != part.head().next()? || link.prev != part.chain_at(part.head()) {
+            return Err(KvError::Corrupt);
+        }
+        part.resolver
+            .record(s.author, s.seq, &s.write_set, link.position);
+        part.by_tx.insert((s.author, s.seq), link.position);
+        if s.kind == TxKind::Shred {
+            part.shreds.push(ShredRec {
+                position: link.position,
+                status: ShredStatus::Pending,
+            });
+        }
+        part.commits.push(Commit { link, manifest });
+        Ok(())
+    }
+
+    /// Applies a verified control entry.
+    pub(crate) fn apply_control(&mut self, e: &ControlEntry<S>) -> Result<(), KvError> {
+        self.control.apply(e)?;
+        self.control_heads.push(*self.control.head());
+        match &e.body {
+            Body::Partition {
+                keyspace,
+                partition,
+                mode,
+                page_size,
+            } => {
+                let domain = self.control.domain().ok_or(KvError::Corrupt)?;
+                let location = Location {
+                    domain,
+                    keyspace: *keyspace,
+                    partition: *partition,
+                };
+                self.parts.insert(
+                    *partition,
+                    Part {
+                        location,
+                        limits: Limits::new(*page_size)?,
+                        mode: *mode,
+                        commits: Vec::new(),
+                        by_tx: BTreeMap::new(),
+                        resolver: Resolver::default(),
+                        accepted: Vec::new(),
+                        shreds: Vec::new(),
+                        progress: BTreeMap::new(),
+                        flags: Vec::new(),
+                        rekeys: 0,
+                    },
+                );
+            }
+            Body::ShredComplete {
+                partition,
+                position,
+            } => {
+                let part = self.part_mut(partition)?;
+                for s in part.shreds.iter_mut().filter(|s| s.position == *position) {
+                    s.status = ShredStatus::Complete;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_accept(
+        &self,
+        p: PartitionId,
+        manifest: RebuildManifest<S::Digest>,
+        a: &RebuildSignature<S>,
+        b: &RebuildSignature<S>,
+    ) -> Result<AcceptedRoot<S>, KvError> {
+        let ka = self.control.rebuilder(&a.rebuilder)?;
+        let kb = self.control.rebuilder(&b.rebuilder)?;
+        let acc = AcceptedRoot::accept(manifest, [(a, ka), (b, kb)])?;
+        let part = self.part(&p)?;
+        let m = acc.manifest();
+        let (prev, prev_end) = part
+            .accepted
+            .last()
+            .map_or((S::Digest::ZERO, Version::ZERO), |x| {
+                (*x.hash(), x.manifest().end)
+            });
+        let mut want = Vec::new();
+        let mut v = m.start;
+        while v < m.end {
+            v = v.next()?;
+            want.push(v);
+        }
+        let got: Vec<Version> = m.verdicts.iter().map(|(v, _)| *v).collect();
+        if m.location != part.location
+            || m.prev != prev
+            || m.start != prev_end
+            || m.end > part.head()
+            || m.chain != part.chain_at(m.end)
+            || m.epoch != part.epoch_at(m.end)
+            || m.root.is_none()
+            || got != want
+        {
+            return Err(KvError::Corrupt);
+        }
+        Ok(acc)
+    }
+
+    pub(crate) fn apply_accept(
+        &mut self,
+        p: PartitionId,
+        acc: AcceptedRoot<S>,
+        rebuilders: [AuthorId; 2],
+    ) -> Result<Version, KvError> {
+        let part = self.part_mut(&p)?;
+        let m = acc.manifest();
+        part.resolver.split(&m.lineage);
+        for (v, d) in &m.verdicts {
+            if *d == Verdict::Mismatch {
+                let author = part
+                    .commit(*v)
+                    .ok_or(KvError::Corrupt)?
+                    .manifest
+                    .manifest()
+                    .author;
+                part.flags.push(Flag {
+                    position: *v,
+                    author,
+                });
+            }
+        }
+        for r in rebuilders {
+            part.progress.insert(r, m.end);
+        }
+        let end = m.end;
+        part.accepted.push(acc);
+        Ok(end)
+    }
+}

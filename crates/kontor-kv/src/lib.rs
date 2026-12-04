@@ -37,6 +37,7 @@ mod rebuild;
 mod rekey;
 mod replay;
 mod resolver;
+mod state;
 mod store;
 mod tree;
 

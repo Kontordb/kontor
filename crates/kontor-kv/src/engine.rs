@@ -29,6 +29,7 @@ use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
 use crate::node::{Node, check_tx};
 use crate::replay::{Checked, RecordContent, TxRecord, open_entries};
 use crate::resolver::Resolver;
+use crate::state::LogState;
 use crate::store::Store;
 use crate::tree::{Pages, Tree, leaf_id};
 
@@ -465,15 +466,15 @@ where
 
     /// The control log.
     pub const fn control(&self) -> &Control<S> {
-        &self.node.control
+        &self.node.state.control
     }
 
     pub(crate) fn part(&self, p: &PartitionId) -> Result<&Part<S>, KvError> {
-        self.node.part(p)
+        self.node.state.part(p)
     }
 
     pub(crate) fn part_mut(&mut self, p: &PartitionId) -> Result<&mut Part<S>, KvError> {
-        self.node.part_mut(p)
+        self.node.state.part_mut(p)
     }
 
     // ----- persistence -----
@@ -506,7 +507,7 @@ where
     }
 
     pub(crate) fn apply_control(&mut self, e: &ControlEntry<S>) -> Result<(), KvError> {
-        self.node.apply_control(e)?;
+        self.node.state.apply_control(e)?;
         self.after_control(e);
         Ok(())
     }
@@ -524,6 +525,7 @@ where
         let t = self.log_time();
         let entry = self
             .node
+            .state
             .control
             .sign(body, t, admin.key(), &mut self.client.entropy)?;
         self.append_control(entry).await
@@ -655,6 +657,7 @@ where
         self.live()?;
         let cur = self
             .node
+            .state
             .control
             .partition(&partition)
             .ok_or(KvError::Missing)?
@@ -683,6 +686,7 @@ where
     pub fn epoch(&self, partition: PartitionId) -> Result<Epoch, KvError> {
         Ok(self
             .node
+            .state
             .control
             .partition(&partition)
             .ok_or(KvError::Missing)?
@@ -702,9 +706,13 @@ where
     /// What a client should remember (D-125).
     pub fn checkpoint(&self) -> Checkpoint<S::Digest> {
         Checkpoint {
-            control: (self.node.control.next(), *self.node.control.head()),
+            control: (
+                self.node.state.control.next(),
+                *self.node.state.control.head(),
+            ),
             logs: self
                 .node
+                .state
                 .parts
                 .iter()
                 .map(|(p, part)| (*p, part.head(), part.chain_at(part.head())))
@@ -792,7 +800,11 @@ where
         lo: &[u8],
         hi: Option<&[u8]>,
     ) -> Result<Vec<kontor_types::PageNo>, KvError> {
-        let Node { store, parts, .. } = &mut self.node;
+        let Node {
+            store,
+            state: LogState { parts, .. },
+            ..
+        } = &mut self.node;
         let Client { keys, opened, .. } = &mut self.client;
         let mut src = Pages { store, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
@@ -976,6 +988,7 @@ where
     pub(crate) fn next_seq(&mut self, author: AuthorId, p: PartitionId) -> Seq {
         let used = self
             .node
+            .state
             .parts
             .get(&p)
             .and_then(|part| {
@@ -1036,7 +1049,11 @@ where
         at: Version,
         keys_iter: impl Iterator<Item = &'k [u8]>,
     ) -> Result<Vec<BlindId>, KvError> {
-        let Node { store, parts, .. } = &mut self.node;
+        let Node {
+            store,
+            state: LogState { parts, .. },
+            ..
+        } = &mut self.node;
         let Client { keys, opened, .. } = &mut self.client;
         let mut src = Pages { store, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
@@ -1147,7 +1164,9 @@ where
         position: Version,
         fresh: bool,
     ) -> Result<(), KvError> {
-        self.node.admit(p, manifest, statement, position, fresh)
+        self.node
+            .state
+            .admit(p, manifest, statement, position, fresh)
     }
 
     pub(crate) fn apply_commit(
@@ -1159,6 +1178,7 @@ where
     ) -> Result<(), KvError> {
         let position = link.position;
         self.node
+            .state
             .apply_commit(p, link, manifest, &checked.statement)?;
         self.client
             .cache(p)
@@ -1173,6 +1193,7 @@ where
         let read = &self.client.subjects(p).targets;
         let todo: Vec<Version> = self
             .node
+            .state
             .part(&p)?
             .shreds
             .iter()
@@ -1211,8 +1232,7 @@ where
         }
         let Node {
             store,
-            parts,
-            control,
+            state: LogState { parts, control, .. },
             ..
         } = &mut self.node;
         let Client { keys, .. } = &mut self.client;
@@ -1310,7 +1330,11 @@ where
     ) -> Result<(BTreeMap<Vec<u8>, Row>, Version), KvError> {
         let mut rows = BTreeMap::new();
         let (entries, end) = {
-            let Node { store, parts, .. } = &mut self.node;
+            let Node {
+                store,
+                state: LogState { parts, .. },
+                ..
+            } = &mut self.node;
             let Client { keys, opened, .. } = &mut self.client;
             let mut src = Pages { store, opened };
             let part = parts.get(&p).ok_or(KvError::Missing)?;
@@ -1506,6 +1530,7 @@ where
         // each mirror.
         let referenced: BTreeSet<S::Digest> = e
             .node
+            .state
             .parts
             .values()
             .flat_map(|part| {
@@ -1529,13 +1554,14 @@ where
         // Scrub copies count only once durable.
         let r = e.node.store.sync_repairs().await;
         e.poison(r)?;
-        let ids: Vec<PartitionId> = e.node.parts.keys().copied().collect();
+        let ids: Vec<PartitionId> = e.node.state.parts.keys().copied().collect();
         for p in &ids {
             e.resolve_shreds(*p).await?;
         }
         e.clean_keys().await?;
         e.node.last_time = e
             .node
+            .state
             .parts
             .values()
             .filter_map(|p| p.commits.last())
@@ -1546,7 +1572,7 @@ where
     }
 
     fn check_checkpoint(&self, cp: &Checkpoint<S::Digest>) -> Result<(), KvError> {
-        self.node.check_checkpoint(cp)
+        self.node.state.check_checkpoint(cp)
     }
 
     async fn replay_frame(&mut self, id: u64, kind: u8, payload: &[u8]) -> Result<(), KvError> {
@@ -1575,6 +1601,7 @@ where
         } = CommitFrame::<S>::decode(payload)?;
         let key = &self
             .node
+            .state
             .control
             .principal(&signed.submitter())
             .ok_or(KvError::Unauthorized)?
@@ -1586,8 +1613,7 @@ where
         let checked = {
             let Node {
                 store,
-                parts,
-                control,
+                state: LogState { parts, control, .. },
                 ..
             } = &mut self.node;
             let part = parts.get(&p).ok_or(KvError::Missing)?;
@@ -1613,7 +1639,7 @@ where
             }
         };
         self.admit(p, &manifest, &checked.statement, link.position, false)?;
-        if link.control > self.node.control.next() {
+        if link.control > self.node.state.control.next() {
             return Err(KvError::Corrupt);
         }
         let hashes = manifest.manifest().pages.clone();

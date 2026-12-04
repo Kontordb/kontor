@@ -21,6 +21,7 @@ use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
 use crate::node::Node;
 use crate::replay::RecordContent;
+use crate::state::LogState;
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
 
 /// One rebuilder's result: a signed rebuild manifest and its pages.
@@ -124,7 +125,7 @@ where
         rebuilder: &Signer<S>,
     ) -> Result<Rebuilt<S>, KvError> {
         self.live()?;
-        self.node.control.rebuilder(&rebuilder.id())?;
+        self.node.state.control.rebuilder(&rebuilder.id())?;
         let part = self.part(&p)?;
         let head = part.head();
         let chain = part.chain_at(head);
@@ -173,7 +174,11 @@ where
     }
 
     async fn open_base(&mut self, p: PartitionId, base: Option<usize>) -> Result<Tree<S>, KvError> {
-        let Node { store, parts, .. } = &mut self.node;
+        let Node {
+            store,
+            state: LogState { parts, .. },
+            ..
+        } = &mut self.node;
         let Client { keys, opened, .. } = &mut self.client;
         let mut src = Pages { store, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
@@ -656,7 +661,7 @@ where
     ) -> Result<usize, KvError> {
         self.live()?;
         let targets = &self.client.subjects(p).targets;
-        let part = self.node.part(&p)?;
+        let part = self.node.state.part(&p)?;
         let accepted_end = part
             .accepted
             .last()
@@ -670,6 +675,7 @@ where
                     .iter()
                     .filter(|(id, _)| {
                         self.node
+                            .state
                             .control
                             .principal(id)
                             .is_some_and(|x| x.revoked.is_none())
@@ -687,7 +693,7 @@ where
                 self.client.opened.clear();
             }
             let t = self.log_time();
-            let entry = self.node.control.sign(
+            let entry = self.node.state.control.sign(
                 crate::control::Body::ShredComplete {
                     partition: p,
                     position: *position,

@@ -32,6 +32,7 @@ use crate::keytree::{LeafKey, LeafLabel};
 use crate::node::Node;
 use crate::rebuild::{KeySrc, Plan};
 use crate::replay::{RecordContent, check_pages};
+use crate::state::LogState;
 use crate::tree::{Pages, Tree, leaf_id};
 
 /// Re-certification reason: re-key.
@@ -55,7 +56,7 @@ where
         admins: &[&Signer<S>],
     ) -> Result<(), KvError> {
         self.live()?;
-        self.node.control.writer(&rekeyer.id())?;
+        self.node.state.control.writer(&rekeyer.id())?;
         let [r1, r2] = rebuilders;
         // Every verdict must be recorded, so the rebuild from scratch can
         // trust them (D-195).
@@ -94,7 +95,11 @@ where
             .collect();
         let base = part.accepted.len().checked_sub(1);
         let old_leaves = {
-            let Node { store, parts, .. } = &mut self.node;
+            let Node {
+                store,
+                state: LogState { parts, .. },
+                ..
+            } = &mut self.node;
             let Client { keys, opened, .. } = &mut self.client;
             let mut src = Pages { store, opened };
             let part = parts.get(&p).ok_or(KvError::Missing)?;
@@ -125,8 +130,7 @@ where
             let (checked, old_link, old_hash, m_epoch, prior) = {
                 let Node {
                     store,
-                    parts,
-                    control,
+                    state: LogState { parts, control, .. },
                     ..
                 } = &mut self.node;
                 let part = parts.get(&p).ok_or(KvError::Missing)?;
@@ -230,8 +234,8 @@ where
             signed.sign(admin.id(), admin.key(), &mut self.client.entropy)?;
         }
         signed.verify(
-            &self.node.control.admins(),
-            usize::from(self.node.control.threshold()),
+            &self.node.state.control.admins(),
+            usize::from(self.node.state.control.threshold()),
         )?;
 
         // Durable: new pages and rewrite frames.
@@ -340,8 +344,8 @@ where
         let sb = RebuildSignature::<S>::decode(r.bytes32()?)?;
         r.finish()?;
         signed.verify(
-            &self.node.control.admins(),
-            usize::from(self.node.control.threshold()),
+            &self.node.state.control.admins(),
+            usize::from(self.node.state.control.threshold()),
         )?;
         let rec = &signed.recert;
         let mut rewrites: BTreeMap<Version, (LogLink<S::Digest>, Vec<u8>)> = BTreeMap::new();
@@ -368,12 +372,11 @@ where
         let mut commits = Vec::with_capacity(rewrites.len());
         for ((v, (link, m)), mapped) in rewrites.into_iter().zip(&rec.log) {
             let signed_m = SignedLogManifest::<S>::decode(&m)?;
-            let key = self.node.control.writer(&signed_m.submitter())?;
+            let key = self.node.state.control.writer(&signed_m.submitter())?;
             let vm = signed_m.verify(key)?;
             let Node {
                 store,
-                parts,
-                control,
+                state: LogState { parts, control, .. },
                 ..
             } = &mut self.node;
             let part = parts.get(&p).ok_or(KvError::Missing)?;
@@ -395,8 +398,8 @@ where
             prev = link.chain::<S>();
             commits.push(Commit { link, manifest: vm });
         }
-        let ka = self.node.control.rebuilder(&sa.rebuilder)?;
-        let kb = self.node.control.rebuilder(&sb.rebuilder)?;
+        let ka = self.node.state.control.rebuilder(&sa.rebuilder)?;
+        let kb = self.node.state.control.rebuilder(&sb.rebuilder)?;
         let acc = AcceptedRoot::accept(manifest, [(&sa, ka), (&sb, kb)])?;
         let part = self.part(&p)?;
         let m = acc.manifest();
@@ -437,7 +440,7 @@ where
     /// uncommitted or superseded re-key, and epoch keys replaced by a
     /// committed one.
     pub(crate) async fn clean_keys(&mut self) -> Result<(), KvError> {
-        let rekeys = |p: &PartitionId| self.node.parts.get(p).map_or(0, |x| x.rekeys);
+        let rekeys = |p: &PartitionId| self.node.state.parts.get(p).map_or(0, |x| x.rekeys);
         let mut doomed = Vec::new();
         for (l, _) in self.client.keys.iter() {
             match l {
