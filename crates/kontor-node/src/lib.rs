@@ -40,6 +40,15 @@ impl<S: CipherSuite, B: BlockStore, W> PageSource<S> for Node<S, B, W> {
     }
 }
 
+/// What recovery found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Recovery {
+    /// Frames discarded as never durable (after a gap or a missing page).
+    pub discarded: usize,
+    /// Why replay stopped early, if it did.
+    pub stopped: Option<KvError>,
+}
+
 /// The storage node: the mirrors, the state of the logs on them, and log
 /// time.
 pub struct Node<S: CipherSuite, B, W> {
@@ -74,6 +83,34 @@ where
     B: BlockStore,
     W: WallClock,
 {
+    /// Opens a node from storage, re-verifying every frame, page, signature
+    /// and chain. No client takes part, so nothing can tell that the newest
+    /// commits are missing if every copy of them was damaged. Clients that
+    /// saw them notice.
+    pub async fn open(store: Store<S, B>, clocks: Vec<W>) -> Result<(Self, Recovery), KvError> {
+        let mut node = Self::new(store, clocks);
+        let scan = node.scan().await?;
+        let total = scan.frames.len();
+        let mut applied = 0usize;
+        let mut first = scan.end;
+        let mut stopped = None;
+        for f in scan.frames {
+            let last = applied.saturating_add(1) == total;
+            match node.replay(f.id, f.kind, &f.payload, last).await {
+                Ok(_) => applied = applied.saturating_add(1),
+                Err(err @ KvError::Io(_)) => return Err(err),
+                Err(err) => {
+                    first = f.id;
+                    stopped = Some(err);
+                    break;
+                }
+            }
+        }
+        node.finish_recovery(first, scan.max_id).await?;
+        let discarded = total.saturating_sub(applied).saturating_add(scan.discarded);
+        Ok((node, Recovery { discarded, stopped }))
+    }
+
     /// Whether a storage error stopped this node.
     pub const fn poisoned(&self) -> bool {
         self.poisoned
@@ -479,6 +516,9 @@ where
     }
 
     async fn frame(&mut self, from: u64) -> Result<Option<Frame>, KvError> {
+        // After a failed write or sync the newest frame may not be durable. A
+        // client that read it would take a lost commit for a done one.
+        self.live()?;
         self.store.frame(from).await
     }
 }

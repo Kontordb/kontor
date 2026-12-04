@@ -30,22 +30,133 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use core::cell::RefCell;
+use core::ops::{Deref, DerefMut};
 
 use kontor_caps::{BlockReader, BlockStore, IoError, PageBuf, SegmentPos, Synced};
 
 use kontor_caps::Share as _;
+use kontor_client::{Client, Opening};
 use kontor_crypto::{V1Chacha, sig};
 use kontor_kv::control::{Mode, Role};
 use kontor_kv::keytree::Custody;
-use kontor_kv::{Engine, KvError, Mirrors, Op, Signer, Value};
+use kontor_kv::{Checkpoint, Engine, KvError, Mirrors, Op, Recovery, Signer, Value};
+use kontor_log::log::NodeApi;
+use kontor_log::store::Store;
+use kontor_node::Node;
 use kontor_sim::{
-    ClockFaults, DiskFaults, FaultEvent, PerMillion, SimBlockStore, SimDisk, SimEntropy, SimRng,
-    SimWallClock, check_seeds,
+    ClockFaults, DiskFaults, FaultEvent, NetFaults, PerMillion, SimBlockStore, SimDisk, SimEntropy,
+    SimLink, SimRng, SimWallClock, check_seeds,
 };
 use kontor_types::{DomainId, KeyspaceId, PageSize, PartitionId};
+use kontor_wire::{Remote, Transport, serve};
 
 type S = V1Chacha;
-type Kv = Engine<S, Traced, SimWallClock, SimEntropy>;
+type Server = Node<S, Traced, SimWallClock>;
+
+/// How a run is put together: where the client's storage node is.
+trait Kv: DerefMut<Target = Client<S, Self::Node, Traced, SimEntropy>> + Sized {
+    type Node: NodeApi<S>;
+
+    async fn create(ctx: &mut Ctx) -> Result<Self, KvError>;
+
+    async fn open(
+        ctx: &mut Ctx,
+        newer: Option<&Checkpoint<[u8; 32]>>,
+    ) -> Result<(Self, Recovery), KvError>;
+}
+
+/// Both in one process.
+type Local = Engine<S, Traced, SimWallClock, SimEntropy>;
+
+impl Kv for Local {
+    type Node = Server;
+
+    async fn create(ctx: &mut Ctx) -> Result<Self, KvError> {
+        let (stores, clocks, e) = (ctx.stores(), ctx.clocks(), ctx.fork_entropy());
+        let (custody, s) = (ctx.custody.share(), &ctx.signers);
+        let admins = [&s[0], &s[1], &s[2]];
+        Self::create(stores, SIZE, clocks, e, custody, DOMAIN, &admins, 2).await
+    }
+
+    async fn open(
+        ctx: &mut Ctx,
+        newer: Option<&Checkpoint<[u8; 32]>>,
+    ) -> Result<(Self, Recovery), KvError> {
+        let e = ctx.fork_entropy();
+        let custody = ctx.custody.share();
+        Self::open(ctx.stores(), SIZE, ctx.clocks(), e, custody, newer).await
+    }
+}
+
+/// A client and a node with a network between them. Both lose power in a
+/// crash, and the node recovers on its own.
+struct Networked(Client<S, Remote<S, Wire>, Traced, SimEntropy>);
+
+impl Deref for Networked {
+    type Target = Client<S, Remote<S, Wire>, Traced, SimEntropy>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Networked {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+struct Wire {
+    node: Server,
+    link: SimLink,
+}
+
+impl Transport for Wire {
+    async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
+        self.link.trip().await.map_err(KvError::Io)?;
+        let answer = serve::<S, _>(&mut self.node, request).await;
+        self.link.trip().await.map_err(KvError::Io)?;
+        Ok(answer)
+    }
+}
+
+impl Kv for Networked {
+    type Node = Remote<S, Wire>;
+
+    async fn create(ctx: &mut Ctx) -> Result<Self, KvError> {
+        let stores = ctx.stores();
+        let node = Node::new(Store::new(stores.node, SIZE)?, ctx.clocks());
+        let link = ctx.link.share();
+        let remote = Remote::connect(Wire { node, link }).await?;
+        let (e, custody, s) = (ctx.fork_entropy(), ctx.custody.share(), &ctx.signers);
+        let admins = [&s[0], &s[1], &s[2]];
+        let c = Client::create(remote, stores.client, e, custody, DOMAIN, &admins, 2);
+        Ok(Self(c.await?))
+    }
+
+    async fn open(
+        ctx: &mut Ctx,
+        newer: Option<&Checkpoint<[u8; 32]>>,
+    ) -> Result<(Self, Recovery), KvError> {
+        let stores = ctx.stores();
+        let store = Store::new(stores.node, SIZE)?;
+        let (node, found) = Node::open(store, ctx.clocks()).await?;
+        let link = ctx.link.share();
+        let remote = Remote::connect(Wire { node, link }).await?;
+        let (e, custody) = (ctx.fork_entropy(), ctx.custody.share());
+        let mut o = Opening::new(remote, stores.client, e, custody).await?;
+        o.catch_up().await?;
+        o.check(newer)?;
+        Ok((Self(o.finish().await?), found))
+    }
+}
+
+const DOMAIN: DomainId = DomainId::from_bytes([1; 16]);
+
+const NET: NetFaults = NetFaults {
+    max_delay_ms: 20,
+    breaks: PerMillion::new(20_000).unwrap(),
+};
 
 const SIZE: PageSize = PageSize::MIN;
 
@@ -119,6 +230,7 @@ struct Ctx {
     /// Whether the scenario also re-keys. Its traces are not validated: the
     /// TLA+ model has no re-keys.
     rekeys: bool,
+    link: SimLink,
     /// Fault counts when both mirrors were last whole: after the last
     /// successful open, whose scrub restored every copy it relies on.
     whole: Vec<usize>,
@@ -330,7 +442,7 @@ impl BlockStore for Traced {
 }
 
 /// Records the heads an open recovered.
-fn recovered(ctx: &Ctx, kv: &Kv, p: PartitionId, q: PartitionId) {
+fn recovered<K: Kv>(ctx: &Ctx, kv: &K, p: PartitionId, q: PartitionId) {
     ctx.trace.borrow_mut().push(&Ev {
         e: "recover",
         hp: kv.head(p).unwrap().to_u64(),
@@ -395,11 +507,11 @@ impl Ctx {
 
     /// Power loss and restart: unsynced writes may be lost or torn, and
     /// recovery must reach at least the checkpoint.
-    async fn crash(
+    async fn crash<K: Kv>(
         &mut self,
-        kv: Option<Kv>,
-        last: &mut Option<kontor_kv::Checkpoint<[u8; 32]>>,
-    ) -> Result<Kv, String> {
+        kv: Option<K>,
+        last: &mut Option<Checkpoint<[u8; 32]>>,
+    ) -> Result<K, String> {
         if let Some(kv) = kv {
             if kv.poisoned() {
                 // A poisoned engine's in-memory state may be ahead of
@@ -414,17 +526,7 @@ impl Ctx {
         }
         self.crashes += 1;
         for attempt in 0..20 {
-            let e = self.fork_entropy();
-            match Kv::open(
-                self.stores(),
-                SIZE,
-                self.clocks(),
-                e,
-                self.custody.share(),
-                last.as_ref(),
-            )
-            .await
-            {
+            match K::open(self, last.as_ref()).await {
                 Ok((kv, rec)) => {
                     let heads: Vec<_> = kv
                         .checkpoint()
@@ -453,17 +555,7 @@ impl Ctx {
                 Err(e) => {
                     let mut detail = String::new();
                     for _ in 0..20 {
-                        let e2 = self.fork_entropy();
-                        match Kv::open(
-                            self.stores(),
-                            SIZE,
-                            self.clocks(),
-                            e2,
-                            self.custody.share(),
-                            None,
-                        )
-                        .await
-                        {
+                        match K::open(self, None).await {
                             Ok((kv, rec)) => {
                                 detail = format!(
                                     "without checkpoint: {:?} {rec:?}; checkpoint {last:?}",
@@ -486,7 +578,12 @@ impl Ctx {
     }
 }
 
-async fn check(kv: &mut Kv, p: PartitionId, q: PartitionId, model: &Model) -> Result<(), KvError> {
+async fn check<K: Kv>(
+    kv: &mut K,
+    p: PartitionId,
+    q: PartitionId,
+    model: &Model,
+) -> Result<(), KvError> {
     let rows: BTreeMap<Vec<u8>, Vec<u8>> = kv
         .scan(p, b"", None, None)
         .await?
@@ -511,21 +608,11 @@ async fn check(kv: &mut Kv, p: PartitionId, q: PartitionId, model: &Model) -> Re
     Ok(())
 }
 
-async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
+async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
     let mut kv = None;
     for _ in 0..20 {
         let r = async {
-            let mut kv = Kv::create(
-                ctx.stores(),
-                SIZE,
-                ctx.clocks(),
-                ctx.fork_entropy(),
-                ctx.custody.share(),
-                DomainId::from_bytes([1; 16]),
-                &[&ctx.signers[0], &ctx.signers[1], &ctx.signers[2]],
-                2,
-            )
-            .await?;
+            let mut kv = K::create(&mut ctx).await?;
             kv.add_principal(
                 &ctx.signers[0],
                 ctx.signers[3].verifying_key(),
@@ -779,8 +866,8 @@ async fn scenario(mut ctx: Ctx, steps: u32) -> Result<String, String> {
 
 /// Commits, remembering the change while it is in flight so a crash can
 /// resolve it.
-async fn pending_commit(
-    kv: &mut Kv,
+async fn pending_commit<K: Kv>(
+    kv: &mut K,
     t: kontor_kv::Txn,
     author: &Signer<S>,
     c: Change,
@@ -809,13 +896,22 @@ fn from() -> u64 {
 
 #[test]
 fn model_under_faults() {
-    assert_eq!(run_seeds(from()..from() + seeds(), false), Ok(()));
+    assert_eq!(run_seeds::<Local>(from()..from() + seeds(), false), Ok(()));
 }
 
 /// The same scenario with re-keys, often interrupted by a crash.
 #[test]
 fn rekeys_under_faults() {
-    assert_eq!(run_seeds(from()..from() + seeds(), true), Ok(()));
+    assert_eq!(run_seeds::<Local>(from()..from() + seeds(), true), Ok(()));
+}
+
+/// And with a network between the client and its node.
+#[test]
+fn a_network_under_faults() {
+    assert_eq!(
+        run_seeds::<Networked>(from()..from() + seeds(), true),
+        Ok(())
+    );
 }
 
 /// Seeds that found engine or harness bugs. Changes to the engine change
@@ -845,19 +941,29 @@ fn rekeys_under_faults() {
 /// that copy rotted before it was copied; then the repeated rebuild did not
 /// write the page again, since its hash was indexed. 2040, with re-keys: a
 /// frame's copy rotted between two passes of the recovery scan, which went on
-/// counting it, so nothing replaced it before the other copy rotted too.
+/// counting it, so nothing replaced it before the other copy rotted too. 55,
+/// with a network: a node whose sync had failed still served the frame, and
+/// the client took the commit for done.
 #[test]
 fn seeds_that_found_bugs() {
     for seed in [
         25, 27, 42, 181, 586, 663, 1582, 1917, 1931, 2260, 2616, 2895, 1_000_132, 1_000_673,
         1_002_716, 2_001_752,
     ] {
-        assert_eq!(run_seeds(seed..seed + 1, false), Ok(()), "seed {seed}");
+        assert_eq!(
+            run_seeds::<Local>(seed..seed + 1, false),
+            Ok(()),
+            "seed {seed}"
+        );
     }
-    assert_eq!(run_seeds(2040..2041, true), Ok(()), "seed 2040");
+    assert_eq!(run_seeds::<Local>(2040..2041, true), Ok(()), "seed 2040");
+    assert_eq!(run_seeds::<Networked>(55..56, true), Ok(()), "seed 55");
 }
 
-fn run_seeds(seeds: core::ops::Range<u64>, rekeys: bool) -> Result<(), kontor_sim::SeedFailure> {
+fn run_seeds<K: Kv + 'static>(
+    seeds: core::ops::Range<u64>,
+    rekeys: bool,
+) -> Result<(), kontor_sim::SeedFailure> {
     check_seeds(seeds, |sim| {
         let disks = (0..2 * MIRRORS)
             .map(|_| sim.disk(SIZE, 64, FAULTS))
@@ -882,10 +988,11 @@ fn run_seeds(seeds: core::ops::Range<u64>, rekeys: bool) -> Result<(), kontor_si
             trace: Rc::new(RefCell::new(TraceLog::new(MIRRORS))),
             seed: sim.seed(),
             rekeys,
+            link: SimLink::new(sim.clock(), NET, SimRng::from_seed(sim.seed() ^ 0x1ee7)),
             whole: vec![0; 2 * MIRRORS],
         };
         let _ = &ctx.entropy;
-        match sim.run(scenario(ctx, 80)) {
+        match sim.run(scenario::<K>(ctx, 80)) {
             Ok(out) => match out.completed() {
                 Some(Ok(summary)) => {
                     std::eprintln!("seed {}: {summary}", sim.seed());

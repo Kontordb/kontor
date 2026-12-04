@@ -138,13 +138,7 @@ impl World {
             to.append(&page).await.unwrap();
         }
         let store = Store::new(vec![to], SIZE).unwrap();
-        let mut node = Node::new(store, vec![self.clock.share()]);
-        let scan = node.scan().await.unwrap();
-        for f in scan.frames {
-            node.replay(f.id, f.kind, &f.payload, false).await.unwrap();
-        }
-        node.finish_recovery(scan.end, scan.max_id).await.unwrap();
-        node
+        Node::open(store, vec![self.clock.share()]).await.unwrap().0
     }
 
     async fn open(&mut self) -> Result<Remotely, KvError> {

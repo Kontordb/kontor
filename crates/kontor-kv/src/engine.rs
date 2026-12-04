@@ -10,7 +10,7 @@ use kontor_crypto::CipherSuite;
 use kontor_log::KvError;
 use kontor_log::state::Checkpoint;
 use kontor_log::store::Store;
-use kontor_node::Node;
+use kontor_node::{Node, Recovery};
 use kontor_types::{DomainId, PageSize};
 
 /// The devices an engine stores on. Each list is a set of mirrors: every
@@ -20,15 +20,6 @@ pub struct Mirrors<B> {
     pub node: Vec<B>,
     /// The client's own: its wrapped key tree and its checkpoint.
     pub client: Vec<B>,
-}
-
-/// What recovery found.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Recovery {
-    /// Frames discarded as never durable (after a gap or a missing page).
-    pub discarded: usize,
-    /// Why replay stopped early, if it did.
-    pub stopped: Option<KvError>,
 }
 
 /// The engine for one domain. Everything a [`Client`] does is done here too,
