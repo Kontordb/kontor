@@ -44,6 +44,9 @@ kontor sql --dir me
 `init` prints a recovery code. Keep it: it is the only way back if `me` is lost,
 and whoever has it can read everything. Run `kontor tend` daily.
 
+To add a device or a person, they run `kontor key` and `kontor apply`, the node
+and the witness let them in, and you run `kontor add`.
+
 ## Crates
 
 | Crate | `std`? | Purpose |

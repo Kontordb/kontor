@@ -8,6 +8,10 @@
 //! kontor forget  --dir <directory> <data subject>
 //! kontor tend    --dir <directory>
 //! kontor recover (as init)
+//! kontor apply   (as init) > <application>
+//! kontor add     --dir <directory> (admin | member) < <application>
+//! kontor members --dir <directory>
+//! kontor remove  --dir <directory> <member>...
 //! ```
 //!
 //! `key` makes the device's keys and prints what the node and the witness have
@@ -19,6 +23,10 @@
 //! with a semicolon at the end of a line. `forget` makes a person's rows
 //! unreadable, which `tend` completes. Run `tend` daily.
 //!
+//! Another device, or another person's, sends an application. Once an admin has
+//! added it, it can use `sql`. Make sure who sent it: it can read everything.
+//! `remove` takes the members as `add` named them, and keeps new data from them.
+//!
 //! The witness shows whether the node hides anything (D-125). To do without one
 //! has to be asked for.
 
@@ -28,7 +36,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use core::net::SocketAddr;
-use std::io::{BufRead as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -36,13 +44,15 @@ use kontor_caps::{Entropy as _, PeerIdentity, SecretStore as _};
 use kontor_client::database::{Answer, Database, subject};
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Opening, Signer};
+use kontor_crypto::sig::VerifyingKey;
 use kontor_crypto::{HolderKey, V1Aes, kem};
 use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{FileBlockStore, FileSecrets, OsEntropy, TlsDialer, TransportKey};
 use kontor_ir::{Statement, Value};
 use kontor_log::KvError;
 use kontor_log::check::PageSource as _;
-use kontor_log::control::Role;
+use kontor_log::codec::{Reader, Writer};
+use kontor_log::control::{Role, id_of};
 use kontor_log::recovery::{Holder, Kind, Plan};
 use kontor_mls::MlsMember;
 use kontor_server::{hex, key_bytes};
@@ -296,6 +306,64 @@ impl Device {
         self.attest(&mut c).await
     }
 
+    /// Asks to join a domain. What it returns is for an admin.
+    async fn apply(&self) -> Result<Vec<u8>, Failure> {
+        let (node, home, custody) = self.parts().await?;
+        let mut o = Opening::guest(node, home, OsEntropy::open()?, custody).await?;
+        self.check(&mut o).await?;
+        let mut guest = Box::pin(o.finish()).await?;
+        let domain = guest.control().domain().ok_or(KvError::Missing)?;
+        let (group, package) = MlsMember::apply(domain, self.me.id(), OsEntropy::open()?)?;
+        guest.found_group(Box::new(group)).await?;
+        let mut w = Writer::new();
+        w.put(&self.me.verifying_key().to_bytes())
+            .put(&self.second.verifying_key().to_bytes())
+            .put(&package);
+        Ok(w.finish())
+    }
+
+    async fn add(&self, role: Role, application: &[u8]) -> Result<(), Failure> {
+        let mut r = Reader::new(application);
+        let key = VerifyingKey::<S>::from_bytes(&r.array()?)?;
+        let second = VerifyingKey::<S>::from_bytes(&r.array()?)?;
+        let mut c = Box::pin(self.open()).await?;
+        let id = Box::pin(c.add_member(&self.me, key, role, r.rest())).await?;
+        let other = id_of(&second);
+        c.add_principal(&self.me, second, role).await?;
+        self.attest(&mut c).await?;
+        say(&format!(
+            "added {} {}",
+            hex(&id.to_bytes()),
+            hex(&other.to_bytes())
+        ))
+    }
+
+    async fn members(&self) -> Result<(), Failure> {
+        let c = Box::pin(self.open()).await?;
+        for (id, p) in c.control().principals() {
+            if p.revoked.is_none() {
+                say(&format!("{} {:?}", hex(&id.to_bytes()), p.role))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove(&self, members: &[String]) -> Result<(), Failure> {
+        let mut c = Box::pin(self.open()).await?;
+        let known: Vec<_> = c.control().principals().map(|(id, _)| *id).collect();
+        for m in members {
+            let id = known.iter().find(|id| hex(&id.to_bytes()) == *m);
+            let id = *id.ok_or(format!("no member {m}"))?;
+            c.revoke(&self.me, id).await?;
+            // Only the first of a device's two is in the group.
+            match Box::pin(c.remove_member(&self.me, id)).await {
+                Ok(()) | Err(KvError::Missing) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.attest(&mut c).await
+    }
+
     /// What has to be done daily.
     async fn tend(&self) -> Result<(), Failure> {
         let mut c = Box::pin(self.open()).await?;
@@ -413,6 +481,7 @@ async fn run(o: Options) -> Result<(), Failure> {
     let mut words = o.words.iter().map(String::as_str);
     let command = words.next();
     let word = words.next();
+    let rest = o.words.get(1..).unwrap_or_default();
     if command == Some("key") {
         Device::create(&o)?;
     }
@@ -428,10 +497,22 @@ async fn run(o: Options) -> Result<(), Failure> {
         }
         (Some("init"), None) => d.init().await,
         (Some("recover"), None) => d.recover().await,
+        (Some("apply"), None) => Ok(std::io::stdout().write_all(&d.apply().await?)?),
+        (Some("add"), Some(role @ ("admin" | "member"))) => {
+            let mut application = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut application)?;
+            let admin = role == "admin";
+            let role = if admin { Role::Admin } else { Role::Member };
+            d.add(role, &application).await
+        }
+        (Some("members"), None) => d.members().await,
+        (Some("remove"), Some(_)) => d.remove(rest).await,
         (Some("tend"), None) => d.tend().await,
         (Some("forget"), Some(who)) => d.forget(who).await,
         (Some("sql"), s) => d.sql(s).await,
-        _ => Err("use: key, init, sql, forget, tend or recover".into()),
+        _ => {
+            Err("use: key, init, sql, forget, tend, recover, apply, add, members or remove".into())
+        }
     }
 }
 

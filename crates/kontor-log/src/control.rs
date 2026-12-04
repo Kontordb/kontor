@@ -693,6 +693,11 @@ impl<S: CipherSuite> Control<S> {
             .collect()
     }
 
+    /// Every principal there ever was.
+    pub fn principals(&self) -> impl Iterator<Item = (&AuthorId, &Principal<S>)> {
+        self.principals.iter()
+    }
+
     /// A partition's configuration.
     pub fn partition(&self, p: &PartitionId) -> Option<&PartitionConfig> {
         self.partitions.get(p)
