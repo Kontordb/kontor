@@ -10,9 +10,9 @@ use kontor_page::log::VerifiedStatement;
 use kontor_page::tree::RecordAddr;
 use kontor_types::PartitionId;
 
-use crate::KvError;
-use crate::check::Checked;
 use crate::keys::Keys;
+use kontor_log::KvError;
+use kontor_log::check::Checked;
 
 /// What a member learns from one record.
 #[derive(Clone, PartialEq, Eq, Debug)]

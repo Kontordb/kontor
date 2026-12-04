@@ -1215,6 +1215,29 @@ version = "0.0.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
+ "kontor-log",
+ "kontor-node",
+ "kontor-page",
+ "kontor-types",
+]
+
+[[package]]
+name = "kontor-log"
+version = "0.0.0"
+dependencies = [
+ "kontor-caps",
+ "kontor-crypto",
+ "kontor-page",
+ "kontor-types",
+]
+
+[[package]]
+name = "kontor-node"
+version = "0.0.0"
+dependencies = [
+ "kontor-caps",
+ "kontor-crypto",
+ "kontor-log",
  "kontor-page",
  "kontor-types",
 ]

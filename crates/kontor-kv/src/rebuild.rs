@@ -15,14 +15,14 @@ use kontor_page::manifest::{AcceptedRoot, RebuildManifest, RebuildSignature, Ver
 use kontor_page::tree::{LeafValue, RecordAddr};
 use kontor_types::{Epoch, PageNo, PartitionId, Version};
 
-use crate::KvError;
 use crate::engine::{Client, Engine, Row, Signer, TxView, Value};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
-use crate::log::Rebuilt;
 use crate::replay::RecordContent;
-use crate::state::{LogState, ShredStatus};
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
+use kontor_log::KvError;
+use kontor_log::log::Rebuilt;
+use kontor_log::state::{LogState, ShredStatus};
 
 /// The keys a rebuild seals under.
 pub(crate) enum KeySrc<'a, S: CipherSuite> {
@@ -674,7 +674,7 @@ where
             }
             let t = self.log_time();
             let entry = self.client.log.control.sign(
-                crate::control::Body::ShredComplete {
+                kontor_log::control::Body::ShredComplete {
                     partition: p,
                     position: *position,
                 },

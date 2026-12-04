@@ -24,42 +24,52 @@ const FRAME_VERSION: u8 = 1;
 const FRAME_HEADER: usize = 22;
 
 // Frame kinds (ENGINE.md).
-pub(crate) const F_CONTROL: u8 = 1;
-pub(crate) const F_COMMIT: u8 = 2;
-pub(crate) const F_ACCEPT: u8 = 3;
-pub(crate) const F_KEYTREE: u8 = 4;
-pub(crate) const F_REWRITE: u8 = 5;
-pub(crate) const F_RECERT: u8 = 6;
-pub(crate) const F_TOMBSTONE: u8 = 7;
+/// Frame kind of a control-log entry.
+pub const F_CONTROL: u8 = 1;
+/// Frame kind of a committed transaction.
+pub const F_COMMIT: u8 = 2;
+/// Frame kind of an accepted tree.
+pub const F_ACCEPT: u8 = 3;
+/// Frame kind of a wrapped key tree, on a client's own mirrors.
+pub const F_KEYTREE: u8 = 4;
+/// Frame kind of a transaction rewritten by a re-key.
+pub const F_REWRITE: u8 = 5;
+/// Frame kind of the re-certification that ends a re-key.
+pub const F_RECERT: u8 = 6;
+/// Frame kind of reclaimed page hashes.
+pub const F_TOMBSTONE: u8 = 7;
 
 /// Frame kind of a void marker: `first || last`, frame ids that recovery
 /// discarded. A scan skips them, so ids after a discarded range stay
 /// usable.
-pub(crate) const F_VOID: u8 = 8;
+pub const F_VOID: u8 = 8;
 /// Frame kind of a client's checkpoint, on its own mirrors.
-pub(crate) const F_CHECKPOINT: u8 = 9;
+pub const F_CHECKPOINT: u8 = 9;
 
 /// A frame read back during recovery.
-pub(crate) struct Frame {
-    pub(crate) id: u64,
-    pub(crate) kind: u8,
-    pub(crate) payload: Vec<u8>,
+pub struct Frame {
+    /// Its sequence number.
+    pub id: u64,
+    /// What it holds: one of the `F_` kinds.
+    pub kind: u8,
+    /// Its contents, joined from its parts.
+    pub payload: Vec<u8>,
 }
 
 /// What a recovery scan found.
-pub(crate) struct Scan {
+pub struct Scan {
     /// Complete frames in id order, up to the first missing one.
-    pub(crate) frames: Vec<Frame>,
+    pub frames: Vec<Frame>,
     /// Frames after the first gap, which are discarded.
-    pub(crate) discarded: usize,
+    pub discarded: usize,
     /// The id after the last frame in sequence.
-    pub(crate) end: u64,
+    pub end: u64,
     /// The largest frame id seen in any valid slot.
-    pub(crate) max_id: Option<u64>,
+    pub max_id: Option<u64>,
 }
 
 /// Mirrored storage of pages and frames.
-pub(crate) struct Store<S: CipherSuite, B> {
+pub struct Store<S: CipherSuite, B> {
     mirrors: Vec<B>,
     page_size: PageSize,
     page_len: usize,
@@ -85,7 +95,8 @@ fn chunk_room<D: DigestBytes>(page_len: usize) -> Result<usize, KvError> {
 }
 
 impl<S: CipherSuite, B: BlockStore> Store<S, B> {
-    pub(crate) fn new(mirrors: Vec<B>, page_size: PageSize) -> Result<Self, KvError> {
+    /// A store over `mirrors`, not yet scanned.
+    pub fn new(mirrors: Vec<B>, page_size: PageSize) -> Result<Self, KvError> {
         let page_len = page_size.to_usize().map_err(|_| KvError::Config)?;
         if mirrors.is_empty() {
             return Err(KvError::Config);
@@ -105,12 +116,13 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         })
     }
 
-    pub(crate) const fn page_size(&self) -> PageSize {
+    /// The size of every page.
+    pub const fn page_size(&self) -> PageSize {
         self.page_size
     }
 
     /// Copies repaired from another mirror so far.
-    pub(crate) const fn repairs(&self) -> u64 {
+    pub const fn repairs(&self) -> u64 {
         self.repairs
     }
 
@@ -138,7 +150,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     }
 
     /// Stores a page on every mirror.
-    pub(crate) async fn put_page(&mut self, bytes: &[u8]) -> Result<S::Digest, KvError> {
+    pub async fn put_page(&mut self, bytes: &[u8]) -> Result<S::Digest, KvError> {
         let h = page_hash::<S>(bytes);
         // Always written, even if the page is already indexed: that happens
         // when a save a crash interrupted is repeated, and the copies it
@@ -149,19 +161,19 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     }
 
     /// Whether a page with this hash is stored.
-    pub(crate) fn has_page(&self, h: &S::Digest) -> bool {
+    pub fn has_page(&self, h: &S::Digest) -> bool {
         self.pages.contains_key(h) || self.embedded.contains_key(h)
     }
 
     /// Records that the page with hash `h` is bytes `offset..offset + len`
     /// of frame `frame`'s payload, its trailing zero padding trimmed.
-    pub(crate) fn embed(&mut self, h: S::Digest, frame: u64, offset: usize, len: usize) {
+    pub fn embed(&mut self, h: S::Digest, frame: u64, offset: usize, len: usize) {
         self.embedded.insert(h, Embedded { frame, offset, len });
     }
 
     /// Drops the slot positions of frames that hold no embedded page: after
     /// recovery has replayed every frame.
-    pub(crate) fn keep_embedding_frames(&mut self) {
+    pub fn keep_embedding_frames(&mut self) {
         let keep: alloc::collections::BTreeSet<u64> =
             self.embedded.values().map(|e| e.frame).collect();
         self.frame_slots.retain(|id, _| keep.contains(id));
@@ -169,7 +181,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
     /// Reads the page with this hash, checking it. A copy that fails is
     /// replaced by appending a good one to that mirror (self-healing).
-    pub(crate) async fn get_page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
+    pub async fn get_page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
         if !self.pages.contains_key(h)
             && let Some(e) = self.embedded.get(h).copied()
         {
@@ -431,7 +443,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     }
 
     /// Makes repair and scrub copies durable, if any are pending.
-    pub(crate) async fn sync_repairs(&mut self) -> Result<(), KvError> {
+    pub async fn sync_repairs(&mut self) -> Result<(), KvError> {
         if self.unsynced_repairs {
             self.sync().await?;
         }
@@ -476,7 +488,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     }
 
     /// Scrub: copies a page to every mirror without a valid copy of it.
-    pub(crate) async fn replicate(&mut self, h: &S::Digest) -> Result<(), KvError> {
+    pub async fn replicate(&mut self, h: &S::Digest) -> Result<(), KvError> {
         // An embedded page is scrubbed with its frame.
         if !self.pages.contains_key(h) && self.embedded.contains_key(h) {
             return Ok(());
@@ -515,7 +527,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
     /// Forgets a reclaimed page (D-121): it is never served or repaired
     /// again.
-    pub(crate) fn forget(&mut self, h: &S::Digest) {
+    pub fn forget(&mut self, h: &S::Digest) {
         self.pages.remove(h);
         self.embedded.remove(h);
     }
@@ -524,7 +536,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     /// Voids the frame ids from `first` to `last`, which recovery could not
     /// use: later frames are numbered past every id seen, and a durable
     /// void marker records the range so a later scan skips it.
-    pub(crate) async fn void(&mut self, first: u64, last: u64) -> Result<(), KvError> {
+    pub async fn void(&mut self, first: u64, last: u64) -> Result<(), KvError> {
         self.next_frame = last.saturating_add(1);
         let mut range = first.to_be_bytes().to_vec();
         range.extend_from_slice(&last.to_be_bytes());
@@ -532,14 +544,15 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         self.sync().await
     }
 
-    pub(crate) async fn put_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
+    /// Writes a frame to every mirror. It is durable after the next sync.
+    pub async fn put_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
         self.append_frame(kind, payload).await.map(|_| ())
     }
 
     /// Appends a frame whose payload holds pages: each `(hash, offset,
     /// len)` is a page's bytes, trailing zeros trimmed. The pages are then
     /// read from the frame (P-39: a commit's log pages share its slot).
-    pub(crate) async fn put_frame_with_pages(
+    pub async fn put_frame_with_pages(
         &mut self,
         kind: u8,
         payload: &[u8],
@@ -594,7 +607,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
 
     /// A durability barrier on every mirror. Succeeds only if each
     /// mirror's barrier covers everything appended to it.
-    pub(crate) async fn sync(&mut self) -> Result<(), KvError> {
+    pub async fn sync(&mut self) -> Result<(), KvError> {
         for (i, m) in self.mirrors.iter().enumerate() {
             let synced = m.sync().await.map_err(KvError::Io)?;
             let want = self.last.get(i).copied().flatten();
@@ -612,10 +625,10 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     /// A gap in the sequence with later frames present means frames will be
     /// voided, for good. A transient read fault (a stale read on one
     /// mirror while the other has rotted) can fake such a gap, so before
-    /// trusting it the mirrors are read again, up to [`SCAN_PASSES`] times
+    /// trusting it the mirrors are read again, up to `SCAN_PASSES` times
     /// in all, until a pass finds nothing new; every valid slot found in
     /// any pass is kept. A slot really lost or torn stays lost.
-    pub(crate) async fn scan(&mut self) -> Result<Scan, KvError> {
+    pub async fn scan(&mut self) -> Result<Scan, KvError> {
         let room = chunk_room::<S::Digest>(self.page_len)?;
         let mut found = Found::default();
         let mut passes = 0u32;
@@ -764,11 +777,6 @@ async fn read_retrying<B: BlockStore>(
     }
     result
 }
-
-/// Opened tree pages kept for reads by default: 4,096 pages, 64 MiB of
-/// 16 KiB pages. [`Engine::set_page_cache`](crate::Engine::set_page_cache)
-/// changes it.
-pub(crate) const OPENED_PAGES: usize = 4096;
 
 /// Passes a scan makes at most when it finds a gap.
 const SCAN_PASSES: u32 = 3;

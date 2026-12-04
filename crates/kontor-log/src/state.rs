@@ -34,7 +34,8 @@ pub struct Checkpoint<D> {
 }
 
 impl<D: DigestBytes> Checkpoint<D> {
-    pub(crate) fn encode(&self) -> Result<Vec<u8>, KvError> {
+    /// The stored form.
+    pub fn encode(&self) -> Result<Vec<u8>, KvError> {
         let mut w = Writer::new();
         w.put(&self.control.0.to_u64().to_be_bytes())
             .put(self.control.1.as_ref())
@@ -47,7 +48,8 @@ impl<D: DigestBytes> Checkpoint<D> {
         Ok(w.finish())
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, KvError> {
+    /// Reads the stored form.
+    pub fn decode(bytes: &[u8]) -> Result<Self, KvError> {
         let mut r = Reader::new(bytes);
         let digest = |r: &mut Reader<'_>| D::from_slice(r.take(D::LEN)?).ok_or(KvError::Corrupt);
         let control = (
@@ -87,11 +89,12 @@ pub struct Flag {
 }
 
 /// One committed transaction.
-pub(crate) struct Commit<S: CipherSuite> {
-    pub(crate) link: LogLink<S::Digest>,
+pub struct Commit<S: CipherSuite> {
+    /// Its place in the hash chain.
+    pub link: LogLink<S::Digest>,
     /// Shared between the node's and the client's log state while both run
     /// in one process: it holds a signature of several KiB.
-    pub(crate) manifest: Rc<VerifiedLogManifest<S>>,
+    pub manifest: Rc<VerifiedLogManifest<S>>,
 }
 
 impl<S: CipherSuite> Clone for Commit<S> {
@@ -103,52 +106,69 @@ impl<S: CipherSuite> Clone for Commit<S> {
     }
 }
 
-pub(crate) struct ShredRec {
-    pub(crate) position: Version,
-    pub(crate) status: ShredStatus,
+/// A shred and how far it has got.
+pub struct ShredRec {
+    /// Where it was ordered.
+    pub position: Version,
+    /// Its deletion-epoch status.
+    pub status: ShredStatus,
 }
 
 /// One partition's state.
-pub(crate) struct Part<S: CipherSuite> {
-    pub(crate) location: Location,
-    pub(crate) limits: Limits,
-    pub(crate) mode: Mode,
-    pub(crate) commits: Vec<Commit<S>>,
-    pub(crate) by_tx: BTreeMap<(AuthorId, Seq), Version>,
-    pub(crate) resolver: Resolver,
-    pub(crate) accepted: Vec<Rc<AcceptedRoot<S>>>,
-    pub(crate) shreds: Vec<ShredRec>,
-    pub(crate) progress: BTreeMap<AuthorId, Version>,
-    pub(crate) flags: Vec<Flag>,
+pub struct Part<S: CipherSuite> {
+    /// Which partition of which keyspace and domain this is.
+    pub location: Location,
+    /// Size limits for its transactions.
+    pub limits: Limits,
+    /// Whether it is serializable or mergeable.
+    pub mode: Mode,
+    /// Its transactions, in order.
+    pub commits: Vec<Commit<S>>,
+    /// The position of each `(author, seq)`.
+    pub by_tx: BTreeMap<(AuthorId, Seq), Version>,
+    /// Conflict detection over blinded identifiers.
+    pub resolver: Resolver,
+    /// The trees accepted so far, oldest first.
+    pub accepted: Vec<Rc<AcceptedRoot<S>>>,
+    /// The shreds ordered so far.
+    pub shreds: Vec<ShredRec>,
+    /// How far each rebuilder has rebuilt.
+    pub progress: BTreeMap<AuthorId, Version>,
+    /// Transactions applied as no-ops.
+    pub flags: Vec<Flag>,
     /// Re-keys applied (doc 14 §7).
-    pub(crate) rekeys: u32,
+    pub rekeys: u32,
     /// The chain hash at each position before each re-key, which rewrote
     /// the chain: a checkpoint from before one still names them.
-    pub(crate) former: Vec<Vec<S::Digest>>,
+    pub former: Vec<Vec<S::Digest>>,
 }
 
 impl<S: CipherSuite> Part<S> {
-    pub(crate) fn head(&self) -> Version {
+    /// The position of the newest transaction.
+    pub fn head(&self) -> Version {
         Version::from_u64(u64::try_from(self.commits.len()).unwrap_or(u64::MAX))
     }
 
-    pub(crate) fn chain_at(&self, v: Version) -> S::Digest {
+    /// The chain hash at `v`; zero at the start of the log.
+    pub fn chain_at(&self, v: Version) -> S::Digest {
         self.commit(v)
             .map_or(S::Digest::ZERO, |c| c.link.chain::<S>())
     }
 
-    pub(crate) fn commit(&self, v: Version) -> Option<&Commit<S>> {
+    /// The transaction at `v`.
+    pub fn commit(&self, v: Version) -> Option<&Commit<S>> {
         let i = usize::try_from(v.to_u64()).ok()?.checked_sub(1)?;
         self.commits.get(i)
     }
 
-    pub(crate) fn epoch_at(&self, v: Version) -> Epoch {
+    /// The epoch of the transaction at `v`.
+    pub fn epoch_at(&self, v: Version) -> Epoch {
         self.commit(v)
             .map_or(Epoch::ZERO, |c| c.manifest.manifest().epoch)
     }
 
     /// The latest accepted tree ending at or before `v`.
-    pub(crate) fn accepted_at(&self, v: Version) -> Option<&AcceptedRoot<S>> {
+    pub fn accepted_at(&self, v: Version) -> Option<&AcceptedRoot<S>> {
         self.accepted
             .iter()
             .rev()
@@ -158,7 +178,7 @@ impl<S: CipherSuite> Part<S> {
 
     /// The recorded verdict on position `v`, from the accepted rebuild
     /// covering it (D-195).
-    pub(crate) fn recorded(&self, v: Version) -> Option<Verdict> {
+    pub fn recorded(&self, v: Version) -> Option<Verdict> {
         self.accepted
             .iter()
             .find(|a| a.manifest().start < v && v <= a.manifest().end)
@@ -173,14 +193,24 @@ impl<S: CipherSuite> Part<S> {
 }
 
 /// The state the verified logs lead to.
-pub(crate) struct LogState<S: CipherSuite> {
-    pub(crate) control: Control<S>,
-    pub(crate) control_heads: Vec<S::Digest>,
-    pub(crate) parts: BTreeMap<PartitionId, Part<S>>,
+pub struct LogState<S: CipherSuite> {
+    /// The control log.
+    pub control: Control<S>,
+    /// The control chain hash after each entry.
+    pub control_heads: Vec<S::Digest>,
+    /// Each partition.
+    pub parts: BTreeMap<PartitionId, Part<S>>,
+}
+
+impl<S: CipherSuite> Default for LogState<S> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<S: CipherSuite> LogState<S> {
-    pub(crate) fn new() -> Self {
+    /// The state before any entry.
+    pub fn new() -> Self {
         Self {
             control: Control::new(),
             control_heads: Vec::new(),
@@ -188,17 +218,19 @@ impl<S: CipherSuite> LogState<S> {
         }
     }
 
-    pub(crate) fn part(&self, p: &PartitionId) -> Result<&Part<S>, KvError> {
+    /// A partition.
+    pub fn part(&self, p: &PartitionId) -> Result<&Part<S>, KvError> {
         self.parts.get(p).ok_or(KvError::Missing)
     }
 
-    pub(crate) fn part_mut(&mut self, p: &PartitionId) -> Result<&mut Part<S>, KvError> {
+    /// A partition, to change.
+    pub fn part_mut(&mut self, p: &PartitionId) -> Result<&mut Part<S>, KvError> {
         self.parts.get_mut(p).ok_or(KvError::Missing)
     }
 
     /// The ordering checks. `fresh` is false during recovery, when the
     /// epoch may since have rotated.
-    pub(crate) fn admit(
+    pub fn admit(
         &self,
         p: PartitionId,
         manifest: &VerifiedLogManifest<S>,
@@ -245,7 +277,8 @@ impl<S: CipherSuite> LogState<S> {
         Ok(())
     }
 
-    pub(crate) fn check_checkpoint(&self, cp: &Checkpoint<S::Digest>) -> Result<(), KvError> {
+    /// Refuses a log that does not contain what `cp` has seen.
+    pub fn check_checkpoint(&self, cp: &Checkpoint<S::Digest>) -> Result<(), KvError> {
         let (pos, head) = cp.control;
         if pos != ControlPos::ZERO {
             let i = usize::try_from(pos.to_u64())
@@ -271,7 +304,7 @@ impl<S: CipherSuite> LogState<S> {
     }
 
     /// Appends a checked transaction to partition `p`'s log state.
-    pub(crate) fn apply_commit(
+    pub fn apply_commit(
         &mut self,
         p: PartitionId,
         commit: Commit<S>,
@@ -297,7 +330,7 @@ impl<S: CipherSuite> LogState<S> {
     }
 
     /// Applies a verified control entry.
-    pub(crate) fn apply_control(&mut self, e: &ControlEntry<S>) -> Result<(), KvError> {
+    pub fn apply_control(&mut self, e: &ControlEntry<S>) -> Result<(), KvError> {
         self.control.apply(e)?;
         self.control_heads.push(*self.control.head());
         match &e.body {
@@ -345,7 +378,8 @@ impl<S: CipherSuite> LogState<S> {
         Ok(())
     }
 
-    pub(crate) fn verify_accept(
+    /// Checks a rebuild's two signatures, and that it extends the accepted trees.
+    pub fn verify_accept(
         &self,
         p: PartitionId,
         manifest: RebuildManifest<S::Digest>,
@@ -384,7 +418,8 @@ impl<S: CipherSuite> LogState<S> {
         Ok(acc)
     }
 
-    pub(crate) fn apply_accept(
+    /// Applies an accepted tree; returns the position it ends at.
+    pub fn apply_accept(
         &mut self,
         p: PartitionId,
         acc: Rc<AcceptedRoot<S>>,
@@ -417,7 +452,7 @@ impl<S: CipherSuite> LogState<S> {
 
     /// Replaces partition `p`'s log and tree with their re-keyed copies
     /// (doc 14 §7), already verified against the old ones.
-    pub(crate) fn apply_rekey(&mut self, r: Rekeyed<S>) -> Result<(), KvError> {
+    pub fn apply_rekey(&mut self, r: Rekeyed<S>) -> Result<(), KvError> {
         let part = self.part_mut(&r.partition)?;
         let head = part.head();
         let old = part.commits.iter().map(|c| c.link.chain::<S>()).collect();

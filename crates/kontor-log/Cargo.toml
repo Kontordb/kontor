@@ -1,0 +1,18 @@
+[package]
+name = "kontor-log"
+description = "The verified logs a storage node and its clients share: log state, frames, mirrored storage, and the checks that need no keys (spec doc 15 §9)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-crypto = { path = "../kontor-crypto" }
+kontor-page = { path = "../kontor-page" }
+kontor-types = { path = "../kontor-types" }
+
+[lints]
+workspace = true

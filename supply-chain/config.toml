@@ -34,6 +34,12 @@ criteria = "safe-to-deploy"
 [policy.kontor-kv]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
+[policy.kontor-log]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+
+[policy.kontor-node]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+
 [policy.kontor-page]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 

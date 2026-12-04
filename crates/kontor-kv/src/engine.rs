@@ -18,18 +18,18 @@ use kontor_types::{
     AuthorId, DomainId, Epoch, KeyspaceId, LogTime, PageSize, PartitionId, Seq, Version,
 };
 
-use crate::KvError;
-use crate::check::PageSource as _;
-use crate::codec::Reader;
-use crate::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
 use crate::keys::Keys;
 use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
-use crate::log::Appended;
-use crate::node::Node;
 use crate::replay::{RecordContent, TxRecord, open_entries};
-use crate::state::{Checkpoint, Flag, LogState, Part};
-use crate::store::{F_CHECKPOINT, F_KEYTREE, Store};
 use crate::tree::{Pages, Tree, leaf_id};
+use kontor_log::KvError;
+use kontor_log::check::PageSource as _;
+use kontor_log::codec::Reader;
+use kontor_log::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
+use kontor_log::log::Appended;
+use kontor_log::state::{Checkpoint, Flag, LogState, Part};
+use kontor_log::store::{F_CHECKPOINT, F_KEYTREE, Store};
+use kontor_node::Node;
 
 /// Verified, decrypted transactions kept per partition for reads and
 /// rebuilds: 4,096, a few KiB each (the hybrid signature dominates).
@@ -40,6 +40,11 @@ const VIEWS: usize = 4096;
 /// 100 bytes each. A read that misses pays a log-page read and a hybrid
 /// signature verification.
 const STATEMENTS: usize = 65_536;
+
+/// Opened tree pages kept for reads by default: 4,096 pages, 64 MiB of
+/// 16 KiB pages. [`Engine::set_page_cache`](crate::Engine::set_page_cache)
+/// changes it.
+const OPENED_PAGES: usize = 4096;
 
 /// A principal's signing key, held on its device.
 pub struct Signer<S: CipherSuite> {
@@ -296,7 +301,7 @@ impl<S: CipherSuite, B, E> Client<S, B, E> {
             log: LogState::new(),
             subjects: BTreeMap::new(),
             caches: BTreeMap::new(),
-            opened: crate::lru::Lru::new(crate::store::OPENED_PAGES),
+            opened: crate::lru::Lru::new(OPENED_PAGES),
         }
     }
 
@@ -340,17 +345,17 @@ where
 
     /// Whether a storage error poisoned the engine; it must be reopened.
     pub const fn poisoned(&self) -> bool {
-        self.node.poisoned
+        self.node.poisoned()
     }
 
     /// Times the clocks disagreed by more than the bound.
     pub const fn clock_disagreements(&self) -> u64 {
-        self.node.clock_disagreements
+        self.node.clock_disagreements()
     }
 
     /// Pages repaired from a mirror so far.
     pub const fn repairs(&self) -> u64 {
-        self.node.store.repairs()
+        self.node.repairs()
     }
 
     /// The control log.
@@ -457,7 +462,7 @@ where
         &mut self,
         admin: &Signer<S>,
         key: sig::VerifyingKey<S>,
-        role: crate::control::Role,
+        role: kontor_log::control::Role,
     ) -> Result<AuthorId, KvError> {
         let id = id_of(&key);
         self.sign_control(
@@ -1154,7 +1159,7 @@ where
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let commit = part.commit(position).ok_or(KvError::Missing)?;
         let checked =
-            crate::check::check_pages(node, &commit.manifest, control, &part.limits).await?;
+            kontor_log::check::check_pages(node, &commit.manifest, control, &part.limits).await?;
         let (statement, records) = open_entries(checked, p, &Keys::new(keys))?;
         let view = Rc::new(TxView {
             position,
@@ -1433,7 +1438,6 @@ where
             }
             applied = applied.saturating_add(1);
         }
-        e.node.store.keep_embedding_frames();
         let discarded = total.saturating_sub(applied).saturating_add(scan.discarded);
         // The checkpoint is checked before anything is written: a recovery
         // that falls short of it must not void the frames it could not

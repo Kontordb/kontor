@@ -17,9 +17,9 @@ use crate::store::Store;
 
 /// Where pages come from, by hash. The caller verifies what it gets: a
 /// storage node is not trusted to return the right bytes.
-pub(crate) trait PageSource<S: CipherSuite> {
+pub trait PageSource<S: CipherSuite> {
     /// The bytes of the page with hash `h`.
-    async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError>;
+    fn page(&mut self, h: &S::Digest) -> impl Future<Output = Result<Vec<u8>, KvError>>;
 
     /// The size of every page.
     fn page_size(&self) -> PageSize;
@@ -46,7 +46,7 @@ pub struct Checked<S: CipherSuite> {
 
 /// Reads and checks every page of the transaction `manifest` describes, and
 /// its author statement. `author_ok` decides whether the author may write.
-pub(crate) async fn check_pages<S: CipherSuite, N: PageSource<S>>(
+pub async fn check_pages<S: CipherSuite, N: PageSource<S>>(
     node: &mut N,
     manifest: &VerifiedLogManifest<S>,
     control: &Control<S>,
@@ -74,7 +74,7 @@ pub(crate) async fn check_pages<S: CipherSuite, N: PageSource<S>>(
 
 /// Checks a transaction from its page bytes, without storage or keys:
 /// what a storage node does before ordering.
-pub(crate) fn check_tx<S: CipherSuite>(
+pub fn check_tx<S: CipherSuite>(
     manifest: &VerifiedLogManifest<S>,
     pages: Vec<Vec<u8>>,
     page_size: PageSize,

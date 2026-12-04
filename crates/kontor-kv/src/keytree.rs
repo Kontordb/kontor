@@ -16,8 +16,8 @@ use kontor_crypto::{
 };
 use kontor_types::{Epoch, PartitionId};
 
-use crate::KvError;
-use crate::codec::{Reader, Writer};
+use kontor_log::KvError;
+use kontor_log::codec::{Reader, Writer};
 
 /// Depth of the tree: up to 2^20 leaves.
 const DEPTH: u32 = 20;

@@ -19,30 +19,44 @@ use crate::state::Commit;
 
 /// An entry the node appended, live or read back during recovery, for a
 /// client to follow in order.
-pub(crate) enum Appended<S: CipherSuite> {
+pub enum Appended<S: CipherSuite> {
+    /// A control-log entry.
     Control(Box<ControlEntry<S>>),
+    /// A transaction.
     Commit {
+        /// The partition it was committed to.
         partition: PartitionId,
+        /// Its place in the log.
         commit: Commit<S>,
+        /// Its author's statement, verified.
         statement: Box<VerifiedStatement<S>>,
     },
+    /// An accepted tree.
     Accept(Acceptance<S>),
+    /// A re-keyed partition.
     Rekey(Rekeyed<S>),
 }
 
 /// A rebuild the node accepted, and the two members who made it.
-pub(crate) struct Acceptance<S: CipherSuite> {
-    pub(crate) partition: PartitionId,
-    pub(crate) root: Rc<AcceptedRoot<S>>,
-    pub(crate) by: [AuthorId; 2],
+pub struct Acceptance<S: CipherSuite> {
+    /// The partition.
+    pub partition: PartitionId,
+    /// The accepted tree.
+    pub root: Rc<AcceptedRoot<S>>,
+    /// Who rebuilt it.
+    pub by: [AuthorId; 2],
 }
 
 /// A re-keyed partition: its log and tree under new keys (doc 14 §7).
-pub(crate) struct Rekeyed<S: CipherSuite> {
-    pub(crate) partition: PartitionId,
-    pub(crate) commits: Vec<Commit<S>>,
-    pub(crate) root: Rc<AcceptedRoot<S>>,
-    pub(crate) by: [AuthorId; 2],
+pub struct Rekeyed<S: CipherSuite> {
+    /// The partition.
+    pub partition: PartitionId,
+    /// Its whole log, under the new keys.
+    pub commits: Vec<Commit<S>>,
+    /// Its tree, under the new keys.
+    pub root: Rc<AcceptedRoot<S>>,
+    /// Who rebuilt it.
+    pub by: [AuthorId; 2],
 }
 
 impl<S: CipherSuite> Clone for Rekeyed<S> {
@@ -58,9 +72,12 @@ impl<S: CipherSuite> Clone for Rekeyed<S> {
 
 /// One rebuilder's result: a signed rebuild manifest and its pages.
 pub struct Rebuilt<S: CipherSuite> {
-    pub(crate) manifest: RebuildManifest<S::Digest>,
-    pub(crate) signature: RebuildSignature<S>,
-    pub(crate) pages: Vec<(PageNo, Vec<u8>, S::Digest)>,
+    /// What the rebuild produced.
+    pub manifest: RebuildManifest<S::Digest>,
+    /// The rebuilder's signature over it.
+    pub signature: RebuildSignature<S>,
+    /// Its new pages: number, bytes and hash.
+    pub pages: Vec<(PageNo, Vec<u8>, S::Digest)>,
 }
 
 impl<S: CipherSuite> Rebuilt<S> {
@@ -76,21 +93,25 @@ impl<S: CipherSuite> Rebuilt<S> {
 }
 
 /// Re-certification reason: re-key.
-pub(crate) const REASON_REKEY: u8 = 1;
+pub const REASON_REKEY: u8 = 1;
 
 /// A commit frame's payload: partition, log link, signed log manifest,
 /// then the transaction's log pages, trimmed (ENGINE.md).
-pub(crate) struct CommitFrame<S: CipherSuite> {
-    pub(crate) partition: PartitionId,
-    pub(crate) link: LogLink<S::Digest>,
-    pub(crate) signed: SignedLogManifest<S>,
+pub struct CommitFrame<S: CipherSuite> {
+    /// The partition.
+    pub partition: PartitionId,
+    /// Its place in the log.
+    pub link: LogLink<S::Digest>,
+    /// The signed log manifest.
+    pub signed: SignedLogManifest<S>,
     /// Each embedded page's offset and length in the payload, in page
     /// order. Empty: the pages are stored on their own.
-    pub(crate) pages: Vec<(usize, usize)>,
+    pub pages: Vec<(usize, usize)>,
 }
 
 impl<S: CipherSuite> CommitFrame<S> {
-    pub(crate) fn decode(payload: &[u8]) -> Result<Self, KvError> {
+    /// Reads a frame payload.
+    pub fn decode(payload: &[u8]) -> Result<Self, KvError> {
         let mut r = Reader::new(payload);
         let partition = PartitionId::from_bytes(r.array()?);
         let link = LogLink::decode(r.bytes32()?)?;
@@ -122,7 +143,7 @@ impl<S: CipherSuite> CommitFrame<S> {
 /// A page with its trailing zero bytes dropped: how a commit frame embeds
 /// its log pages, whose bodies end in zero padding (P-39). Reading pads
 /// them back to the page size, and the page hash is checked as usual.
-pub(crate) fn trimmed(page: &[u8]) -> &[u8] {
+pub fn trimmed(page: &[u8]) -> &[u8] {
     let n = page
         .iter()
         .rposition(|b| *b != 0)

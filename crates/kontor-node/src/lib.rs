@@ -2,6 +2,10 @@
 //! checks that need no keys. In M1 W1 it runs in the same process as the
 //! client; W2 puts a network between them.
 
+#![no_std]
+
+extern crate alloc;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
@@ -15,13 +19,13 @@ use kontor_page::manifest::{
 use kontor_page::txn::BuiltTx;
 use kontor_types::{LogTime, PageSize, PartitionId, Version};
 
-use crate::KvError;
-use crate::check::{PageSource, check_pages, check_tx};
-use crate::codec::{Reader, Writer};
-use crate::control::Entry as ControlEntry;
-use crate::log::{Acceptance, Appended, CommitFrame, REASON_REKEY, Rebuilt, Rekeyed, trimmed};
-use crate::state::{Commit, LogState};
-use crate::store::{
+use kontor_log::KvError;
+use kontor_log::check::{PageSource, check_pages, check_tx};
+use kontor_log::codec::{Reader, Writer};
+use kontor_log::control::Entry as ControlEntry;
+use kontor_log::log::{Acceptance, Appended, CommitFrame, REASON_REKEY, Rebuilt, Rekeyed, trimmed};
+use kontor_log::state::{Commit, LogState};
+use kontor_log::store::{
     F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Store,
 };
 
@@ -43,19 +47,20 @@ impl<S: CipherSuite, B: BlockStore, W> PageSource<S> for Node<S, B, W> {
 
 /// The storage node: the mirrors, the state of the logs on them, and log
 /// time.
-pub(crate) struct Node<S: CipherSuite, B, W> {
-    pub(crate) store: Store<S, B>,
-    pub(crate) clocks: Vec<W>,
-    pub(crate) state: LogState<S>,
+pub struct Node<S: CipherSuite, B, W> {
+    store: Store<S, B>,
+    clocks: Vec<W>,
+    state: LogState<S>,
     /// Rewrites waiting for their re-certification record (doc 14 §7).
-    pub(crate) rewrites: Vec<Rewrite<S::Digest>>,
-    pub(crate) last_time: LogTime,
-    pub(crate) clock_disagreements: u64,
-    pub(crate) poisoned: bool,
+    rewrites: Vec<Rewrite<S::Digest>>,
+    last_time: LogTime,
+    clock_disagreements: u64,
+    poisoned: bool,
 }
 
 impl<S: CipherSuite, B, W> Node<S, B, W> {
-    pub(crate) fn new(store: Store<S, B>, clocks: Vec<W>) -> Self {
+    /// A node over `store`, whose frames are replayed next.
+    pub fn new(store: Store<S, B>, clocks: Vec<W>) -> Self {
         Self {
             store,
             clocks,
@@ -74,7 +79,23 @@ where
     B: BlockStore,
     W: WallClock,
 {
-    pub(crate) fn live(&self) -> Result<(), KvError> {
+    /// Whether a storage error stopped this node.
+    pub const fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// How often the clocks disagreed by more than the bound.
+    pub const fn clock_disagreements(&self) -> u64 {
+        self.clock_disagreements
+    }
+
+    /// Page and frame copies repaired since the node opened.
+    pub const fn repairs(&self) -> u64 {
+        self.store.repairs()
+    }
+
+    /// Fails if a storage error stopped this node.
+    pub fn live(&self) -> Result<(), KvError> {
         if self.poisoned {
             Err(KvError::Poisoned)
         } else {
@@ -85,7 +106,7 @@ where
     /// Runs a storage write; any failure poisons the engine (crash-only:
     /// no retry after a failed write or sync without re-verifying, doc 03
     /// §3).
-    pub(crate) fn poison<T>(&mut self, r: Result<T, KvError>) -> Result<T, KvError> {
+    pub fn poison<T>(&mut self, r: Result<T, KvError>) -> Result<T, KvError> {
         if let Err(KvError::Io(_)) = &r {
             self.poisoned = true;
         }
@@ -94,7 +115,7 @@ where
 
     /// Log time now: the median of the readable clocks (the node's own and
     /// any witnesses), never below the last log time (D-131).
-    pub(crate) fn log_time(&mut self) -> LogTime {
+    pub fn log_time(&mut self) -> LogTime {
         let readings: Vec<u64> = self
             .clocks
             .iter()
@@ -112,7 +133,7 @@ where
         t
     }
 
-    pub(crate) async fn write_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
+    async fn write_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
         let r = async {
             self.store.put_frame(kind, payload).await?;
             self.store.sync().await
@@ -124,7 +145,7 @@ where
     /// Orders a built transaction: the checks a storage node makes, then
     /// the durable append. Returns what it appended, for the client to
     /// follow.
-    pub(crate) async fn order(&mut self, built: BuiltTx<S>) -> Result<Appended<S>, KvError> {
+    pub async fn order(&mut self, built: BuiltTx<S>) -> Result<Appended<S>, KvError> {
         self.live()?;
         let submitter = built.manifest.submitter();
         let key = self.state.control.writer(&submitter)?;
@@ -191,10 +212,7 @@ where
     }
 
     /// Appends a control entry durably, then applies it.
-    pub(crate) async fn append_control(
-        &mut self,
-        entry: ControlEntry<S>,
-    ) -> Result<Appended<S>, KvError> {
+    pub async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<Appended<S>, KvError> {
         let bytes = entry.encode()?;
         self.write_frame(F_CONTROL, &bytes).await?;
         self.state.apply_control(&entry)?;
@@ -204,7 +222,7 @@ where
     /// Checks two rebuilds of the same range by different members and
     /// accepts the manifest if they are identical (D-116).
     /// Returns what it accepted, for the client to follow.
-    pub(crate) async fn accept(
+    pub async fn accept(
         &mut self,
         p: PartitionId,
         a: Rebuilt<S>,
@@ -280,7 +298,7 @@ where
 
     /// Stores a re-key's new pages and rewrite frames durably. They take
     /// effect only with the re-certification that follows.
-    pub(crate) async fn put_rewrites<'a>(
+    pub async fn put_rewrites<'a>(
         &mut self,
         pages: impl Iterator<Item = &'a Vec<u8>>,
         frames: &[Vec<u8>],
@@ -377,13 +395,13 @@ where
     }
 
     /// Switches a partition to the keys and pages of its staged rewrites.
-    pub(crate) async fn recertify(&mut self, frame: &[u8]) -> Result<Appended<S>, KvError> {
+    pub async fn recertify(&mut self, frame: &[u8]) -> Result<Appended<S>, KvError> {
         self.write_frame(F_RECERT, frame).await?;
         self.replay_recert(frame).await
     }
 
     /// Reclaims pages nothing refers to any more (D-121).
-    pub(crate) async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {
+    pub async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {
         let mut frame = Vec::new();
         for h in dead {
             frame.extend_from_slice(h.as_ref());
@@ -395,7 +413,7 @@ where
     /// Applies a frame read back from storage; returns what a client has to
     /// follow, if anything. `last` is whether it is the newest frame, which
     /// a crash may have interrupted.
-    pub(crate) async fn replay(
+    pub async fn replay(
         &mut self,
         id: u64,
         kind: u8,
@@ -422,11 +440,12 @@ where
     /// its checkpoint: frame ids from `first`, the first unusable one, are
     /// voided, and every page the recovered state refers to gets a copy on
     /// each mirror.
-    pub(crate) async fn finish_recovery(
+    pub async fn finish_recovery(
         &mut self,
         first: u64,
         max_id: Option<u64>,
     ) -> Result<(), KvError> {
+        self.store.keep_embedding_frames();
         if let Some(max) = max_id.filter(|m| *m >= first) {
             let r = self.store.void(first, max).await;
             self.poison(r)?;
