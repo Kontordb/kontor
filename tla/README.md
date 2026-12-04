@@ -18,6 +18,10 @@ so these are bounded checks, not proofs. Two things keep them honest:
 | | `MCPageVersioning_live.cfg` | Reclaiming any unreachable page while its keys are live | Fails `RetainedReadable`: a later write reproduces the reclaimed page, which is tombstoned |
 | | `MCPageVersioning_repair.cfg` | Repair copying a page whatever its tombstone | Fails `PurgedStayGone` |
 | `Rebuild.tla` | `MCRebuild.cfg` | Doc 14 rebuilds, cross-checked accept, shreds (copied from the spec repository, where it found D-192) | Pass |
+| `ClientNode.tla` | `MCClientNode.cfg` | Two clients, a witness, and a node that can show any client anything next. Entries are authentic and appear once; histories that the witness confirmed agree (`Agreement`) and have all that was confirmed to others before (`Fresh`). | Pass: 2.8 M distinct states |
+| | `MCClientNode_author.cfg`, `_replay.cfg` | Clients that do not check who signed an entry, or whether they have seen it | Fail `Authentic`, `Once` |
+| | `MCClientNode_proof.cfg` | A witness that signs any history that is long enough | Fails `Agreement` |
+| | `MCClientNode_unasked.cfg` | What clients know without asking a witness | Fails `AgreementUnasked` |
 
 ## Trace validation
 
@@ -37,7 +41,7 @@ disk before a crash, and opens that fail and are retried.
 
 ```
 KONTOR_SIM_SEEDS=8 KONTOR_SIM_TRACE_DIR=/tmp/traces \
-  cargo test --release -p kontor-kv --test sim
+  cargo test --release -p kontor-kv --test sim --test messages
 tla/check-traces.sh tla2tools.jar /tmp/traces
 ```
 
@@ -48,6 +52,12 @@ once per step: written as plain `LET` definitions over every slot seen, it
 was recomputed at each use, and once commit frames grew to two slots some
 traces took over an hour. A failing
 trace reports how many events matched before the first it could not.
+
+`crates/kontor-kv/tests/messages/byzantine.rs` does the same for `ClientNode`:
+two real clients and a real witness face a node that keeps several histories
+and switches between them at random. The trace has every entry a client
+followed, and every request to the witness with the status it answered.
+`ClientNodeTrace.tla` has to give the same answers.
 
 What it has caught so far:
 

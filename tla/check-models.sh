@@ -19,6 +19,11 @@ models=(
   "PageVersioning|MCPageVersioning_live|RetainedReadable"
   "PageVersioning|MCPageVersioning_repair|PurgedStayGone"
   "MCRebuild|MCRebuild|pass"
+  "ClientNode|MCClientNode|pass"
+  "ClientNode|MCClientNode_author|Authentic"
+  "ClientNode|MCClientNode_replay|Once"
+  "ClientNode|MCClientNode_proof|Agreement"
+  "ClientNode|MCClientNode_unasked|AgreementUnasked"
 )
 
 for entry in "${models[@]}"; do

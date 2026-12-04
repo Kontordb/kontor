@@ -543,7 +543,10 @@ impl Ctx {
                     self.whole = before;
                     return Ok(kv);
                 }
-                Err(KvError::Io(_)) => {}
+                // A node also writes to record what it serves. If that fails
+                // and its answer is lost, the client asks again and hears that
+                // the node has stopped (seed 2606, with a network).
+                Err(KvError::Io(_) | KvError::Poisoned) => {}
                 // Transient read faults on both mirrors can hide the newest
                 // frame; open writes nothing before it reports a rollback,
                 // so reopening is safe. A rollback that persists is real.

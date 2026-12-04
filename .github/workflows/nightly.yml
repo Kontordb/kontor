@@ -99,7 +99,7 @@ jobs:
           KONTOR_SIM_SEEDS: "8"
           KONTOR_SIM_FROM: ${{ github.run_number }}000
           KONTOR_SIM_TRACE_DIR: ${{ runner.temp }}/traces
-        run: cargo test --release --locked -p kontor-kv --test sim
+        run: cargo test --release --locked -p kontor-kv --test sim --test messages
       - run: tla/check-traces.sh "$RUNNER_TEMP/tla2tools.jar" "$RUNNER_TEMP/traces"
       - name: Keep failing traces
         if: failure()

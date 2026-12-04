@@ -9,6 +9,9 @@
 
 extern crate alloc;
 
+#[path = "messages/byzantine.rs"]
+mod byzantine;
+
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
 
@@ -213,19 +216,7 @@ impl World {
 
     /// The same, after these pages were lost.
     async fn restarted_without(&self, lost: &[[u8; 32]]) -> Server {
-        let copy = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(5));
-        let (from, to) = (self.disk.store(), copy.store());
-        for i in 0..u64::try_from(self.disk.len()).unwrap() {
-            let mut page = PageBuf::zeroed(SIZE).unwrap();
-            let at = SegmentPos::new(i / 64, i % 64);
-            from.read(at, &mut page).await.unwrap();
-            if lost.contains(&page_hash::<S>(page.as_bytes())) {
-                page = PageBuf::zeroed(SIZE).unwrap();
-            }
-            to.append(&page).await.unwrap();
-        }
-        let store = Store::new(vec![to], SIZE).unwrap();
-        Node::open(store, vec![self.clock.share()]).await.unwrap().0
+        copy(&self.disk, &self.clock, lost).await.0
     }
 
     /// A client that knows only the keys, as after losing its device.
@@ -256,6 +247,24 @@ impl World {
         o.check(None)?;
         o.finish().await
     }
+}
+
+/// A node recovered from a copy of `disk`, after these pages were lost.
+async fn copy(disk: &SimDisk, clock: &SimWallClock, lost: &[[u8; 32]]) -> (Server, SimDisk) {
+    let copy = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(5));
+    let (from, to) = (disk.store(), copy.store());
+    for i in 0..u64::try_from(disk.len()).unwrap() {
+        let mut page = PageBuf::zeroed(SIZE).unwrap();
+        let at = SegmentPos::new(i / 64, i % 64);
+        from.read(at, &mut page).await.unwrap();
+        if lost.contains(&page_hash::<S>(page.as_bytes())) {
+            page = PageBuf::zeroed(SIZE).unwrap();
+        }
+        to.append(&page).await.unwrap();
+    }
+    let store = Store::new(vec![to], SIZE).unwrap();
+    let node = Node::open(store, vec![clock.share()]).await.unwrap().0;
+    (node, copy)
 }
 
 fn run<Fut: Future<Output = ()> + 'static>(seed: u64, f: impl FnOnce(World) -> Fut) {

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Validates simulator traces against SingleNodeCommit (spec doc 06 §4).
+# Validates simulator traces (spec doc 06 §4): seed-* against SingleNodeCommit,
+# and byzantine-* against ClientNode.
 #
-#   KONTOR_SIM_TRACE_DIR=<dir> cargo test --release -p kontor-kv --test sim
+#   KONTOR_SIM_TRACE_DIR=<dir> cargo test --release -p kontor-kv
 #   tla/check-traces.sh <tla2tools.jar> <dir>
 #
 # A trace passes when TLC prints TRACE MATCHED (some behavior of the spec
@@ -15,12 +16,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 fail=0
 count=0
 tlc() {
+  local module=SingleNodeCommitTrace
+  [[ $1 == */byzantine-* ]] && module=ClientNodeTrace
   rm -rf "$1/states"
   java -XX:+UseParallelGC -DTLA-Library="$1" -cp "$jar" tlc2.TLC -noGenerateSpecTE \
     -deadlock -workers "$2" -metadir "$1/states" \
-    -config "$here/SingleNodeCommitTrace.cfg" "$here/SingleNodeCommitTrace.tla" 2>&1 || true
+    -config "$here/$module.cfg" "$here/$module.tla" 2>&1 || true
 }
-for t in "$dir"/seed-*/SimTrace.tla; do
+for t in "$dir"/{seed,byzantine}-*/SimTrace.tla; do
+  [ -e "$t" ] || continue
   seed_dir=$(dirname "$t")
   count=$((count + 1))
   out=$(tlc "$seed_dir" auto)
