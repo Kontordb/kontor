@@ -16,6 +16,7 @@ pub mod log;
 pub mod resolver;
 pub mod state;
 pub mod store;
+pub mod verify;
 
 use core::fmt;
 

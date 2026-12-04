@@ -7,35 +7,29 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, WallClock};
 use kontor_crypto::{CipherSuite, DigestBytes};
-use kontor_page::manifest::{
-    AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, SignedLogManifest, SignedRecert,
-};
+use kontor_page::manifest::LogLink;
 use kontor_page::txn::BuiltTx;
-use kontor_types::{LogTime, PageSize, PartitionId, Version};
+use kontor_types::{LogTime, PageSize, PartitionId};
 
 use kontor_log::KvError;
-use kontor_log::check::{PageSource, check_pages, check_tx};
-use kontor_log::codec::{Reader, Writer};
+use kontor_log::check::{PageSource, check_tx};
+use kontor_log::codec::Writer;
 use kontor_log::control::Entry as ControlEntry;
-use kontor_log::log::{
-    Acceptance, Appended, CommitFrame, NodeApi, REASON_REKEY, Rebuilt, Rekeyed, trimmed,
-};
+use kontor_log::log::{Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, trimmed};
 use kontor_log::state::{Commit, LogState};
 use kontor_log::store::{
     F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Scan, Store,
 };
+use kontor_log::verify::{AcceptFrame, Rewrites, verify_commit};
 
 /// Clocks may disagree by this much before it is counted (D-131).
 const CLOCK_BOUND_MS: u64 = 5_000;
-
-/// A rewritten transaction: partition, position, new link, new manifest.
-type Rewrite<D> = (PartitionId, Version, LogLink<D>, Vec<u8>);
 
 impl<S: CipherSuite, B: BlockStore, W> PageSource<S> for Node<S, B, W> {
     async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
@@ -54,7 +48,7 @@ pub struct Node<S: CipherSuite, B, W> {
     clocks: Vec<W>,
     state: LogState<S>,
     /// Rewrites waiting for their re-certification record (doc 14 §7).
-    rewrites: Vec<Rewrite<S::Digest>>,
+    rewrites: Rewrites<S>,
     last_time: LogTime,
     clock_disagreements: u64,
     poisoned: bool,
@@ -67,7 +61,7 @@ impl<S: CipherSuite, B, W> Node<S, B, W> {
             store,
             clocks,
             state: LogState::new(),
-            rewrites: Vec::new(),
+            rewrites: Rewrites::new(),
             last_time: LogTime::ZERO,
             clock_disagreements: 0,
             poisoned: false,
@@ -142,13 +136,13 @@ where
 
     /// Replays an accept frame; returns what it accepted, and from whom.
     async fn replay_accept(&mut self, payload: &[u8], last: bool) -> Result<Appended<S>, KvError> {
-        let mut r = Reader::new(payload);
-        let p = PartitionId::from_bytes(r.array()?);
-        let manifest = RebuildManifest::decode(r.bytes32()?)?;
-        let a = RebuildSignature::decode(r.bytes32()?)?;
-        let b = RebuildSignature::decode(r.bytes32()?)?;
-        r.finish()?;
-        if !manifest.pages.iter().all(|(_, h)| self.store.has_page(h)) {
+        let frame = AcceptFrame::<S>::decode(payload)?;
+        if !frame
+            .manifest
+            .pages
+            .iter()
+            .all(|(_, h)| self.store.has_page(h))
+        {
             return Err(KvError::DataLoss);
         }
         if last {
@@ -157,18 +151,54 @@ where
             // on it: were that copy to rot first, every read would fail. The
             // tree is a cache of the log, so one with a lost page is dropped
             // instead, and nothing acknowledged goes with it.
-            for (_, h) in &manifest.pages {
+            for (_, h) in &frame.manifest.pages {
                 self.store.replicate(h).await?;
             }
         }
-        let acc = Rc::new(self.state.verify_accept(p, manifest, &a, &b)?);
-        let by = [a.rebuilder, b.rebuilder];
-        self.state.apply_accept(p, Rc::clone(&acc), by)?;
-        Ok(Appended::Accept(Acceptance {
-            partition: p,
-            root: acc,
-            by,
-        }))
+        let a = frame.verify(&self.state)?;
+        self.state
+            .apply_accept(a.partition, Rc::clone(&a.root), a.by)?;
+        Ok(Appended::Accept(a))
+    }
+
+    /// Replays a commit frame read back from storage; returns what it
+    /// appended, for the client to follow.
+    async fn replay_commit(&mut self, id: u64, payload: &[u8]) -> Result<Appended<S>, KvError> {
+        let frame = CommitFrame::<S>::decode(payload)?;
+        let pages = frame.pages.clone();
+        let (partition, commit, statement) =
+            verify_commit(&self.state, &mut self.store, payload, frame).await?;
+        let hashes = commit.manifest.manifest().pages.clone();
+        self.state
+            .apply_commit(partition, commit.clone(), &statement)?;
+        for (h, (offset, n)) in hashes.into_iter().zip(pages) {
+            self.store.embed(h, id, offset, n);
+        }
+        Ok(Appended::Commit {
+            partition,
+            commit,
+            statement: Box::new(statement),
+        })
+    }
+
+    /// Switches a partition to its stored rewrites, once they are verified
+    /// and every page of the new tree is here.
+    async fn replay_recert(&mut self, payload: &[u8]) -> Result<Appended<S>, KvError> {
+        let r = self
+            .rewrites
+            .verify(&self.state, &mut self.store, payload)
+            .await?;
+        if !r
+            .root
+            .manifest()
+            .pages
+            .iter()
+            .all(|(_, h)| self.store.has_page(h))
+        {
+            return Err(KvError::Corrupt);
+        }
+        self.state.apply_rekey(r.clone())?;
+        Ok(Appended::Rekey(r))
     }
 
     fn replay_tombstone(&mut self, payload: &[u8]) -> Result<(), KvError> {
@@ -181,68 +211,6 @@ where
             self.store.forget(&h);
         }
         Ok(())
-    }
-
-    /// Replays a commit frame read back from storage; returns what it
-    /// appended, for the client to follow.
-    async fn replay_commit(&mut self, id: u64, payload: &[u8]) -> Result<Appended<S>, KvError> {
-        let CommitFrame {
-            partition: p,
-            link,
-            signed,
-            pages,
-        } = CommitFrame::<S>::decode(payload)?;
-        let control = &self.state.control;
-        let key = &control
-            .principal(&signed.submitter())
-            .ok_or(KvError::Unauthorized)?
-            .key;
-        let manifest = signed.verify(key)?;
-        if link.manifest != *manifest.hash() {
-            return Err(KvError::Corrupt);
-        }
-        let limits = &self.state.part(&p)?.limits;
-        let checked = if pages.is_empty() {
-            check_pages(&mut self.store, &manifest, control, limits).await?
-        } else {
-            let page_size = self.store.page_size();
-            let len = page_size.to_usize().map_err(|_| KvError::Config)?;
-            let bytes = pages
-                .iter()
-                .map(|(offset, n)| {
-                    let mut b = payload
-                        .get(*offset..offset.saturating_add(*n))
-                        .ok_or(KvError::Corrupt)?
-                        .to_vec();
-                    if b.len() > len {
-                        return Err(KvError::Corrupt);
-                    }
-                    b.resize(len, 0);
-                    Ok(b)
-                })
-                .collect::<Result<Vec<_>, KvError>>()?;
-            check_tx(&manifest, bytes, page_size, control, limits)?
-        };
-        self.state
-            .admit(p, &manifest, &checked.statement, link.position, false)?;
-        if link.control > self.state.control.next() {
-            return Err(KvError::Corrupt);
-        }
-        let hashes = manifest.manifest().pages.clone();
-        let commit = Commit {
-            link,
-            manifest: Rc::new(manifest),
-        };
-        self.state
-            .apply_commit(p, commit.clone(), &checked.statement)?;
-        for (h, (offset, n)) in hashes.into_iter().zip(pages) {
-            self.store.embed(h, id, offset, n);
-        }
-        Ok(Appended::Commit {
-            partition: p,
-            commit,
-            statement: Box::new(checked.statement),
-        })
     }
 
     /// Applies a frame read back from storage; returns what a client has to
@@ -263,7 +231,7 @@ where
             }
             F_COMMIT => self.replay_commit(id, payload).await.map(Some),
             F_ACCEPT => self.replay_accept(payload, last).await.map(Some),
-            F_REWRITE => self.replay_rewrite(payload).map(|()| None),
+            F_REWRITE => self.rewrites.stage(&self.state, payload).map(|()| None),
             F_RECERT => self.replay_recert(payload).await.map(Some),
             F_TOMBSTONE => self.replay_tombstone(payload).map(|()| None),
             F_VOID => Ok(None),
@@ -319,117 +287,6 @@ where
             .max()
             .unwrap_or(LogTime::ZERO);
         Ok(())
-    }
-
-    fn replay_rewrite(&mut self, payload: &[u8]) -> Result<(), KvError> {
-        let mut r = Reader::new(payload);
-        let p = PartitionId::from_bytes(r.array()?);
-        let link = LogLink::decode(r.bytes32()?)?;
-        let m = r.bytes32()?.to_vec();
-        r.finish()?;
-        self.state.part(&p)?;
-        self.rewrites.push((p, link.position, link, m));
-        Ok(())
-    }
-
-    /// Applies a re-certification: checks the threshold signatures, every
-    /// rewritten transaction against the one it replaces, the new chain,
-    /// and the new tree's cross-check, then switches the partition over.
-    async fn replay_recert(&mut self, payload: &[u8]) -> Result<Appended<S>, KvError> {
-        let mut r = Reader::new(payload);
-        let p = PartitionId::from_bytes(r.array()?);
-        let signed = SignedRecert::<S>::decode(r.bytes32()?)?;
-        let manifest = RebuildManifest::decode(r.bytes32()?)?;
-        let sa = RebuildSignature::<S>::decode(r.bytes32()?)?;
-        let sb = RebuildSignature::<S>::decode(r.bytes32()?)?;
-        r.finish()?;
-        signed.verify(
-            &self.state.control.admins(),
-            usize::from(self.state.control.threshold()),
-        )?;
-        let rec = &signed.recert;
-        let mut rewrites: BTreeMap<Version, (LogLink<S::Digest>, Vec<u8>)> = BTreeMap::new();
-        let mut rest = Vec::new();
-        for (q, v, link, m) in core::mem::take(&mut self.rewrites) {
-            if q == p {
-                rewrites.insert(v, (link, m));
-            } else {
-                rest.push((q, v, link, m));
-            }
-        }
-        self.rewrites = rest;
-        let part = self.state.part(&p)?;
-        let head = part.head();
-        let limits = part.limits;
-        if rec.location != part.location
-            || rec.reason != REASON_REKEY
-            || u64::try_from(rewrites.len()).ok() != Some(head.to_u64())
-            || rec.log.len() != rewrites.len()
-        {
-            return Err(KvError::Corrupt);
-        }
-        let mut prev = S::Digest::ZERO;
-        let mut commits = Vec::with_capacity(rewrites.len());
-        for ((v, (link, m)), mapped) in rewrites.into_iter().zip(&rec.log) {
-            let signed_m = SignedLogManifest::<S>::decode(&m)?;
-            let key = self.state.control.writer(&signed_m.submitter())?;
-            let vm = signed_m.verify(key)?;
-            let LogState { parts, control, .. } = &self.state;
-            let part = parts.get(&p).ok_or(KvError::Missing)?;
-            let old = part.commit(v).ok_or(KvError::Corrupt)?;
-            let (om, nm) = (old.manifest.manifest(), vm.manifest());
-            if link.position != v
-                || link.prev != prev
-                || link.manifest != *vm.hash()
-                || link.log_time != old.link.log_time
-                || link.control != old.link.control
-                || *mapped != (v, *old.manifest.hash(), *vm.hash())
-                || (nm.location, nm.author, nm.seq, nm.epoch)
-                    != (om.location, om.author, om.seq, om.epoch)
-                || vm.signed().statement_hash() != old.manifest.signed().statement_hash()
-            {
-                return Err(KvError::Corrupt);
-            }
-            check_pages(&mut self.store, &vm, control, &limits).await?;
-            prev = link.chain::<S>();
-            commits.push(Commit {
-                link,
-                manifest: Rc::new(vm),
-            });
-        }
-        let ka = self.state.control.rebuilder(&sa.rebuilder)?;
-        let kb = self.state.control.rebuilder(&sb.rebuilder)?;
-        let acc = AcceptedRoot::accept(manifest, [(&sa, ka), (&sb, kb)])?;
-        let part = self.state.part(&p)?;
-        let m = acc.manifest();
-        let old_root = part
-            .accepted
-            .last()
-            .map(|a| *a.hash())
-            .ok_or(KvError::Corrupt)?;
-        let positions: Vec<Version> = m.verdicts.iter().map(|(v, _)| *v).collect();
-        let want: Vec<Version> = commits.iter().map(|c| c.link.position).collect();
-        if m.location != part.location
-            || m.prev != S::Digest::ZERO
-            || m.start != Version::ZERO
-            || m.end != head
-            || m.chain != prev
-            || m.epoch != part.epoch_at(head)
-            || m.root.is_none()
-            || positions != want
-            || rec.roots != [(old_root, *acc.hash())]
-            || !m.pages.iter().all(|(_, h)| self.store.has_page(h))
-        {
-            return Err(KvError::Corrupt);
-        }
-        let rekeyed = Rekeyed {
-            partition: p,
-            commits,
-            root: Rc::new(acc),
-            by: [sa.rebuilder, sb.rebuilder],
-        };
-        self.state.apply_rekey(rekeyed.clone())?;
-        Ok(Appended::Rekey(rekeyed))
     }
 }
 
@@ -589,7 +446,7 @@ where
         .await;
         self.poison(r)?;
         for f in frames {
-            self.replay_rewrite(f)?;
+            self.rewrites.stage(&self.state, f)?;
         }
         Ok(())
     }
