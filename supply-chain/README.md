@@ -16,8 +16,9 @@ Notes for the audit:
   holds. They sit behind cfgs no Kontor build sets: libcrux's `cfg(hax)`
   verification dependencies and `cfg(valgrind_ct_test)` tooling (bindgen,
   clang-sys, regex, wasm-bindgen, and others). cargo-vet cannot exclude
-  them; cargo-deny does, through its target list. The exemptions without a
-  note are the audit backlog.
+  them; cargo-deny does, through its target list. Those
+  marked "Not reviewed" are the audit backlog: their notes say what each
+  crate does, why it is here and who publishes it, and nothing more.
 - `libcrux-platform` links `libc` for CPU-feature detection, a runtime
   query of the host. With the portable backend it should be unused; confirm
   that.
