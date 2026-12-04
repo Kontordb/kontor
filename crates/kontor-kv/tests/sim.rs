@@ -843,7 +843,9 @@ fn rekeys_under_faults() {
 /// keys were gone; custody now keeps the root until recovery succeeds. 1917:
 /// recovery relied on a tree whose page a crash had left on one mirror, and
 /// that copy rotted before it was copied; then the repeated rebuild did not
-/// write the page again, since its hash was indexed.
+/// write the page again, since its hash was indexed. 2040, with re-keys: a
+/// frame's copy rotted between two passes of the recovery scan, which went on
+/// counting it, so nothing replaced it before the other copy rotted too.
 #[test]
 fn seeds_that_found_bugs() {
     for seed in [
@@ -852,6 +854,7 @@ fn seeds_that_found_bugs() {
     ] {
         assert_eq!(run_seeds(seed..seed + 1, false), Ok(()), "seed {seed}");
     }
+    assert_eq!(run_seeds(2040..2041, true), Ok(()), "seed 2040");
 }
 
 fn run_seeds(seeds: core::ops::Range<u64>, rekeys: bool) -> Result<(), kontor_sim::SeedFailure> {

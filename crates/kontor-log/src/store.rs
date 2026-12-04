@@ -7,7 +7,7 @@
 //! split over page-sized slots, each slot checksummed, so a torn or lost
 //! slot is detected rather than misread.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, IoError, PageBuf, SegmentPos};
@@ -635,21 +635,18 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     /// mirror while the other has rotted) can fake such a gap, so before
     /// trusting it the mirrors are read again, up to `SCAN_PASSES` times
     /// in all, until a pass finds nothing new; every valid slot found in
-    /// any pass is kept. A slot really lost or torn stays lost.
+    /// any pass is kept. A slot really lost or torn stays lost, and a copy
+    /// that rots between passes is replaced like any other.
     pub async fn scan(&mut self) -> Result<Scan, KvError> {
         let room = chunk_room::<S::Digest>(self.page_len)?;
         let mut found = Found::default();
         let mut passes = 0u32;
-        let mut size = 0usize;
         let (complete, max_id) = loop {
-            self.read_all(room, &mut found).await?;
+            let grew = self.read_all(room, &mut found).await?;
             passes = passes.saturating_add(1);
             let (complete, end) = sequence(&found.parts);
             let max_id = found.parts.keys().next_back().copied();
             let gap = max_id.is_some_and(|m| m >= end);
-            let now = found.size();
-            let grew = passes == 1 || now > size;
-            size = now;
             if !gap || !grew || passes >= SCAN_PASSES {
                 break (complete, max_id);
             }
@@ -710,8 +707,14 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         })
     }
 
-    /// One pass over every mirror, adding what it finds to `found`.
-    async fn read_all(&mut self, room: usize, found: &mut Found<S::Digest>) -> Result<(), KvError> {
+    /// One pass over every mirror, adding what it finds to `found`. Returns
+    /// whether it found anything new.
+    async fn read_all(
+        &mut self,
+        room: usize,
+        found: &mut Found<S::Digest>,
+    ) -> Result<bool, KvError> {
+        let before = found.size();
         let mut suspects: Vec<(usize, SegmentPos)> = Vec::new();
         for (m, store) in self.mirrors.iter().enumerate() {
             let mut segment = 0u64;
@@ -748,6 +751,7 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         // abandoned in a crash, recovery would not void it and would reuse
         // its id, and the next open would find that frame garbled (found by
         // the simulation, seed 1582). So those positions are read again.
+        let mut bad = BTreeSet::new();
         for (m, pos) in suspects {
             let Some(store) = self.mirrors.get(m) else {
                 continue;
@@ -755,12 +759,19 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
             let mut buf = PageBuf::zeroed(self.page_size).map_err(KvError::Io)?;
             match read_retrying(store, pos, &mut buf).await {
                 Ok(()) => {
-                    let _ = found.take::<S>(m, pos, buf.as_bytes(), room);
+                    if found.take::<S>(m, pos, buf.as_bytes(), room) == [(m, pos)] {
+                        bad.insert((m, pos));
+                    }
                 }
                 Err(e) => return Err(KvError::Io(e)),
             }
         }
-        Ok(())
+        let grew = found.size() > before;
+        // An earlier pass may have read a good copy there. It has rotted
+        // since, and the scrub must replace it while another copy is left
+        // (found by the simulation, seed 2040).
+        found.forget(&bad);
+        Ok(grew)
     }
 }
 
@@ -841,6 +852,22 @@ impl<D: Ord + Copy> Found<D> {
             e.2.entry(part).or_insert(chunk);
         }
         twin.map_or_else(Vec::new, |t| alloc::vec![t, (m, pos)])
+    }
+}
+
+impl<D: Ord> Found<D> {
+    /// Stops counting the copies at `bad`. What a frame slot held is kept.
+    fn forget(&mut self, bad: &BTreeSet<(usize, SegmentPos)>) {
+        if bad.is_empty() {
+            return;
+        }
+        for (_, copies) in self.holders.values_mut() {
+            copies.retain(|c| !bad.contains(c));
+        }
+        self.pages.retain(|_, copies| {
+            copies.retain(|c| !bad.contains(c));
+            !copies.is_empty()
+        });
     }
 }
 
