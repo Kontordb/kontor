@@ -22,6 +22,7 @@ Nothing here is usable yet.
 | `kontor-crypto` | `no_std` | Cipher suites: ML-KEM-1024, hybrid Ed25519 + ML-DSA-65 signatures, synthetic-IV AEAD, hashing, key derivation (spec docs 09, 14) |
 | `kontor-page` | `no_std` | Page format: header, tree and log page codecs, entries, manifests, verification typestate (spec docs 10, 14 §9; `FORMAT.md`) |
 | `kontor-log` | `no_std` | What a storage node and its clients share: verified log state, conflict resolution over blinded IDs, frames, mirrored storage (spec docs 03, 15 §9) |
+| `kontor-mls` | `std` | Group key management for a domain's members: OpenMLS with Kontor's cryptography |
 | `kontor-node` | `no_std` | Storage node: orders, stores and recovers the logs without holding any key (spec doc 15 §9) |
 | `kontor-wire` | `no_std` | Messages between a client and a storage node, and both ends of the exchange (spec doc 15 §9) |
 | `kontor-witness` | `no_std` | Witnesses that keep a storage node from showing old or different histories (C2SP protocol; spec doc 03 §2.2) |

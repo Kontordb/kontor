@@ -17,6 +17,7 @@ use kontor_page::txn::{
 };
 use kontor_types::{AuthorId, DomainId, Epoch, KeyspaceId, PartitionId, Seq, Version};
 
+use crate::group::{Group, Membership};
 use crate::keys::Keys;
 use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
 use crate::replay::{RecordContent, TxRecord, open_entries};
@@ -216,6 +217,10 @@ pub(crate) struct Local<S: CipherSuite, B, E> {
     pub(crate) custody: Custody<S>,
     pub(crate) keys: KeyTree<S>,
     pub(crate) next_seq: BTreeMap<AuthorId, Seq>,
+    /// The members this client shares keys with, if there are others.
+    pub(crate) group: Option<Membership<S>>,
+    /// A shred or a re-key left keys to destroy.
+    untidy: bool,
     /// This client's own copy of what the logs say. It reads this, never
     /// the node's, and applies each entry itself.
     pub(crate) log: LogState<S>,
@@ -296,6 +301,8 @@ impl<S: CipherSuite, B, E> Local<S, B, E> {
             custody,
             keys,
             next_seq: BTreeMap::new(),
+            group: None,
+            untidy: false,
             log: LogState::new(),
             next_frame: 0,
             history: History::new(),
@@ -390,6 +397,13 @@ where
     /// checkpoint goes first, so keys are never destroyed while an older
     /// log would still be accepted.
     pub(crate) async fn persist_keys(&mut self) -> Result<(), KvError> {
+        if let Some(m) = &mut self.local.group {
+            let secrets = m.encode()?;
+            m.changed = false;
+            self.local
+                .keys
+                .set_vault(secrets, &mut self.local.entropy)?;
+        }
         self.local
             .keys
             .deposit(&self.local.custody, &mut self.local.entropy)?;
@@ -513,18 +527,13 @@ where
             .map_err(kontor_crypto::CryptoError::Entropy)?;
         let partition = PartitionId::from_bytes(id);
         let b = BlindingKey::generate(&mut self.local.entropy)?;
-        self.local.keys.insert(
-            LeafLabel::Blinding(partition),
-            LeafKey::Blinding(b),
-            &mut self.local.entropy,
-        )?;
+        self.local
+            .create_key(LeafLabel::Blinding(partition), LeafKey::Blinding(b))?;
         let ek = EpochKey::generate(&mut self.local.entropy)?;
-        self.local.keys.insert(
-            LeafLabel::Epoch(partition, Epoch::ZERO),
-            LeafKey::Epoch(ek),
-            &mut self.local.entropy,
-        )?;
+        self.local
+            .create_key(LeafLabel::Epoch(partition, Epoch::ZERO), LeafKey::Epoch(ek))?;
         self.persist_keys().await?;
+        Box::pin(self.publish(admin)).await?;
         let page_size = self.node.page_size();
         self.sign_control(
             admin,
@@ -559,6 +568,7 @@ where
             .ok_or(KvError::Missing)?
             .epoch;
         let next = cur.next()?;
+        self.drop_unused_epoch(partition, next)?;
         if self
             .local
             .keys
@@ -566,13 +576,11 @@ where
             .is_none()
         {
             let ek = EpochKey::generate(&mut self.local.entropy)?;
-            self.local.keys.insert(
-                LeafLabel::Epoch(partition, next),
-                LeafKey::Epoch(ek),
-                &mut self.local.entropy,
-            )?;
+            self.local
+                .create_key(LeafLabel::Epoch(partition, next), LeafKey::Epoch(ek))?;
             self.persist_keys().await?;
         }
+        Box::pin(self.publish(admin)).await?;
         self.sign_control(admin, Body::Rotate(partition, next))
             .await?;
         Ok(next)
@@ -634,17 +642,21 @@ where
     }
 
     /// The current generation of a subject, creating its secret if needed.
-    async fn subject_ref(&mut self, p: PartitionId, subject: &[u8]) -> Result<SubjectRef, KvError> {
+    async fn subject_ref(
+        &mut self,
+        author: &Signer<S>,
+        p: PartitionId,
+        subject: &[u8],
+    ) -> Result<SubjectRef, KvError> {
         let tag = self.subject_tag(p, subject)?;
         let generation = self.local.subjects(p).generation(&tag);
         let label = LeafLabel::Subject(p, tag, generation);
         if self.local.keys.get(&label).is_none() {
             let s = kontor_crypto::SubjectSecret::generate(&mut self.local.entropy)?;
-            self.local
-                .keys
-                .insert(label, LeafKey::Subject(s), &mut self.local.entropy)?;
+            self.local.create_key(label, LeafKey::Subject(s))?;
             self.persist_keys().await?;
         }
+        Box::pin(self.publish(author)).await?;
         Ok(SubjectRef { tag, generation })
     }
 
@@ -798,7 +810,7 @@ where
                 _ => return Err(KvError::Config),
             };
             let sref = match subject {
-                Some(s) => Some(self.subject_ref(p, s).await?),
+                Some(s) => Some(self.subject_ref(author, p, s).await?),
                 None => None,
             };
             records.push((rec, sref));
@@ -1077,9 +1089,11 @@ where
         match a {
             Appended::Control(entry) => {
                 c.log.apply_control(&entry)?;
+                c.follow_group(&entry)?;
                 // A completed shred leaves decrypted transactions stale.
                 if let Body::ShredComplete { partition, .. } = &entry.body {
                     c.forget_views(*partition);
+                    c.untidy = true;
                 }
             }
             Appended::Commit {
@@ -1108,6 +1122,7 @@ where
                 c.rewrites.clear(&p);
                 let n = c.log.parts.get(&p).map_or(0, |x| x.rekeys);
                 c.keys.set_rekey(p, n);
+                c.untidy = true;
                 // Pages opened under the old keys go with them.
                 c.caches.remove(&p);
                 c.opened.clear();
@@ -1188,7 +1203,7 @@ where
     ) -> Result<u64, KvError> {
         let mut old = self.local.witnessed;
         for _ in 0..ATTEST_ATTEMPTS {
-            Box::pin(self.catch_up()).await?;
+            Box::pin(self.read_log()).await?;
             // The witness has seen more than the node shows.
             let proof = self.local.history.proof(old).ok_or(KvError::Rollback)?;
             let head = self.head_of_log(key);
@@ -1222,6 +1237,36 @@ where
     /// Follows every log frame this client has not seen, checking each one:
     /// the node is not trusted.
     pub async fn catch_up(&mut self) -> Result<(), KvError> {
+        Box::pin(self.read_log()).await?;
+        if self.local.group.is_some() {
+            Box::pin(self.settle_keys()).await?;
+        }
+        Ok(())
+    }
+
+    /// Stores the keys other members sent, and destroys those that nobody
+    /// needs any more.
+    async fn settle_keys(&mut self) -> Result<(), KvError> {
+        self.save_group().await?;
+        if self.local.untidy {
+            self.local.untidy = false;
+            let ids: Vec<PartitionId> = self.local.log.parts.keys().copied().collect();
+            self.resolve_all(&ids).await?;
+            self.clean_keys().await?;
+        }
+        Ok(())
+    }
+
+    async fn resolve_all(&mut self, ids: &[PartitionId]) -> Result<(), KvError> {
+        for p in ids {
+            if self.reads(*p) {
+                self.resolve_shreds(*p).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_log(&mut self) -> Result<(), KvError> {
         // What a node in this process handed over without its frame.
         while self.local.history_next < self.local.next_frame {
             let f = self.node.frame(self.local.history_next).await?;
@@ -1663,7 +1708,20 @@ where
 
     /// Follows a remote node's whole log.
     pub async fn catch_up(&mut self) -> Result<(), KvError> {
-        self.client.catch_up().await
+        self.client.read_log().await
+    }
+
+    /// What the group stored when this client was last open, if it was in
+    /// one.
+    pub fn stored_group(&self) -> Result<Option<&[u8]>, KvError> {
+        self.client.local.stored_group()
+    }
+
+    /// Shares keys through this group, which was loaded from what it stored
+    /// or has just applied to join. Must come before
+    /// [`catch_up`](Self::catch_up).
+    pub fn join(&mut self, group: Box<dyn Group>) -> Result<(), KvError> {
+        self.client.local.join(group)
     }
 
     /// Refuses a log older than what this client has seen: its stored
@@ -1688,11 +1746,8 @@ where
         let r = e.local.home.sync_repairs().await;
         e.poison(r)?;
         let ids: Vec<PartitionId> = e.local.log.parts.keys().copied().collect();
-        for p in &ids {
-            if e.reads(*p) {
-                e.resolve_shreds(*p).await?;
-            }
-        }
+        e.resolve_all(&ids).await?;
+        e.save_group().await?;
         e.clean_keys().await?;
         Ok(e)
     }

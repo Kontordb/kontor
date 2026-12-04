@@ -21,6 +21,7 @@ use kontor_log::control::{Entry, Mode, Role};
 use kontor_log::domain::{Policy, Terms};
 use kontor_log::log::{CommitFrame, NodeApi as _};
 use kontor_log::store::{F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, Frame, Store};
+use kontor_mls::MlsMember;
 use kontor_node::Node;
 use kontor_sim::{
     ClockFaults, DiskFaults, NetFaults, PerMillion, Sim, SimBlockStore, SimDisk, SimEntropy,
@@ -39,11 +40,14 @@ type Remotely = Client<S, Remote<S, Wire>, SimBlockStore, SimEntropy>;
 const SIZE: PageSize = PageSize::MIN;
 const KS: KeyspaceId = KeyspaceId::from_bytes([9; 16]);
 
+/// No request is 0. Requests 4 to 9 write.
+const HONEST: (u8, u8) = (0, 0);
+
 /// Hands each request to the node in this process, as bytes.
 struct Wire {
     node: Rc<Cell<Option<Server>>>,
-    /// Acknowledge everything, but pass on nothing that changes the log.
-    lying: Rc<Cell<bool>>,
+    /// Acknowledge requests with these numbers, but do not pass them on.
+    lying: Rc<Cell<(u8, u8)>>,
     link: SimLink,
     /// Every request sent.
     sent: Rc<RefCell<Vec<Vec<u8>>>>,
@@ -97,8 +101,8 @@ impl Wire {
 impl Transport for Wire {
     async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
         self.sent.borrow_mut().push(request.to_vec());
-        // Requests 4 to 9 write.
-        if self.lying.get() && (4..=9).contains(request.first().unwrap()) {
+        let (first, last) = self.lying.get();
+        if (first..=last).contains(request.first().unwrap()) {
             return Ok(vec![0]);
         }
         self.link.trip().await.map_err(KvError::Io)?;
@@ -141,7 +145,7 @@ impl World {
         Self {
             wire: Wire {
                 node: Rc::new(Cell::new(Some(Node::new(store, vec![clock.share()])))),
-                lying: Rc::default(),
+                lying: Rc::new(Cell::new(HONEST)),
                 link: sim.link(net),
                 sent: Rc::default(),
                 mangle: Rc::default(),
@@ -294,7 +298,7 @@ fn an_acknowledged_write_must_be_in_the_log() {
             .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
             .await
             .unwrap();
-        w.wire.lying.set(true);
+        w.wire.lying.set((4, 9));
         let mut t = c.begin(p).unwrap();
         t.put(b"a", b"1");
         assert_eq!(c.commit(t, &w.dave).await.unwrap_err(), KvError::Corrupt);
@@ -982,5 +986,229 @@ fn a_floor_holds_until_the_parent_lifts_it() {
             .unwrap();
         c.set_policy(&w.alice, keep(0)).await.unwrap();
         assert!(c.control().parent().is_none());
+    });
+}
+
+/// A device with its own keys: its storage, what it keeps in memory, and who
+/// it is.
+struct Device {
+    home: SimDisk,
+    custody: Custody<S>,
+    signer: Signer<S>,
+    rng: SimRng,
+}
+
+const DOMAIN: DomainId = DomainId::from_bytes([7; 16]);
+
+impl Device {
+    fn new(seed: u64) -> Self {
+        let mut rng = SimRng::from_seed(seed);
+        let key = sig::generate::<S, _>(&mut SimEntropy::new(rng.fork())).unwrap();
+        Self {
+            home: SimDisk::new(SIZE, 64, DiskFaults::NONE, rng.fork()),
+            custody: Custody::new(),
+            signer: Signer::new(key),
+            rng,
+        }
+    }
+
+    fn entropy(&mut self) -> SimEntropy {
+        SimEntropy::new(self.rng.fork())
+    }
+
+    /// Opens a client that applies to join the domain's group.
+    async fn apply(&mut self, w: &World) -> (Remotely, Vec<u8>) {
+        let e = self.entropy();
+        let (m, application) = MlsMember::apply(DOMAIN, self.signer.id(), e).unwrap();
+        let remote = Remote::connect(w.wire.share()).await.unwrap();
+        let (home, e) = (vec![self.home.store()], self.entropy());
+        let mut o = Opening::guest(remote, home, e, self.custody.share())
+            .await
+            .unwrap();
+        o.join(Box::new(m)).unwrap();
+        o.catch_up().await.unwrap();
+        (o.finish().await.unwrap(), application)
+    }
+
+    /// Opens the client again.
+    async fn open(&mut self, w: &World) -> Remotely {
+        let remote = Remote::connect(w.wire.share()).await.unwrap();
+        let (home, e) = (vec![self.home.store()], self.entropy());
+        let mut o = Opening::new(remote, home, e, self.custody.share())
+            .await
+            .unwrap();
+        let m = MlsMember::load(o.stored_group().unwrap().unwrap(), self.entropy()).unwrap();
+        o.join(Box::new(m)).unwrap();
+        o.catch_up().await.unwrap();
+        o.check(None).unwrap();
+        o.finish().await.unwrap()
+    }
+}
+
+async fn put_for(c: &mut Remotely, p: PartitionId, by: &Signer<S>, k: &[u8], subject: &[u8]) {
+    let mut t = c.begin(p).unwrap();
+    t.write(Op::Put {
+        key: k.to_vec(),
+        value: k.to_vec(),
+        subject: Some(subject.to_vec()),
+    });
+    c.commit(t, by).await.unwrap();
+}
+
+async fn reads(c: &mut Remotely, p: PartitionId, keys: &[&[u8]]) {
+    c.catch_up().await.unwrap();
+    for k in keys {
+        let v = c.get(p, k, None).await;
+        assert_eq!(v, Ok(Some(Value::Bytes(k.to_vec()))), "{k:?}");
+    }
+}
+
+/// The first client and a partition, then another device in the same group.
+async fn pair(w: &mut World) -> (Remotely, Device, Remotely, PartitionId) {
+    let mut a = Box::pin(w.create()).await;
+    let me = MlsMember::found(DOMAIN, w.alice.id(), w.entropy.pop().unwrap()).unwrap();
+    a.found_group(Box::new(me)).await.unwrap();
+    let both = [&w.alice, &w.bob];
+    let mode = Mode::Serializable;
+    let p = Box::pin(a.create_partition(&w.alice, KS, mode, both)).await;
+    let p = p.unwrap();
+    put_for(&mut a, p, &w.alice, b"a", b"erin").await;
+
+    let mut d = Device::new(1);
+    let (mut b, application) = Box::pin(d.apply(w)).await;
+    assert_eq!(b.get(p, b"a", None).await, Err(KvError::KeyCustody));
+    let key = d.signer.verifying_key();
+    Box::pin(a.add_member(&w.alice, key, Role::Admin, &application))
+        .await
+        .unwrap();
+    // It reads what was there before it joined.
+    reads(&mut b, p, &[b"a"]).await;
+    (a, d, b, p)
+}
+
+/// Members on different devices come to hold the same keys, whoever makes
+/// them (D-24).
+#[test]
+fn members_share_keys_through_the_group() {
+    run(17, |mut w| async move {
+        let (mut a, mut d, mut b, p) = Box::pin(pair(&mut w)).await;
+        let both = [&w.alice, &w.bob];
+        put_for(&mut b, p, &d.signer, b"b", b"frank").await;
+        reads(&mut a, p, &[b"a", b"b"]).await;
+        put_for(&mut a, p, &w.alice, b"c", b"frank").await;
+        b.catch_up().await.unwrap();
+        b.rotate_epoch(&d.signer, p).await.unwrap();
+        put_for(&mut b, p, &d.signer, b"d", b"erin").await;
+        reads(&mut a, p, &[b"a", b"b", b"c", b"d"]).await;
+        b.catch_up().await.unwrap();
+        {
+            let two = [&d.signer, &w.bob];
+            let mode = Mode::Serializable;
+            let q = Box::pin(b.create_partition(&d.signer, KS, mode, two)).await;
+            let q = q.unwrap();
+            put(&mut b, q, &d.signer, b"q", b"q").await;
+            reads(&mut a, q, &[b"q"]).await;
+
+            // A re-key reaches the other device.
+            Box::pin(a.rekey(p, &w.alice, both, &both)).await.unwrap();
+            reads(&mut b, p, &[b"a", b"b", b"c", b"d"]).await;
+            Box::pin(b.rekey(p, &d.signer, two, &two)).await.unwrap();
+            reads(&mut a, p, &[b"a", b"b", b"c", b"d"]).await;
+        }
+
+        // Both refresh their group secrets, and both can restart.
+        a.refresh(&w.alice, 0).await.unwrap();
+        b.catch_up().await.unwrap();
+        b.refresh(&d.signer, 0).await.unwrap();
+        drop(b);
+        let mut b = Box::pin(d.open(&w)).await;
+        put_for(&mut b, p, &d.signer, b"e", b"grace").await;
+        reads(&mut a, p, &[b"a", b"e"]).await;
+    });
+}
+
+/// A shred destroys the subject's key on every device, and a removed device
+/// reads nothing new (D-44).
+#[test]
+fn members_lose_keys_together() {
+    run(18, |mut w| async move {
+        let (mut a, d, mut b, p) = Box::pin(pair(&mut w)).await;
+        put_for(&mut b, p, &d.signer, b"b", b"frank").await;
+        a.catch_up().await.unwrap();
+        a.grant_shred(&w.alice, w.alice.id()).await.unwrap();
+        a.shred(&w.alice, p, b"erin").await.unwrap();
+        let x = a.rebuild(p, &w.alice).await.unwrap();
+        let y = a.rebuild(p, &w.bob).await.unwrap();
+        a.accept(p, x, y).await.unwrap();
+        assert_eq!(a.complete_shreds(&w.alice, p).await, Ok(1));
+        reads(&mut b, p, &[b"b"]).await;
+        assert_eq!(b.get(p, b"a", None).await, Ok(None));
+
+        Box::pin(a.remove_member(&w.alice, d.signer.id()))
+            .await
+            .unwrap();
+        put(&mut a, p, &w.alice, b"f", b"f").await;
+        reads(&mut a, p, &[b"b", b"f"]).await;
+        b.catch_up().await.unwrap();
+        assert_eq!(b.get(p, b"f", None).await, Err(KvError::KeyCustody));
+
+        // The rest go on, and others can still join.
+        let mut x = Device::new(2);
+        let (mut c, application) = Box::pin(x.apply(&w)).await;
+        let key = x.signer.verifying_key();
+        Box::pin(a.add_member(&w.alice, key, Role::Member, &application))
+            .await
+            .unwrap();
+        reads(&mut c, p, &[b"b", b"f"]).await;
+    });
+}
+
+/// Devices that make keys at the same time end up with the same ones.
+#[test]
+fn members_settle_races_over_keys() {
+    run(19, |mut w| async move {
+        let (mut a, d, mut b, p) = Box::pin(pair(&mut w)).await;
+        // Neither has seen the other's: the same subject, then the same epoch.
+        put_for(&mut a, p, &w.alice, b"b", b"frank").await;
+        put_for(&mut b, p, &d.signer, b"c", b"frank").await;
+        reads(&mut a, p, &[b"b", b"c"]).await;
+        reads(&mut b, p, &[b"b", b"c"]).await;
+        a.rotate_epoch(&w.alice, p).await.unwrap();
+        // The epoch it wanted is taken. It sees that, and starts the next.
+        let _ = b.rotate_epoch(&d.signer, p).await;
+        b.catch_up().await.unwrap();
+        b.rotate_epoch(&d.signer, p).await.unwrap();
+        put_for(&mut b, p, &d.signer, b"d", b"heidi").await;
+        reads(&mut a, p, &[b"b", b"c", b"d"]).await;
+
+        // A group change at the same time as another.
+        a.refresh(&w.alice, u64::MAX).await.unwrap();
+        b.refresh(&d.signer, u64::MAX).await.unwrap();
+        put_for(&mut a, p, &w.alice, b"e", b"ivan").await;
+        reads(&mut b, p, &[b"e"]).await;
+
+        // Two re-keys at once, neither of which finishes yet.
+        let both = [&w.alice, &w.bob];
+        let two = [&d.signer, &w.bob];
+        a.catch_up().await.unwrap();
+        w.wire.lying.set((8, 8));
+        w.wire.sent.borrow_mut().clear();
+        let r = Box::pin(a.rekey(p, &w.alice, both, &both)).await;
+        assert_eq!(r, Err(KvError::Corrupt));
+        let sent = w.wire.sent.take();
+        b.catch_up().await.unwrap();
+        let r = Box::pin(b.rekey(p, &d.signer, two, &two)).await;
+        assert_eq!(r, Err(KvError::Corrupt));
+        w.wire.lying.set(HONEST);
+        // The first cannot finish any more: everyone holds the second's keys.
+        for request in sent.iter().filter(|r| matches!(r.first(), Some(7 | 8))) {
+            let answer = w.wire.call(request).await.unwrap();
+            let finish = request.first() == Some(&8);
+            assert_eq!(answer.first() == Some(&0), !finish);
+        }
+        reads(&mut b, p, &[b"a", b"b", b"c", b"d", b"e"]).await;
+        Box::pin(b.rekey(p, &d.signer, two, &two)).await.unwrap();
+        reads(&mut a, p, &[b"a", b"b", b"c", b"d", b"e"]).await;
+        reads(&mut b, p, &[b"a", b"b", b"c", b"d", b"e"]).await;
     });
 }

@@ -89,6 +89,16 @@ pub enum Body<S: CipherSuite> {
     Accept(alloc::boxed::Box<Terms<S>>),
     /// Records that a partition's keys go to another domain (D-22).
     Share(Share<S::Digest>),
+    /// Changes the group that gets the domain's keys (D-24).
+    Group(Vec<u8>),
+    /// Tells the group new keys. Members may, not only admins.
+    Keys {
+        /// The partition these keys re-key. Only the member who said so last
+        /// can finish the re-key: the others hold that member's keys.
+        rekey: Option<PartitionId>,
+        /// For the group only.
+        message: Vec<u8>,
+    },
 }
 
 /// A signed control-log entry.
@@ -184,6 +194,16 @@ impl<S: CipherSuite> Body<S> {
                     .put(&s.to.to_bytes())
                     .put(s.keys.as_ref());
             }
+            Self::Group(m) => {
+                w.u8(12).bytes32(m)?;
+            }
+            Self::Keys { rekey, message } => {
+                match rekey {
+                    None => w.u8(13),
+                    Some(p) => w.u8(14).put(&p.to_bytes()),
+                };
+                w.bytes32(message)?;
+            }
         }
         Ok(())
     }
@@ -251,6 +271,15 @@ impl<S: CipherSuite> Body<S> {
                 keys: S::Digest::from_slice(r.take(<S::Digest as DigestBytes>::LEN)?)
                     .ok_or(KvError::Corrupt)?,
             }),
+            12 => Self::Group(r.bytes32()?.to_vec()),
+            13 => Self::Keys {
+                rekey: None,
+                message: r.bytes32()?.to_vec(),
+            },
+            14 => Self::Keys {
+                rekey: Some(PartitionId::from_bytes(r.array()?)),
+                message: r.bytes32()?.to_vec(),
+            },
             _ => return Err(KvError::Corrupt),
         })
     }
@@ -333,6 +362,10 @@ pub struct PartitionConfig {
     pub page_size: PageSize,
     /// The current epoch.
     pub epoch: Epoch,
+    /// When it started, in log time.
+    pub since: LogTime,
+    /// Who announced the keys of a re-key last.
+    pub rekeyer: Option<AuthorId>,
 }
 
 /// The state the control log defines.
@@ -529,6 +562,7 @@ impl<S: CipherSuite> Control<S> {
         let key = match (&e.body, self.domain) {
             (Body::Genesis { admins, .. }, None) => admins.first().ok_or(KvError::Corrupt)?,
             (Body::Genesis { .. }, Some(_)) | (_, None) => return Err(KvError::Corrupt),
+            (Body::Keys { .. }, Some(_)) => self.writer(&e.signer)?,
             (_, Some(_)) => self
                 .active(&e.signer, &[Role::Admin])
                 .map(|p| &p.key)
@@ -578,7 +612,8 @@ impl<S: CipherSuite> Control<S> {
                 true
             }
             Body::ShredComplete { partition, .. } => self.partitions.contains_key(partition),
-            Body::Heartbeat => true,
+            Body::Heartbeat | Body::Group(_) => true,
+            Body::Keys { rekey, .. } => rekey.is_none_or(|p| self.partitions.contains_key(&p)),
             Body::Policy(p) => {
                 if self.parent.as_ref().is_some_and(|x| !p.meets(&x.floor)) {
                     return Err(KvError::Unauthorized);
@@ -662,6 +697,8 @@ impl<S: CipherSuite> Control<S> {
                         mode: *mode,
                         page_size: *page_size,
                         epoch: Epoch::ZERO,
+                        since: e.log_time,
+                        rekeyer: None,
                     },
                 );
             }
@@ -671,8 +708,14 @@ impl<S: CipherSuite> Control<S> {
                     return Err(KvError::Corrupt);
                 }
                 c.epoch = *epoch;
+                c.since = e.log_time;
             }
-            Body::Heartbeat | Body::ShredComplete { .. } => {}
+            Body::Heartbeat | Body::ShredComplete { .. } | Body::Group(_) => {}
+            Body::Keys { rekey, .. } => {
+                if let Some(c) = rekey.and_then(|p| self.partitions.get_mut(&p)) {
+                    c.rekeyer = Some(e.signer);
+                }
+            }
             Body::Policy(p) => self.policy = *p,
             Body::Accept(t) => {
                 self.terms = self.terms.checked_add(1).ok_or(KvError::TooLarge)?;

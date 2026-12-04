@@ -50,7 +50,7 @@ impl LeafLabel {
         }
     }
 
-    fn write(&self, w: &mut Writer) {
+    pub(crate) fn write(&self, w: &mut Writer) {
         match self {
             Self::Blinding(p) => {
                 w.u8(1).put(&p.to_bytes());
@@ -70,7 +70,7 @@ impl LeafLabel {
         }
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Self, KvError> {
+    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, KvError> {
         let p = |r: &mut Reader<'_>| r.array().map(PartitionId::from_bytes);
         let e = |r: &mut Reader<'_>| r.array().map(Epoch::from_be_bytes);
         Ok(match r.u8()? {
@@ -215,6 +215,8 @@ pub struct KeyTree<S: CipherSuite> {
     /// The re-key in effect for each partition, per the log. Not stored: the
     /// tree may hold keys of a re-key the log does not record.
     rekeys: BTreeMap<PartitionId, u32>,
+    /// Other secrets stored under the root.
+    vault: Vec<u8>,
 }
 
 const fn leaf_node(slot: u32) -> u32 {
@@ -289,7 +291,23 @@ impl<S: CipherSuite> KeyTree<S> {
             nodes: BTreeMap::new(),
             leaves: BTreeMap::new(),
             rekeys: BTreeMap::new(),
+            vault: Vec::new(),
         })
+    }
+
+    /// Other secrets stored with the tree.
+    pub(crate) fn vault(&self) -> &[u8] {
+        &self.vault
+    }
+
+    /// Replaces them. Earlier ones cannot be read once the old root is gone.
+    pub(crate) fn set_vault(
+        &mut self,
+        secrets: Vec<u8>,
+        entropy: &mut impl Entropy,
+    ) -> Result<(), KvError> {
+        self.vault = secrets;
+        self.rotate_root(entropy)
     }
 
     /// The current version.
@@ -437,6 +455,7 @@ impl<S: CipherSuite> KeyTree<S> {
             label.write(&mut w);
             write_ct(&mut w, &wrap_leaf(parent, &leaf_ad(*slot, label), key)?)?;
         }
+        write_ct(&mut w, &siv::seal(&self.root, b"vault", &self.vault)?)?;
         Ok(w.finish())
     }
 
@@ -455,13 +474,16 @@ impl<S: CipherSuite> KeyTree<S> {
             let label = LeafLabel::read(&mut r)?;
             wrapped_leaves.push((slot, label, read_ct::<S>(&mut r)?));
         }
+        let vault = read_ct::<S>(&mut r)?;
         r.finish()?;
+        let vault = siv::open(&root, b"vault", &vault).map_err(|_| KvError::KeyCustody)?;
         let mut t = Self {
             version,
             root,
             nodes: BTreeMap::new(),
             leaves: BTreeMap::new(),
             rekeys: BTreeMap::new(),
+            vault,
         };
         // Parents have smaller indices, so ascending order unwraps
         // top-down.

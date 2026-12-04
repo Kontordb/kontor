@@ -12,6 +12,7 @@ extern crate std;
 
 mod client;
 mod domains;
+pub mod group;
 mod keys;
 pub mod keytree;
 mod lru;

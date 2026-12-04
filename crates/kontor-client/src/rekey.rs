@@ -257,18 +257,15 @@ where
             }
         }
         for (e, nk, sk) in fresh {
-            self.local.keys.insert(
+            let labels = (
                 LeafLabel::RekeyedEntry(p, e, n),
-                LeafKey::Entry(nk),
-                &mut self.local.entropy,
-            )?;
-            self.local.keys.insert(
                 LeafLabel::RekeyedStructure(p, e, n),
-                LeafKey::Structure(sk),
-                &mut self.local.entropy,
-            )?;
+            );
+            self.local.create_key(labels.0, LeafKey::Entry(nk))?;
+            self.local.create_key(labels.1, LeafKey::Structure(sk))?;
         }
         self.persist_keys().await?;
+        self.publish_rekey(r1, p).await?;
 
         // Switch over.
         let mut w = Writer::new();

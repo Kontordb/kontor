@@ -200,6 +200,10 @@ impl<S: CipherSuite> Rewrites<S> {
         }
         let ka = state.control.rebuilder(&sa.rebuilder)?;
         let kb = state.control.rebuilder(&sb.rebuilder)?;
+        let announced = state.control.partition(&p).and_then(|c| c.rekeyer);
+        if announced.is_some_and(|id| id != sa.rebuilder) {
+            return Err(KvError::Conflict);
+        }
         let acc = AcceptedRoot::accept(manifest, [(&sa, ka), (&sb, kb)])?;
         let part = state.part(&p)?;
         let m = acc.manifest();

@@ -666,7 +666,7 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
             Some(k) => k,
             None => {
                 ctx.trace.borrow_mut().event("crash");
-                let k = ctx.crash(None, &mut last).await?;
+                let k = Box::pin(ctx.crash(None, &mut last)).await?;
                 recovered(&ctx, &k, p, q);
                 k
             }
@@ -740,8 +740,8 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 }
                 75..=84 => {
                     let part = if ctx.rng.below(2) == 0 { p } else { q };
-                    let a = engine.rebuild(part, &ctx.signers[0]).await?;
-                    let b = engine.rebuild(part, &ctx.signers[3]).await?;
+                    let a = Box::pin(engine.rebuild(part, &ctx.signers[0])).await?;
+                    let b = Box::pin(engine.rebuild(part, &ctx.signers[3])).await?;
                     engine.accept(part, a, b).await?;
                     Ok(None)
                 }
@@ -796,7 +796,7 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                     ctx.trace.borrow_mut().event("fail");
                 }
                 ctx.trace.borrow_mut().event("crash");
-                let mut fresh = ctx.crash(Some(engine), &mut last).await?;
+                let mut fresh = Box::pin(ctx.crash(Some(engine), &mut last)).await?;
                 recovered(&ctx, &fresh, p, q);
                 let after = (fresh.head(p).unwrap(), fresh.head(q).unwrap());
                 if let Some((c, part)) = inflight {
@@ -809,7 +809,7 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
                 if after.0 < heads.0 || after.1 < heads.1 {
                     return Err(format!("step {step}: acknowledged commits lost\n{log}"));
                 }
-                match check(&mut fresh, p, q, &model).await {
+                match Box::pin(check(&mut fresh, p, q, &model)).await {
                     Ok(()) => {}
                     Err(KvError::Io(_)) => {}
                     Err(KvError::DataLoss) if ctx.double_fault(&window) => {
@@ -832,10 +832,10 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
         }
     }
     ctx.trace.borrow_mut().event("crash");
-    let mut kv = ctx.crash(kv, &mut last).await?;
+    let mut kv = Box::pin(ctx.crash(kv, &mut last)).await?;
     recovered(&ctx, &kv, p, q);
     for _ in 0..5 {
-        match check(&mut kv, p, q, &model).await {
+        match Box::pin(check(&mut kv, p, q, &model)).await {
             Ok(()) => {
                 if let Ok(dir) = std::env::var("KONTOR_SIM_TRACE_DIR")
                     && !ctx.rekeys
@@ -849,7 +849,7 @@ async fn scenario<K: Kv>(mut ctx: Ctx, steps: u32) -> Result<String, String> {
             }
             Err(KvError::Io(_) | KvError::Poisoned) => {
                 ctx.trace.borrow_mut().event("crash");
-                kv = ctx.crash(Some(kv), &mut last).await?;
+                kv = Box::pin(ctx.crash(Some(kv), &mut last)).await?;
                 recovered(&ctx, &kv, p, q);
             }
             Err(KvError::DataLoss) if ctx.double_fault(&ctx.whole) => {
@@ -992,7 +992,7 @@ fn run_seeds<K: Kv + 'static>(
             whole: vec![0; 2 * MIRRORS],
         };
         let _ = &ctx.entropy;
-        match sim.run(scenario::<K>(ctx, 80)) {
+        match sim.run(Box::pin(scenario::<K>(ctx, 80))) {
             Ok(out) => match out.completed() {
                 Some(Ok(summary)) => {
                     std::eprintln!("seed {}: {summary}", sim.seed());
