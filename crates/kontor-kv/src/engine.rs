@@ -101,7 +101,7 @@ where
         for f in scan.frames {
             let last = applied.saturating_add(1) == total;
             let r = match client.node().replay(f.id, f.kind, &f.payload, last).await {
-                Ok(Some(appended)) => client.follow(appended),
+                Ok(Some(appended)) => client.follow(appended, f.id),
                 Ok(None) => Ok(()),
                 Err(err) => Err(err),
             };

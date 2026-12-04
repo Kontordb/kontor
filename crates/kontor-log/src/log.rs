@@ -71,8 +71,9 @@ pub trait NodeApi<S: CipherSuite>: PageSource<S> {
 
 /// What became of something a client asked a node to append.
 pub enum Reply<S: CipherSuite> {
-    /// Appended, by a node in the same process: here it is, checked.
-    Appended(Appended<S>),
+    /// Appended, by a node in the same process: here it is, checked, and the
+    /// frame it is in.
+    Appended(Appended<S>, u64),
     /// Appended, according to a remote node. The client reads the entry from
     /// the log and checks it, along with any others it has not seen.
     Logged,

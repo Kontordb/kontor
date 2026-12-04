@@ -1,0 +1,20 @@
+[package]
+name = "kontor-witness"
+description = "Witnesses that keep a storage node from showing different or older histories (spec doc 03 §2.2, C2SP tlog-witness)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
+kontor-caps = { path = "../kontor-caps" }
+sha2 = { version = "=0.11.3", default-features = false }
+
+[dev-dependencies]
+kontor-exec = { path = "../kontor-exec" }
+
+[lints]
+workspace = true

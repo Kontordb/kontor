@@ -27,9 +27,12 @@ use kontor_log::log::{Appended, CommitFrame, NodeApi, Reply};
 use kontor_log::state::{Checkpoint, Flag, LogState, Part};
 use kontor_log::store::{
     F_ACCEPT, F_CHECKPOINT, F_COMMIT, F_CONTROL, F_KEYTREE, F_RECERT, F_REWRITE, F_TOMBSTONE,
-    F_VOID, Store,
+    F_VOID, Frame, Store,
 };
 use kontor_log::verify::{AcceptFrame, Rewrites, verify_commit};
+use kontor_witness::note::{Checkpoint as Head, NoteKey, Verifier};
+use kontor_witness::tree::{Tree as History, leaf};
+use kontor_witness::{Cosigner, request};
 
 /// Verified, decrypted transactions kept per partition for reads and
 /// rebuilds: 4,096, a few KiB each (the hybrid signature dominates).
@@ -217,6 +220,12 @@ pub(crate) struct Local<S: CipherSuite, B, E> {
     pub(crate) log: LogState<S>,
     /// The first log frame not yet read from a remote node.
     pub(crate) next_frame: u64,
+    /// The tree over the log's frames, for witnesses, and the first frame not
+    /// in it yet.
+    history: History,
+    history_next: u64,
+    /// How much of it a witness has cosigned.
+    witnessed: u64,
     /// Rewrites read from a remote node, until their re-certification.
     pub(crate) rewrites: Rewrites<S>,
     /// What each partition's shreds retired.
@@ -288,6 +297,9 @@ impl<S: CipherSuite, B, E> Local<S, B, E> {
             next_seq: BTreeMap::new(),
             log: LogState::new(),
             next_frame: 0,
+            history: History::new(),
+            history_next: 0,
+            witnessed: 0,
             rewrites: Rewrites::new(),
             subjects: BTreeMap::new(),
             caches: BTreeMap::new(),
@@ -1104,7 +1116,7 @@ where
     /// error is for when it is not.
     pub(crate) async fn settle(&mut self, r: Reply<S>) -> Result<Option<KvError>, KvError> {
         let missing = match r {
-            Reply::Appended(a) => return self.follow(a).map(|()| None),
+            Reply::Appended(a, id) => return self.follow_frame(a, id).map(|()| None),
             Reply::Logged => KvError::Corrupt,
             Reply::Unsure(e) => e,
         };
@@ -1112,9 +1124,82 @@ where
         Ok(Some(missing))
     }
 
+    /// Follows what a node in this process appended in frame `id`.
+    fn follow_frame(&mut self, a: Appended<S>, id: u64) -> Result<(), KvError> {
+        self.follow(a)?;
+        self.local.next_frame = id.checked_add(1).ok_or(KvError::TooLarge)?;
+        Ok(())
+    }
+
+    /// Adds a frame to the tree that witnesses see.
+    fn remember(&mut self, f: &Frame) -> Result<(), KvError> {
+        self.local.history.push(leaf(&[&[f.kind], &f.payload]));
+        self.local.history_next = f.id.checked_add(1).ok_or(KvError::TooLarge)?;
+        Ok(())
+    }
+
+    /// Asks a witness whether this log is the one it knows, and the newest
+    /// (D-125). Fails with [`KvError::Rollback`] if the node withholds
+    /// commits others have seen, and with [`KvError::Fork`] if it shows this
+    /// client another history. Once it succeeds, the node can hide none of
+    /// what this client has seen from anyone who asks the witness.
+    ///
+    /// `key` is the one the domain's clients sign this log's heads with.
+    /// Returns when the witness signed, in seconds since 1970 by its clock.
+    pub async fn attest(
+        &mut self,
+        witness: &mut impl Cosigner,
+        known: &Verifier,
+        key: &NoteKey,
+    ) -> Result<u64, KvError> {
+        let mut old = self.local.witnessed;
+        for _ in 0..ATTEST_ATTEMPTS {
+            Box::pin(self.catch_up()).await?;
+            let history = &self.local.history;
+            // The witness has seen more than the node shows.
+            let proof = history.proof(old).ok_or(KvError::Rollback)?;
+            let head = Head {
+                origin: key.verifier().name().into(),
+                size: history.size(),
+                root: history.root(),
+            };
+            let text = head.text();
+            let signed = [text.as_str(), "\n", &key.sign(&text)].concat();
+            let answer = witness
+                .add_checkpoint(&request(old, &proof, &signed))
+                .await
+                .map_err(KvError::Io)?;
+            match answer.status {
+                200 => {
+                    let time = known.cosigned(&text, &answer.body);
+                    self.local.witnessed = head.size;
+                    return time.ok_or(KvError::Unauthorized);
+                }
+                409 => {
+                    let size = answer.body.trim_end().parse();
+                    old = size.map_err(|_| KvError::Corrupt)?;
+                    // A witness that forgot what it signed is no witness.
+                    if old < self.local.witnessed {
+                        return Err(KvError::Rollback);
+                    }
+                }
+                422 => return Err(KvError::Fork),
+                403 | 404 => return Err(KvError::Unauthorized),
+                _ => return Err(KvError::Corrupt),
+            }
+        }
+        Err(KvError::Conflict)
+    }
+
     /// Follows every log frame this client has not seen, checking each one:
     /// the node is not trusted.
     pub async fn catch_up(&mut self) -> Result<(), KvError> {
+        // What a node in this process handed over without its frame.
+        while self.local.history_next < self.local.next_frame {
+            let f = self.node.frame(self.local.history_next).await?;
+            let f = f.filter(|f| f.id < self.local.next_frame);
+            self.remember(&f.ok_or(KvError::Corrupt)?)?;
+        }
         while let Some(f) = self.node.frame(self.local.next_frame).await? {
             if f.id < self.local.next_frame {
                 return Err(KvError::Corrupt);
@@ -1149,7 +1234,8 @@ where
             if let Some(a) = a {
                 self.follow(a)?;
             }
-            self.local.next_frame = f.id.checked_add(1).ok_or(KvError::TooLarge)?;
+            self.remember(&f)?;
+            self.local.next_frame = self.local.history_next;
         }
         Ok(())
     }
@@ -1493,9 +1579,19 @@ where
         &mut self.client.node
     }
 
-    /// Follows the next entry of the node's log.
-    pub fn follow(&mut self, a: Appended<S>) -> Result<(), KvError> {
-        self.client.follow(a)
+    /// Follows what a node in this process replayed from frame `id`.
+    pub fn follow(&mut self, a: Appended<S>, id: u64) -> Result<(), KvError> {
+        self.client.follow_frame(a, id)
+    }
+
+    /// As [`Client::attest`], before anything is written.
+    pub async fn attest(
+        &mut self,
+        witness: &mut impl Cosigner,
+        known: &Verifier,
+        key: &NoteKey,
+    ) -> Result<u64, KvError> {
+        self.client.attest(witness, known, key).await
     }
 
     /// Follows a remote node's whole log.
@@ -1532,6 +1628,9 @@ where
         Ok(e)
     }
 }
+
+/// How often to ask a witness again when other clients got there first.
+const ATTEST_ATTEMPTS: u32 = 8;
 
 /// Fails with `missing` unless what the client sent is in the log.
 pub(crate) const fn confirm(there: bool, missing: KvError) -> Result<(), KvError> {

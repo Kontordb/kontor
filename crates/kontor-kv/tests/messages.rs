@@ -12,21 +12,24 @@ extern crate alloc;
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
 
-use kontor_caps::{BlockReader as _, BlockStore as _, PageBuf, SegmentPos, Share as _};
+use kontor_caps::{BlockReader as _, BlockStore as _, IoError, PageBuf, SegmentPos, Share as _};
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Op, Opening, Signer, Value};
 use kontor_crypto::{V1Chacha, sig};
 use kontor_kv::{Engine, KvError, Mirrors};
 use kontor_log::control::{Entry, Mode, Role};
 use kontor_log::log::{CommitFrame, NodeApi as _};
-use kontor_log::store::{F_COMMIT, F_CONTROL, Frame, Store};
+use kontor_log::store::{F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, Frame, Store};
 use kontor_node::Node;
 use kontor_sim::{
     ClockFaults, DiskFaults, NetFaults, PerMillion, Sim, SimBlockStore, SimDisk, SimEntropy,
     SimLink, SimRng, SimWallClock,
 };
-use kontor_types::{DomainId, KeyspaceId, PageSize};
+use kontor_types::{DomainId, KeyspaceId, PageSize, PartitionId};
 use kontor_wire::{Remote, Transport, serve};
+use kontor_witness::note::{NoteKey, Verifier};
+use kontor_witness::tree::Hash;
+use kontor_witness::{Cosigner, Heads, Response, Witness};
 
 type S = V1Chacha;
 type Server = Node<S, SimBlockStore, SimWallClock>;
@@ -46,7 +49,11 @@ struct Wire {
     /// Damages this many answers in a million.
     mangle: Rc<Cell<u64>>,
     rng: Rc<RefCell<SimRng>>,
+    /// Changes answers, given the request.
+    forge: Rc<RefCell<Option<Forge>>>,
 }
+
+type Forge = Box<dyn FnMut(&[u8], &mut Vec<u8>)>;
 
 /// Flips a bit, cuts the end off, or adds to it.
 fn mangle(rng: &mut SimRng, b: &mut Vec<u8>) {
@@ -72,6 +79,7 @@ impl Wire {
             sent: Rc::clone(&self.sent),
             mangle: Rc::clone(&self.mangle),
             rng: Rc::clone(&self.rng),
+            forge: Rc::clone(&self.forge),
         }
     }
 }
@@ -97,6 +105,9 @@ impl Transport for Wire {
         let mut answer = serve::<S, _>(&mut node, request).await;
         self.node.set(Some(node));
         self.damage(&mut answer);
+        if let Some(f) = self.forge.borrow_mut().as_mut() {
+            f(request, &mut answer);
+        }
         self.link.trip().await.map_err(KvError::Io)?;
         Ok(answer)
     }
@@ -134,6 +145,7 @@ impl World {
                 sent: Rc::default(),
                 mangle: Rc::default(),
                 rng: Rc::new(RefCell::new(SimRng::from_seed(sim.seed()))),
+                forge: Rc::default(),
             },
             disk,
             clock,
@@ -176,6 +188,22 @@ impl World {
         }
         let store = Store::new(vec![to], SIZE).unwrap();
         Node::open(store, vec![self.clock.share()]).await.unwrap().0
+    }
+
+    /// A client that knows only the keys, as after losing its device.
+    async fn newcomer(
+        &mut self,
+        wire: Wire,
+    ) -> Result<Opening<S, Remote<S, Wire>, SimBlockStore, SimEntropy>, KvError> {
+        let mut o = Opening::new(
+            Remote::connect(wire).await?,
+            vec![self.home.store()],
+            self.entropy.pop().unwrap(),
+            self.custody.share(),
+        )
+        .await?;
+        o.catch_up().await?;
+        Ok(o)
     }
 
     async fn open(&mut self) -> Result<Remotely, KvError> {
@@ -520,5 +548,266 @@ fn clients_share_a_node() {
                 assert_eq!(c.get(p, &[k], None).await, Ok(want));
             }
         }
+    });
+}
+
+/// A witness in this process.
+struct Notary {
+    witness: Rc<Cell<Option<Witness<Memory>>>>,
+    known: Verifier,
+    log: NoteKey,
+}
+
+#[derive(Default)]
+struct Memory(Option<(u64, Hash)>);
+
+impl Heads for Memory {
+    async fn get(&self, _: &str) -> Result<Option<(u64, Hash)>, IoError> {
+        Ok(self.0)
+    }
+
+    async fn put(&mut self, _: &str, size: u64, root: Hash) -> Result<(), IoError> {
+        self.0 = Some((size, root));
+        Ok(())
+    }
+}
+
+impl Notary {
+    fn new() -> Self {
+        let key = NoteKey::witness("witness.test", &[1; 32]).unwrap();
+        let log = NoteKey::log("kontor.test/log", &[2; 32]).unwrap();
+        let known = key.verifier().clone();
+        let logs = vec![log.verifier().clone()];
+        let witness = Witness::new(key, logs, Memory::default());
+        Self {
+            witness: Rc::new(Cell::new(Some(witness))),
+            known,
+            log,
+        }
+    }
+
+    fn post(&self) -> Post {
+        Post(Rc::clone(&self.witness))
+    }
+}
+
+struct Post(Rc<Cell<Option<Witness<Memory>>>>);
+
+impl Cosigner for Post {
+    async fn add_checkpoint(&mut self, request: &str) -> Result<Response, IoError> {
+        let mut w = self.0.take().unwrap();
+        let r = w.add_checkpoint(request, 1_800_000_000).await;
+        self.0.set(Some(w));
+        Ok(r)
+    }
+}
+
+async fn put(c: &mut Remotely, p: PartitionId, author: &Signer<S>, k: &[u8], v: &[u8]) {
+    let mut t = c.begin(p).unwrap();
+    t.put(k, v);
+    c.commit(t, author).await.unwrap();
+}
+
+/// Forging: whatever the node changes in a page or a log entry, the client
+/// refuses it.
+#[test]
+fn a_forging_node_is_caught() {
+    run(10, |mut w| async move {
+        let mut c = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        put(&mut c, p, &w.dave, b"a", b"1").await;
+        c.rekey(p, &w.alice, both, &both).await.unwrap();
+        put(&mut c, p, &w.dave, b"a", b"2").await;
+        drop(c);
+
+        // Request 10 reads a frame, whose answer starts with its id and kind;
+        // request 2 reads a page.
+        let kinds = [F_CONTROL, F_COMMIT, F_REWRITE, F_RECERT, F_ACCEPT];
+        for kind in kinds.into_iter().map(Some).chain([None]) {
+            for part in [2, 3, 5] {
+                let seen = Rc::new(Cell::new(0));
+                let count = Rc::clone(&seen);
+                *w.wire.forge.borrow_mut() = Some(Box::new(move |request, answer| {
+                    let hit = match kind {
+                        Some(k) => request.first() == Some(&10) && answer.get(9) == Some(&k),
+                        None => request.first() == Some(&2),
+                    };
+                    if hit {
+                        count.set(count.get() + 1);
+                        let at = answer.len() / part;
+                        *answer.get_mut(at).unwrap() ^= 4;
+                    }
+                }));
+                let r = match w.newcomer(w.wire.share()).await {
+                    Ok(o) => match o.finish().await {
+                        Ok(mut c) => c.get(p, b"a", None).await.map(|_| ()),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                assert!(seen.get() == 0 || r.is_err(), "kind {kind:?}, part {part}");
+                assert!(seen.get() > 0 || kind == Some(F_ACCEPT), "kind {kind:?}");
+                w.entropy
+                    .push(SimEntropy::new(w.wire.rng.borrow_mut().fork()));
+            }
+        }
+        *w.wire.forge.borrow_mut() = None;
+    });
+}
+
+/// Replaying: an old log entry or another page in place of the one asked for.
+#[test]
+fn a_replaying_node_is_caught() {
+    run(11, |mut w| async move {
+        let mut c = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        for v in [b"1", b"2", b"3"] {
+            put(&mut c, p, &w.dave, b"a", v).await;
+        }
+        // Every answer to a request of this kind is the first one given.
+        for tag in [2, 10] {
+            let mut first: Option<Vec<u8>> = None;
+            *w.wire.forge.borrow_mut() = Some(Box::new(move |request, answer| {
+                if request.first() == Some(&tag) {
+                    answer.clone_from(first.get_or_insert_with(|| answer.clone()));
+                }
+            }));
+            let r = match w.newcomer(w.wire.share()).await {
+                Ok(o) => match o.finish().await {
+                    Ok(mut c) => c.get(p, b"a", None).await.map(|_| ()),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            assert!(r.is_err(), "request {tag}");
+        }
+        *w.wire.forge.borrow_mut() = None;
+    });
+}
+
+/// Withholding and rolling back: a client that knows nothing but its keys
+/// learns from the witness that there is more than the node shows. The commits
+/// it would otherwise have missed are the newest, which no checkpoint of its
+/// own covers.
+#[test]
+fn a_withholding_node_is_caught() {
+    run(12, |mut w| async move {
+        let mut c = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        put(&mut c, p, &w.dave, b"a", b"1").await;
+        let before = w.restarted().await;
+        put(&mut c, p, &w.dave, b"a", b"2").await;
+        let n = Notary::new();
+        let time = c.attest(&mut n.post(), &n.known, &n.log).await;
+        assert_eq!(time, Ok(1_800_000_000));
+        drop(c);
+
+        let now = w.wire.node.replace(Some(before));
+        let mut o = w.newcomer(w.wire.share()).await.unwrap();
+        // Nothing the client holds shows it, and the witness does.
+        assert_eq!(o.check(None), Ok(()));
+        let r = o.attest(&mut n.post(), &n.known, &n.log).await;
+        assert_eq!(r, Err(KvError::Rollback));
+        drop(o);
+
+        w.wire.node.set(now);
+        let mut o = w.newcomer(w.wire.share()).await.unwrap();
+        let r = o.attest(&mut n.post(), &n.known, &n.log).await;
+        assert_eq!(r, Ok(1_800_000_000));
+
+        // A page it will not hand over: the read fails, and finds no older
+        // value instead.
+        let mut c = o.finish().await.unwrap();
+        let (x, y) = (
+            c.rebuild(p, &w.alice).await.unwrap(),
+            c.rebuild(p, &w.bob).await.unwrap(),
+        );
+        c.accept(p, x, y).await.unwrap();
+        drop(c);
+        let mut c = w.open().await.unwrap();
+        *w.wire.forge.borrow_mut() = Some(Box::new(|request, answer| {
+            if request.first() == Some(&2) {
+                // The code for `Missing`.
+                *answer = vec![5];
+            }
+        }));
+        assert_eq!(c.get(p, b"a", None).await, Err(KvError::Missing));
+    });
+}
+
+/// Forking: the node keeps two histories and shows each client one.
+#[test]
+fn a_forking_node_is_caught() {
+    run(13, |mut w| async move {
+        let mut a = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = a
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        let mut other = w.wire.share();
+        other.node = Rc::new(Cell::new(Some(w.restarted().await)));
+        let o = w.newcomer(other).await.unwrap();
+        let mut b = o.finish().await.unwrap();
+
+        let n = Notary::new();
+        put(&mut a, p, &w.dave, b"a", b"1").await;
+        put(&mut b, p, &w.bob, b"a", b"2").await;
+        assert!(a.attest(&mut n.post(), &n.known, &n.log).await.is_ok());
+        // As long, and longer.
+        for _ in 0..2 {
+            let r = b.attest(&mut n.post(), &n.known, &n.log).await;
+            assert_eq!(r, Err(KvError::Fork));
+            put(&mut b, p, &w.bob, b"b", b"3").await;
+        }
+        assert!(a.attest(&mut n.post(), &n.known, &n.log).await.is_ok());
+    });
+}
+
+/// Witnesses also cover an engine whose node is in the same process.
+#[test]
+fn an_engine_is_witnessed_alike() {
+    run(14, |mut w| async move {
+        let mut c = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        put(&mut c, p, &w.dave, b"a", b"1").await;
+        let n = Notary::new();
+        assert!(c.attest(&mut n.post(), &n.known, &n.log).await.is_ok());
+        c.rekey(p, &w.alice, both, &both).await.unwrap();
+        drop((c, w.wire.node.take()));
+
+        let mirrors = Mirrors {
+            node: vec![w.disk.store()],
+            client: vec![w.home.store()],
+        };
+        let (clock, e) = (w.clock.share(), w.entropy.pop().unwrap());
+        let (mut kv, _) =
+            Engine::<S, _, _, _>::open(mirrors, SIZE, vec![clock], e, w.custody.share(), None)
+                .await
+                .unwrap();
+        for i in 0..3u8 {
+            let mut t = kv.begin(p).unwrap();
+            t.put(&[i], b"2");
+            kv.commit(t, &w.dave).await.unwrap();
+            assert!(kv.attest(&mut n.post(), &n.known, &n.log).await.is_ok());
+            kv.rekey(p, &w.alice, both, &both).await.unwrap();
+        }
+        assert!(kv.attest(&mut n.post(), &n.known, &n.log).await.is_ok());
     });
 }

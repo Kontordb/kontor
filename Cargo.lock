@@ -631,6 +631,7 @@ dependencies = [
  "kontor-log",
  "kontor-page",
  "kontor-types",
+ "kontor-witness",
 ]
 
 [[package]]
@@ -688,6 +689,7 @@ dependencies = [
  "kontor-sim",
  "kontor-types",
  "kontor-wire",
+ "kontor-witness",
 ]
 
 [[package]]
@@ -758,6 +760,16 @@ dependencies = [
  "kontor-log",
  "kontor-page",
  "kontor-types",
+]
+
+[[package]]
+name = "kontor-witness"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "kontor-caps",
+ "kontor-exec",
+ "sha2",
 ]
 
 [[package]]

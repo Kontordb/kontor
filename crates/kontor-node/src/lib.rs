@@ -161,6 +161,11 @@ where
         t
     }
 
+    /// Hands back what the newest frame appended.
+    const fn reply(&self, a: Appended<S>) -> Reply<S> {
+        Reply::Appended(a, self.store.newest_frame())
+    }
+
     async fn write_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
         let r = async {
             self.store.put_frame(kind, payload).await?;
@@ -357,7 +362,7 @@ where
         let bytes = entry.encode()?;
         self.write_frame(F_CONTROL, &bytes).await?;
         self.state.apply_control(&entry)?;
-        Ok(Reply::Appended(Appended::Control(Box::new(entry))))
+        Ok(self.reply(Appended::Control(Box::new(entry))))
     }
 
     /// Orders a built transaction: the checks a storage node makes, then
@@ -410,7 +415,7 @@ where
         };
         self.state
             .apply_commit(p, commit.clone(), &checked.statement)?;
-        Ok(Reply::Appended(Appended::Commit {
+        Ok(self.reply(Appended::Commit {
             partition: p,
             commit,
             statement: Box::new(checked.statement),
@@ -459,7 +464,7 @@ where
         let accepted = Rc::new(accepted);
         let by = [a.signature.rebuilder, b.signature.rebuilder];
         self.state.apply_accept(p, Rc::clone(&accepted), by)?;
-        Ok(Reply::Appended(Appended::Accept(Acceptance {
+        Ok(self.reply(Appended::Accept(Acceptance {
             partition: p,
             root: accepted,
             by,
@@ -497,7 +502,7 @@ where
         self.live()?;
         let r = self.check_recert(frame)?;
         self.write_frame(F_RECERT, frame).await?;
-        self.apply_recert(r).map(Reply::Appended)
+        self.apply_recert(r).map(|a| self.reply(a))
     }
 
     /// Reclaims pages nothing refers to any more (D-121).

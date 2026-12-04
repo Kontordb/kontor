@@ -123,6 +123,11 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
         self.page_size
     }
 
+    /// The id of the newest frame; 0 if there is none.
+    pub const fn newest_frame(&self) -> u64 {
+        self.next_frame.saturating_sub(1)
+    }
+
     /// Copies repaired from another mirror so far.
     pub const fn repairs(&self) -> u64 {
         self.repairs

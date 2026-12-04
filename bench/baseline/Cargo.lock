@@ -1238,6 +1238,7 @@ dependencies = [
  "kontor-log",
  "kontor-page",
  "kontor-types",
+ "kontor-witness",
 ]
 
 [[package]]
@@ -1331,6 +1332,15 @@ dependencies = [
 [[package]]
 name = "kontor-types"
 version = "0.0.0"
+
+[[package]]
+name = "kontor-witness"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "kontor-caps",
+ "sha2",
+]
 
 [[package]]
 name = "libc"

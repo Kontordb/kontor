@@ -47,8 +47,12 @@ pub enum KvError {
     Exists,
     /// A key needed is not held, or the key tree cannot be unwrapped.
     KeyCustody,
-    /// Storage holds less than a checkpoint proves was committed (D-125).
+    /// Storage holds less than a checkpoint or a witness proves was committed
+    /// (D-125).
     Rollback,
+    /// The storage node showed this client another history than a witness
+    /// has seen (D-125).
+    Fork,
     /// The principal may not do this.
     Unauthorized,
     /// The transaction was encrypted under a retired epoch (D-126).

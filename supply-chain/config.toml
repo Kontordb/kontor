@@ -55,6 +55,9 @@ criteria = ["safe-to-deploy", "no-ambient-authority"]
 [policy.kontor-wire]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
+[policy.kontor-witness]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+
 [[exemptions.aead]]
 version = "0.6.1"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
