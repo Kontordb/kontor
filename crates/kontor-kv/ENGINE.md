@@ -248,8 +248,10 @@ The writes happen in this order:
 4. A tombstone frame for the old pages.
 5. The old keys are destroyed.
 
-On recovery, staged keys of an uncommitted re-key are discarded, and keys
-a committed re-key superseded are destroyed.
+On recovery, keys a committed re-key superseded are destroyed. Staged keys
+of a re-key the log does not record are kept: a node could be hiding it.
+Lookups use the keys of the re-key the log records, and the next re-key
+replaces the rest.
 
 ## Recovery
 

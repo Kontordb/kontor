@@ -8,9 +8,13 @@
     reason = "test-only crate: a panic is a test failure (D-76)"
 )]
 
+extern crate alloc;
+
+use alloc::rc::Rc;
+use core::cell::Cell;
 use core::future::Future;
 
-use kontor_caps::{BlockReader as _, BlockStore as _, PageBuf, SegmentPos};
+use kontor_caps::{BlockReader, BlockStore, IoError, PageBuf, SegmentPos, Synced};
 use kontor_crypto::{V1Chacha, sig};
 use kontor_kv::control::{Mode, Role};
 use kontor_kv::keytree::Custody;
@@ -565,6 +569,131 @@ fn a_rolled_back_node_does_not_cost_the_keys() {
         let (mut kv, _) = r.unwrap();
         assert_eq!(kv.get(p, b"a", None).await.unwrap(), bytes(b"1"));
     });
+}
+
+/// A store that starts failing after a number of appends, if given one.
+struct Failing {
+    inner: SimBlockStore,
+    left: Option<Rc<Cell<u32>>>,
+}
+
+impl BlockReader for Failing {
+    async fn read(&self, at: SegmentPos, buf: &mut PageBuf) -> Result<(), IoError> {
+        self.inner.read(at, buf).await
+    }
+}
+
+impl BlockStore for Failing {
+    async fn append(&self, page: &PageBuf) -> Result<SegmentPos, IoError> {
+        if let Some(left) = &self.left {
+            let n = left.get().checked_sub(1).ok_or(IoError::Device)?;
+            left.set(n);
+        }
+        self.inner.append(page).await
+    }
+
+    async fn sync(&self) -> Result<Synced, IoError> {
+        self.inner.sync().await
+    }
+}
+
+/// Wherever a re-key is interrupted on the client's side, a node that then
+/// hides it must not cost the client the keys the honest log needs.
+#[test]
+fn hiding_an_interrupted_rekey_does_not_cost_the_keys() {
+    interrupt_rekeys(false);
+}
+
+/// The same for a second re-key, with an epoch begun since the first.
+#[test]
+fn hiding_an_interrupted_second_rekey_does_not_cost_the_keys() {
+    interrupt_rekeys(true);
+}
+
+fn interrupt_rekeys(second: bool) {
+    let mut last_interrupted = 0;
+    for appends in 0..40 {
+        let done = run(10, move |mut w| async move {
+            use kontor_caps::Share as _;
+            let mut kv = w.create().await;
+            let p = kv
+                .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+                .await
+                .unwrap();
+            let mut t = kv.begin(p).unwrap();
+            t.put(b"a", b"1");
+            kv.commit(t, &w.dave).await.unwrap();
+            rebuild(&mut kv, &w, p).await;
+            if second {
+                kv.rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice, &w.carol])
+                    .await
+                    .unwrap();
+                kv.rotate_epoch(&w.alice, p).await.unwrap();
+                let mut t = kv.begin(p).unwrap();
+                t.put(b"b", b"2");
+                kv.commit(t, &w.dave).await.unwrap();
+            }
+            drop(kv);
+            let old = vec![copy(&w.disks[0]).await, copy(&w.disks[1]).await];
+
+            let left = Rc::new(Cell::new(u32::MAX));
+            let stores = w.stores();
+            let wrap = |left: Option<&Rc<Cell<u32>>>, v: Vec<SimBlockStore>| {
+                v.into_iter()
+                    .map(|inner| Failing {
+                        inner,
+                        left: left.map(Rc::clone),
+                    })
+                    .collect()
+            };
+            let mirrors = Mirrors {
+                node: wrap(None, stores.node),
+                client: wrap(Some(&left), stores.client),
+            };
+            let e = w.take_entropy();
+            let (mut kv, _) = Engine::<S, Failing, SimWallClock, SimEntropy>::open(
+                mirrors,
+                SIZE,
+                w.clocks(),
+                e,
+                w.custody.share(),
+                None,
+            )
+            .await
+            .unwrap();
+            left.set(appends);
+            let done = kv
+                .rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice, &w.carol])
+                .await
+                .is_ok();
+            drop(kv);
+
+            // The node hides the re-key; the client may refuse or open.
+            let now = core::mem::replace(&mut w.disks, old);
+            let e = w.take_entropy();
+            let _hidden = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
+
+            w.disks = now;
+            let e = w.take_entropy();
+            let r = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
+            let (mut kv, _) = r.unwrap();
+            assert_eq!(
+                kv.get(p, b"a", None).await,
+                Ok(bytes(b"1")),
+                "interrupted after {appends} appends"
+            );
+            if second {
+                assert_eq!(kv.get(p, b"b", None).await, Ok(bytes(b"2")));
+            }
+            done
+        });
+        if done {
+            break;
+        }
+        last_interrupted = appends;
+    }
+    // Some were interrupted, and the last attempt was not.
+    assert!((1..39).contains(&last_interrupted), "{last_interrupted}");
 }
 
 #[test]

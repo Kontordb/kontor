@@ -1194,6 +1194,8 @@ where
             Appended::Rekey(r) => {
                 let p = r.partition;
                 c.log.apply_rekey(r)?;
+                let n = c.log.parts.get(&p).map_or(0, |x| x.rekeys);
+                c.keys.set_rekey(p, n);
                 // Pages opened under the old keys go with them.
                 c.caches.remove(&p);
                 c.opened.clear();

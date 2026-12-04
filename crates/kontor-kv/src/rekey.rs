@@ -6,9 +6,9 @@
 //!
 //! Crash safety: rewritten pages and manifests are durable before the new
 //! keys are staged in the key tree, and the new keys are durable before
-//! the re-certification frame that switches to them. Recovery discards
-//! staged keys of a re-key that never committed, and destroys the
-//! superseded keys of one that did.
+//! the re-certification frame that switches to them. Recovery destroys the
+//! superseded keys of a re-key that committed. Staged keys of one that did
+//! not are kept until the next re-key, since a node could be hiding it.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -251,6 +251,16 @@ where
 
         // Stage the new keys under a fresh root (D-187).
         self.client.keys.rotate_root(&mut self.client.entropy)?;
+        for l in self.client.keys.labels() {
+            match l {
+                LeafLabel::RekeyedEntry(q, _, m) | LeafLabel::RekeyedStructure(q, _, m)
+                    if q == p && m >= n =>
+                {
+                    self.client.keys.delete(&l, &mut self.client.entropy)?;
+                }
+                _ => {}
+            }
+        }
         for (e, nk, sk) in fresh {
             self.client.keys.insert(
                 LeafLabel::RekeyedEntry(p, e, n),
@@ -284,39 +294,34 @@ where
         self.clean_keys().await
     }
 
-    /// Refuses a log older than the keys this client holds. Keys of a later
-    /// re-key than the log records are leftovers of one that never took
-    /// effect only if the keys the log does need are still here. If they are
-    /// not, the re-key did take effect and the node is hiding it, and
-    /// [`Self::clean_keys`] would destroy the only keys left.
+    /// Refuses a log older than the keys this client holds: one that does
+    /// not record a re-key whose old keys are already destroyed. Nothing in
+    /// it could be read.
     pub(crate) fn check_keys(&self) -> Result<(), KvError> {
         let keys = &self.client.keys;
+        let lookups = Keys::new(keys);
         for (l, _) in keys.iter() {
-            let LeafLabel::RekeyedEntry(p, e, m) = *l else {
-                continue;
-            };
-            let n = self.client.log.parts.get(&p).map_or(0, |x| x.rekeys);
-            let needed = match n {
-                0 => LeafLabel::Epoch(p, e),
-                n => LeafLabel::RekeyedEntry(p, e, n),
-            };
-            if m > n && keys.get(&needed).is_none() {
+            if let LeafLabel::RekeyedEntry(p, e, n) = *l
+                && n > keys.rekey(&p)
+                && lookups.entry(p, e).is_none()
+            {
                 return Err(KvError::Rollback);
             }
         }
         Ok(())
     }
 
-    /// Destroys keys no partition needs: re-keyed keys from an
-    /// uncommitted or superseded re-key, and epoch keys replaced by a
-    /// committed one.
+    /// Destroys keys no partition needs: those a re-key replaced. Keys of a
+    /// later re-key than the log records stay. Either that re-key never took
+    /// effect and they protect nothing, or the node is hiding it and they
+    /// are the ones that matter; the next re-key replaces them.
     pub(crate) async fn clean_keys(&mut self) -> Result<(), KvError> {
         let rekeys = |p: &PartitionId| self.client.log.parts.get(p).map_or(0, |x| x.rekeys);
         let mut doomed = Vec::new();
         for (l, _) in self.client.keys.iter() {
             match l {
                 LeafLabel::RekeyedEntry(p, _, m) | LeafLabel::RekeyedStructure(p, _, m)
-                    if *m != rekeys(p) =>
+                    if *m < rekeys(p) =>
                 {
                     doomed.push(*l)
                 }

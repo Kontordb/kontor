@@ -25,8 +25,8 @@ impl<K> KeyRef<'_, K> {
     }
 }
 
-/// Key lookups over a key tree. Re-keyed keys from the latest re-key win
-/// over keys derived from the epoch key.
+/// Key lookups over a key tree. Keys of the re-key in effect win over keys
+/// derived from the epoch key.
 pub struct Keys<'a, S: CipherSuite> {
     tree: &'a KeyTree<S>,
 }
@@ -48,19 +48,8 @@ impl<'a, S: CipherSuite> Keys<'a, S> {
     /// `S_e`: the re-keyed key if the epoch was re-keyed, else derived from
     /// the epoch key.
     pub fn structure(&self, p: PartitionId, e: Epoch) -> Option<KeyRef<'a, StructureKey<S>>> {
-        let rekeyed = self
-            .tree
-            .iter()
-            .filter_map(|(l, k)| match (l, k) {
-                (LeafLabel::RekeyedStructure(lp, le, n), LeafKey::Structure(k))
-                    if *lp == p && *le == e =>
-                {
-                    Some((*n, k))
-                }
-                _ => None,
-            })
-            .max_by_key(|(n, _)| *n);
-        if let Some((_, k)) = rekeyed {
+        let n = self.tree.rekey(&p);
+        if let Some(LeafKey::Structure(k)) = self.tree.get(&LeafLabel::RekeyedStructure(p, e, n)) {
             return Some(KeyRef::Held(k));
         }
         match self.tree.get(&LeafLabel::Epoch(p, e)) {
@@ -71,17 +60,8 @@ impl<'a, S: CipherSuite> Keys<'a, S> {
 
     /// `N_e`, likewise.
     pub fn entry(&self, p: PartitionId, e: Epoch) -> Option<KeyRef<'a, EntryKey<S>>> {
-        let rekeyed = self
-            .tree
-            .iter()
-            .filter_map(|(l, k)| match (l, k) {
-                (LeafLabel::RekeyedEntry(lp, le, n), LeafKey::Entry(k)) if *lp == p && *le == e => {
-                    Some((*n, k))
-                }
-                _ => None,
-            })
-            .max_by_key(|(n, _)| *n);
-        if let Some((_, k)) = rekeyed {
+        let n = self.tree.rekey(&p);
+        if let Some(LeafKey::Entry(k)) = self.tree.get(&LeafLabel::RekeyedEntry(p, e, n)) {
             return Some(KeyRef::Held(k));
         }
         match self.tree.get(&LeafLabel::Epoch(p, e)) {

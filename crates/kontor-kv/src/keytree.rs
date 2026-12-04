@@ -168,6 +168,9 @@ pub struct KeyTree<S: CipherSuite> {
     root: WrapKey<S>,
     nodes: BTreeMap<u32, WrapKey<S>>,
     leaves: BTreeMap<u32, (LeafLabel, LeafKey<S>)>,
+    /// The re-key in effect for each partition, per the log. Not stored: the
+    /// tree may hold keys of a re-key the log does not record.
+    rekeys: BTreeMap<PartitionId, u32>,
 }
 
 const fn leaf_node(slot: u32) -> u32 {
@@ -241,6 +244,7 @@ impl<S: CipherSuite> KeyTree<S> {
             root: WrapKey::generate(entropy)?,
             nodes: BTreeMap::new(),
             leaves: BTreeMap::new(),
+            rekeys: BTreeMap::new(),
         })
     }
 
@@ -271,6 +275,16 @@ impl<S: CipherSuite> KeyTree<S> {
             .values()
             .find(|(l, _)| l == label)
             .map(|(_, k)| k)
+    }
+
+    /// Follows the log to re-key `n` of a partition.
+    pub(crate) fn set_rekey(&mut self, p: PartitionId, n: u32) {
+        self.rekeys.insert(p, n);
+    }
+
+    /// The re-key in effect for a partition; 0 if it was never re-keyed.
+    pub(crate) fn rekey(&self, p: &PartitionId) -> u32 {
+        self.rekeys.get(p).copied().unwrap_or(0)
     }
 
     /// Every label held.
@@ -403,6 +417,7 @@ impl<S: CipherSuite> KeyTree<S> {
             root,
             nodes: BTreeMap::new(),
             leaves: BTreeMap::new(),
+            rekeys: BTreeMap::new(),
         };
         // Parents have smaller indices, so ascending order unwraps
         // top-down.
