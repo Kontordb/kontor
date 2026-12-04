@@ -718,6 +718,7 @@ dependencies = [
  "kontor-log",
  "kontor-mls",
  "kontor-node",
+ "kontor-page",
  "kontor-sim",
  "kontor-types",
  "kontor-wire",

@@ -193,20 +193,16 @@ where
     /// Replays an accept frame; returns what it accepted, and from whom.
     async fn replay_accept(&mut self, payload: &[u8], last: bool) -> Result<Appended<S>, KvError> {
         let frame = AcceptFrame::<S>::decode(payload)?;
-        if !frame
-            .manifest
-            .pages
-            .iter()
-            .all(|(_, h)| self.store.has_page(h))
-        {
-            return Err(KvError::DataLoss);
-        }
         if last {
             // A crash while the tree was being saved can leave a page on one
             // mirror only. It must be on all of them before anything relies
             // on it: were that copy to rot first, every read would fail. The
             // tree is a cache of the log, so one with a lost page is dropped
             // instead, and nothing acknowledged goes with it.
+            //
+            // Trees before the last frame were saved in full. Nobody repairs
+            // the pages of old ones, and the log goes on without them (found
+            // by the simulation, seed 1002391).
             for (_, h) in &frame.manifest.pages {
                 self.store.replicate(h).await?;
             }

@@ -527,6 +527,7 @@ impl Ctx {
         }
         self.crashes += 1;
         for attempt in 0..20 {
+            let before = self.fault_counts();
             match K::open(self, last.as_ref()).await {
                 Ok((kv, rec)) => {
                     let heads: Vec<_> = kv
@@ -537,7 +538,9 @@ impl Ctx {
                         .collect();
                     self.trail
                         .push_str(&format!("recovered {rec:?} heads {heads:?}\n"));
-                    self.whole = self.fault_counts();
+                    // A copy can rot after recovery has checked it (seed
+                    // 1000900), so what happened during it counts.
+                    self.whole = before;
                     return Ok(kv);
                 }
                 Err(KvError::Io(_)) => {}
@@ -946,7 +949,8 @@ fn a_network_under_faults() {
 /// frame's copy rotted between two passes of the recovery scan, which went on
 /// counting it, so nothing replaced it before the other copy rotted too. 55,
 /// with a network: a node whose sync had failed still served the frame, and
-/// the client took the commit for done.
+/// the client took the commit for done. 1002391, with a network: a lost page of
+/// an old tree made recovery void every later frame.
 #[test]
 fn seeds_that_found_bugs() {
     for seed in [
@@ -960,7 +964,10 @@ fn seeds_that_found_bugs() {
         );
     }
     assert_eq!(run_seeds::<Local>(2040..2041, true), Ok(()), "seed 2040");
-    assert_eq!(run_seeds::<Networked>(55..56, true), Ok(()), "seed 55");
+    for seed in [55, 1_002_391] {
+        let r = run_seeds::<Networked>(seed..seed + 1, true);
+        assert_eq!(r, Ok(()), "seed {seed}");
+    }
 }
 
 fn run_seeds<K: Kv + 'static>(

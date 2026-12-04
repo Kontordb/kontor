@@ -20,6 +20,7 @@ kontor-types = { path = "../kontor-types" }
 kontor-exec = { path = "../kontor-exec" }
 kontor-sim = { path = "../kontor-sim" }
 kontor-mls = { path = "../kontor-mls" }
+kontor-page = { path = "../kontor-page" }
 kontor-wire = { path = "../kontor-wire" }
 kontor-witness = { path = "../kontor-witness" }
 

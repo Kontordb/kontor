@@ -32,6 +32,7 @@ use kontor_log::store::{
 };
 use kontor_mls::MlsMember;
 use kontor_node::Node;
+use kontor_page::page::page_hash;
 use kontor_sim::{
     ClockFaults, DiskFaults, NetFaults, PerMillion, Sim, SimBlockStore, SimClock, SimDisk,
     SimEntropy, SimLink, SimRng, SimWallClock,
@@ -207,12 +208,20 @@ impl World {
 
     /// A node recovered from a copy of this one's disk.
     async fn restarted(&self) -> Server {
+        self.restarted_without(&[]).await
+    }
+
+    /// The same, after these pages were lost.
+    async fn restarted_without(&self, lost: &[[u8; 32]]) -> Server {
         let copy = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(5));
         let (from, to) = (self.disk.store(), copy.store());
         for i in 0..u64::try_from(self.disk.len()).unwrap() {
             let mut page = PageBuf::zeroed(SIZE).unwrap();
             let at = SegmentPos::new(i / 64, i % 64);
             from.read(at, &mut page).await.unwrap();
+            if lost.contains(&page_hash::<S>(page.as_bytes())) {
+                page = PageBuf::zeroed(SIZE).unwrap();
+            }
             to.append(&page).await.unwrap();
         }
         let store = Store::new(vec![to], SIZE).unwrap();
@@ -1580,5 +1589,37 @@ fn reads_are_audited() {
         let mut other = connect(&more.pop().unwrap()).await.unwrap();
         w.sleep(3).await;
         assert_eq!(other.page(&page).await.err(), refused);
+    });
+}
+
+/// Nobody repairs the pages of old trees. Losing one loses nothing else.
+#[test]
+fn a_lost_old_tree_is_not_missed() {
+    run(25, |mut w| async move {
+        let mut a = Box::pin(w.create()).await;
+        let both = [&w.alice, &w.bob];
+        let mode = Mode::Serializable;
+        let p = Box::pin(a.create_partition(&w.alice, KS, mode, both)).await;
+        let p = p.unwrap();
+        let mut trees = Vec::new();
+        for k in [b"a", b"b"] {
+            put(&mut a, p, &w.dave, k, k).await;
+            let x = a.rebuild(p, &w.alice).await.unwrap();
+            let y = a.rebuild(p, &w.bob).await.unwrap();
+            trees.push(x.pages.iter().map(|x| x.2).collect::<Vec<_>>());
+            a.accept(p, x, y).await.unwrap();
+        }
+        put(&mut a, p, &w.dave, b"c", b"c").await;
+        let (old, new) = (trees.first().unwrap(), trees.last().unwrap());
+        let lost: Vec<_> = old.iter().filter(|h| !new.contains(h)).copied().collect();
+        assert!(!lost.is_empty());
+        let node = w.restarted_without(&lost).await;
+        w.wire.node.set(Some(node));
+        a.catch_up().await.unwrap();
+        for k in [b"a", b"b", b"c"] {
+            let want = Some(Value::Bytes(k.to_vec()));
+            assert_eq!(a.get(p, k, None).await, Ok(want));
+        }
+        put(&mut a, p, &w.dave, b"d", b"d").await;
     });
 }
