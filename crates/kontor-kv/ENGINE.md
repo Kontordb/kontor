@@ -101,6 +101,12 @@ re-key whose old keys are already destroyed.
 | 6 recert | Partition, signed re-certification, new rebuild manifest, two signatures |
 | 7 tombstone | Page hashes reclaimed (D-121) |
 | 8 void | First and last frame ids that recovery discarded |
+| 9 checkpoint | The log heads a client has seen (client's mirrors only) |
+
+A client stores a checkpoint before each key tree and after each accepted
+tree, not on every commit. Opening always checks the newest one, so a log
+that lost acknowledged data is refused even if the caller passes no
+checkpoint. A caller that needs the last few commits covered passes its own.
 
 ## Commit path
 

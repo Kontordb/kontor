@@ -571,6 +571,37 @@ fn a_rolled_back_node_does_not_cost_the_keys() {
     });
 }
 
+/// The client remembers what it has seen: an older log is refused even if
+/// the caller gives no checkpoint.
+#[test]
+fn a_stored_checkpoint_detects_rollback() {
+    run(11, |mut w| async move {
+        use kontor_caps::Share as _;
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let old = vec![copy(&w.disks[0]).await, copy(&w.disks[1]).await];
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"a", b"1");
+        kv.commit(t, &w.dave).await.unwrap();
+        rebuild(&mut kv, &w, p).await;
+        drop(kv);
+
+        let now = core::mem::replace(&mut w.disks, old);
+        let e = w.take_entropy();
+        let r = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
+        assert_eq!(r.err(), Some(KvError::Rollback));
+
+        w.disks = now;
+        let e = w.take_entropy();
+        let r = Kv::open(w.stores(), SIZE, w.clocks(), e, w.custody.share(), None).await;
+        let (mut kv, _) = r.unwrap();
+        assert_eq!(kv.get(p, b"a", None).await.unwrap(), bytes(b"1"));
+    });
+}
+
 /// A store that starts failing after a number of appends, if given one.
 struct Failing {
     inner: SimBlockStore,

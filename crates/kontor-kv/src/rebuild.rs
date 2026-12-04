@@ -591,7 +591,8 @@ where
         b: Rebuilt<S>,
     ) -> Result<(), KvError> {
         let accepted = Box::pin(self.node.accept(p, a, b)).await?;
-        self.follow(accepted)
+        self.follow(accepted)?;
+        Box::pin(self.save_checkpoint()).await
     }
 
     /// Appends a shred of `subject`'s current key generation (D-182), as an

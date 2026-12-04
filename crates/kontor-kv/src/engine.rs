@@ -22,7 +22,7 @@ use kontor_types::{
 };
 
 use crate::KvError;
-use crate::codec::Reader;
+use crate::codec::{Reader, Writer};
 use crate::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
 use crate::keys::Keys;
 use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
@@ -30,7 +30,7 @@ use crate::node::{Appended, Node, PageSource as _};
 use crate::replay::{RecordContent, TxRecord, open_entries};
 use crate::resolver::Resolver;
 use crate::state::LogState;
-use crate::store::{F_KEYTREE, Store};
+use crate::store::{F_CHECKPOINT, F_KEYTREE, Store};
 use crate::tree::{Pages, Tree, leaf_id};
 
 /// Verified, decrypted transactions kept per partition for reads and
@@ -133,6 +133,39 @@ pub struct Checkpoint<D> {
     pub control: (ControlPos, D),
     /// Each partition's log position and chain hash.
     pub logs: Vec<(PartitionId, Version, D)>,
+}
+
+impl<D: DigestBytes> Checkpoint<D> {
+    fn encode(&self) -> Result<Vec<u8>, KvError> {
+        let mut w = Writer::new();
+        w.put(&self.control.0.to_u64().to_be_bytes())
+            .put(self.control.1.as_ref())
+            .len32(self.logs.len())?;
+        for (p, v, chain) in &self.logs {
+            w.put(&p.to_bytes())
+                .put(&v.to_u64().to_be_bytes())
+                .put(chain.as_ref());
+        }
+        Ok(w.finish())
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, KvError> {
+        let mut r = Reader::new(bytes);
+        let digest = |r: &mut Reader<'_>| D::from_slice(r.take(D::LEN)?).ok_or(KvError::Corrupt);
+        let control = (
+            ControlPos::from_u64(u64::from_be_bytes(r.array()?)),
+            digest(&mut r)?,
+        );
+        let n = r.len32()?;
+        let mut logs = Vec::new();
+        for _ in 0..n {
+            let p = PartitionId::from_bytes(r.array()?);
+            let v = Version::from_u64(u64::from_be_bytes(r.array()?));
+            logs.push((p, v, digest(&mut r)?));
+        }
+        r.finish()?;
+        Ok(Self { control, logs })
+    }
 }
 
 /// What recovery found.
@@ -482,14 +515,30 @@ where
 
     // ----- persistence -----
 
+    /// Stores what this client has seen of the logs, to refuse an older one
+    /// when it next opens them.
+    pub(crate) async fn save_checkpoint(&mut self) -> Result<(), KvError> {
+        let cp = self.checkpoint().encode()?;
+        let r = async {
+            self.client.home.put_frame(F_CHECKPOINT, &cp).await?;
+            self.client.home.sync().await
+        }
+        .await;
+        self.poison(r)
+    }
+
     /// Writes the key tree: custody first gets the new root, then the
-    /// wrapped tree is made durable, then older roots are destroyed.
+    /// wrapped tree is made durable, then older roots are destroyed. The
+    /// checkpoint goes first, so keys are never destroyed while an older
+    /// log would still be accepted.
     pub(crate) async fn persist_keys(&mut self) -> Result<(), KvError> {
         self.client
             .keys
             .deposit(&self.client.custody, &mut self.client.entropy)?;
         let snap = self.client.keys.snapshot()?;
+        let cp = self.checkpoint().encode()?;
         let r = async {
+            self.client.home.put_frame(F_CHECKPOINT, &cp).await?;
             self.client.home.put_frame(F_KEYTREE, &snap).await?;
             self.client.home.sync().await
         }
@@ -1479,7 +1528,9 @@ where
     // ----- recovery -----
 
     /// Opens a domain from storage: re-verifies every frame, page,
-    /// signature, and chain, and checks the result against `checkpoint`.
+    /// signature, and chain, and checks the result against the checkpoint
+    /// the client stored, and against `checkpoint` if the caller has a newer
+    /// one.
     pub async fn open(
         mirrors: Mirrors<B>,
         page_size: PageSize,
@@ -1538,8 +1589,13 @@ where
         // The checkpoint is checked before anything is written: a recovery
         // that falls short of it must not void the frames it could not
         // read, which may be acknowledged commits.
+        if let Some(f) = kept.frames.iter().rfind(|f| f.kind == F_CHECKPOINT) {
+            e.client
+                .log
+                .check_checkpoint(&Checkpoint::decode(&f.payload)?)?;
+        }
         if let Some(cp) = checkpoint {
-            e.check_checkpoint(cp)?;
+            e.client.log.check_checkpoint(cp)?;
         }
         e.check_keys()?;
         e.node.finish_recovery(first, scan.max_id).await?;
@@ -1557,10 +1613,6 @@ where
         }
         e.clean_keys().await?;
         Ok((e, Recovery { discarded, stopped }))
-    }
-
-    fn check_checkpoint(&self, cp: &Checkpoint<S::Digest>) -> Result<(), KvError> {
-        self.client.log.check_checkpoint(cp)
     }
 }
 

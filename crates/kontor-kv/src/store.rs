@@ -36,6 +36,8 @@ pub(crate) const F_TOMBSTONE: u8 = 7;
 /// discarded. A scan skips them, so ids after a discarded range stay
 /// usable.
 pub(crate) const F_VOID: u8 = 8;
+/// Frame kind of a client's checkpoint, on its own mirrors.
+pub(crate) const F_CHECKPOINT: u8 = 9;
 
 /// A frame read back during recovery.
 pub(crate) struct Frame {
