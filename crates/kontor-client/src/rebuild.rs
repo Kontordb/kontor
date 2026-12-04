@@ -7,7 +7,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-use kontor_caps::{BlockStore, Entropy, WallClock};
+use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::{Blind, BlindingKey, CipherSuite, DigestBytes, EntryKey, StructureKey};
 use kontor_page::entry::{Ciphertext, Op as RecOp, Origin, SubjectRef, seal_merged};
 use kontor_page::log::{BlindId, TxKind};
@@ -15,13 +15,13 @@ use kontor_page::manifest::{AcceptedRoot, RebuildManifest, RebuildSignature, Ver
 use kontor_page::tree::{LeafValue, RecordAddr};
 use kontor_types::{Epoch, PageNo, PartitionId, Version};
 
-use crate::engine::{Client, Engine, Row, Signer, TxView, Value};
+use crate::client::{Client, Local, Row, Signer, TxView, Value};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
 use crate::replay::RecordContent;
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
 use kontor_log::KvError;
-use kontor_log::log::Rebuilt;
+use kontor_log::log::{NodeApi, Rebuilt};
 use kontor_log::state::{LogState, ShredStatus};
 
 /// The keys a rebuild seals under.
@@ -90,23 +90,23 @@ fn subject_of(
     }
 }
 
-impl<S, B, W, E> Engine<S, B, W, E>
+impl<S, N, B, E> Client<S, N, B, E>
 where
     S: CipherSuite,
+    N: NodeApi<S>,
     B: BlockStore,
-    W: WallClock,
     E: Entropy,
 {
     /// Rebuilds the partition's tree from the latest accepted tree through
     /// the log head, as `rebuilder`. The result is accepted only with a
-    /// matching rebuild by another member ([`Engine::accept`]).
+    /// matching rebuild by another member ([`Client::accept`]).
     pub async fn rebuild(
         &mut self,
         p: PartitionId,
         rebuilder: &Signer<S>,
     ) -> Result<Rebuilt<S>, KvError> {
         self.live()?;
-        self.client.log.control.rebuilder(&rebuilder.id())?;
+        self.local.log.control.rebuilder(&rebuilder.id())?;
         let part = self.part(&p)?;
         let head = part.head();
         let chain = part.chain_at(head);
@@ -157,12 +157,12 @@ where
 
     async fn open_base(&mut self, p: PartitionId, base: Option<usize>) -> Result<Tree<S>, KvError> {
         let node = &mut self.node;
-        let Client {
+        let Local {
             keys,
             opened,
             log: LogState { parts, .. },
             ..
-        } = &mut self.client;
+        } = &mut self.local;
         let mut src = Pages { node, opened };
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         match base {
@@ -176,7 +176,7 @@ where
 
     async fn leaf_of(&mut self, tree: &mut Tree<S>, key: &[u8]) -> Result<Option<PageNo>, KvError> {
         let node = &mut self.node;
-        let Client { keys, opened, .. } = &mut self.client;
+        let Local { keys, opened, .. } = &mut self.local;
         let mut src = Pages { node, opened };
         tree.leaf_for(&mut src, &Keys::new(keys), key).await
     }
@@ -200,7 +200,7 @@ where
                 return Ok(Verdict::Mismatch);
             };
             if let Some(sub) = subject
-                && self.client.subjects(p).retired_before(*sub, tx.position)
+                && self.local.subjects(p).retired_before(*sub, tx.position)
             {
                 return Ok(Verdict::Mismatch);
             }
@@ -210,7 +210,7 @@ where
                 _ => keys_list.push(record.key.clone()),
             }
         }
-        let b = Keys::new(&self.client.keys)
+        let b = Keys::new(&self.local.keys)
             .blinding(p)
             .ok_or(KvError::KeyCustody)?;
         if s.kind == TxKind::Shred {
@@ -235,7 +235,7 @@ where
         let mut base_leaves = BTreeSet::new();
         for k in &keys_list {
             if let Some(l) = self.leaf_of(tree, k).await? {
-                let b = Keys::new(&self.client.keys)
+                let b = Keys::new(&self.local.keys)
                     .blinding(p)
                     .ok_or(KvError::KeyCustody)?;
                 base_leaves.insert(leaf_id(b, l));
@@ -267,7 +267,7 @@ where
     ) -> Result<Verdict, KvError> {
         let part = self.part(&p)?;
         let cached = self
-            .client
+            .local
             .caches
             .get(&p)
             .and_then(|c| c.verdicts.get(&tx.position).copied());
@@ -277,7 +277,7 @@ where
         let base = part.accepted.iter().rposition(|a| a.manifest().end <= at);
         let mut tree = self.open_base(p, base).await?;
         let d = self.compute_verdict(p, &mut tree, tx).await?;
-        self.client.cache(p).verdicts.insert(tx.position, d);
+        self.local.cache(p).verdicts.insert(tx.position, d);
         Ok(d)
     }
 
@@ -288,7 +288,7 @@ where
         tree: &mut Tree<S>,
     ) -> Result<BTreeMap<Vec<u8>, Option<SubjectRef>>, KvError> {
         let node = &mut self.node;
-        let Client { keys, opened, .. } = &mut self.client;
+        let Local { keys, opened, .. } = &mut self.local;
         let mut src = Pages { node, opened };
         let k = Keys::new(keys);
         let mut out = BTreeMap::new();
@@ -318,7 +318,7 @@ where
     ) -> Result<i64, KvError> {
         let entry = {
             let node = &mut self.node;
-            let Client { keys, opened, .. } = &mut self.client;
+            let Local { keys, opened, .. } = &mut self.local;
             let mut src = Pages { node, opened };
             tree.get(&mut src, &Keys::new(keys), key).await?
         };
@@ -350,7 +350,7 @@ where
         end: Version,
         total: i64,
     ) -> Result<Ciphertext, KvError> {
-        let k = Keys::new(&self.client.keys);
+        let k = Keys::new(&self.local.keys);
         let n: KeyRef<'_, EntryKey<S>> = match src {
             KeySrc::Current => k.entry(p, e).ok_or(KvError::KeyCustody)?,
             KeySrc::Fresh(f) => KeyRef::Held(
@@ -489,7 +489,7 @@ where
                         0
                     };
                     let total = base.wrapping_add(sum);
-                    let b = Keys::new(&self.client.keys)
+                    let b = Keys::new(&self.local.keys)
                         .blinding(p)
                         .ok_or(KvError::KeyCustody)?;
                     let row_id = b.blind(Blind::Row, &key);
@@ -510,7 +510,7 @@ where
             self.leaf_of(&mut tree, k).await?;
         }
         let folded = {
-            let keys = Keys::new(&self.client.keys);
+            let keys = Keys::new(&self.local.keys);
             let blinding = keys.blinding(p).ok_or(KvError::KeyCustody)?;
             let skey: KeyRef<'_, StructureKey<S>> = match &plan.src {
                 KeySrc::Current => keys.structure(p, epoch).ok_or(KvError::KeyCustody)?,
@@ -555,7 +555,7 @@ where
             &manifest,
             rebuilder.id(),
             rebuilder.key(),
-            &mut self.client.entropy,
+            &mut self.local.entropy,
         )?;
         Ok(Rebuilt {
             manifest,
@@ -572,6 +572,7 @@ where
         a: Rebuilt<S>,
         b: Rebuilt<S>,
     ) -> Result<(), KvError> {
+        self.live()?;
         let accepted = Box::pin(self.node.accept(p, a, b)).await?;
         self.follow(accepted)?;
         Box::pin(self.save_checkpoint()).await
@@ -588,12 +589,12 @@ where
     ) -> Result<crate::Ack<S::Digest>, KvError> {
         self.live()?;
         let tag = self.subject_tag(p, subject)?;
-        let generation = self.client.subjects(p).generation(&tag);
+        let generation = self.local.subjects(p).generation(&tag);
         let part = self.part(&p)?;
         let target = SubjectRef { tag, generation };
         let location = part.location;
         let head = part.head();
-        let b = Keys::new(&self.client.keys)
+        let b = Keys::new(&self.local.keys)
             .blinding(p)
             .ok_or(KvError::KeyCustody)?;
         let write_set = alloc::vec![tombstone_id(b, target)];
@@ -637,8 +638,8 @@ where
         p: PartitionId,
     ) -> Result<usize, KvError> {
         self.live()?;
-        let subjects = self.client.subjects.get(&p);
-        let part = self.client.log.part(&p)?;
+        let subjects = self.local.subjects.get(&p);
+        let part = self.local.log.part(&p)?;
         let accepted_end = part
             .accepted
             .last()
@@ -651,7 +652,7 @@ where
                 part.progress
                     .iter()
                     .filter(|(id, _)| {
-                        self.client
+                        self.local
                             .log
                             .control
                             .principal(id)
@@ -666,21 +667,21 @@ where
             .collect();
         for (position, t) in &ready {
             let label = LeafLabel::Subject(p, t.tag, t.generation);
-            if self.client.keys.get(&label).is_some() {
-                self.client.keys.delete(&label, &mut self.client.entropy)?;
+            if self.local.keys.get(&label).is_some() {
+                self.local.keys.delete(&label, &mut self.local.entropy)?;
                 self.persist_keys().await?;
-                self.client.forget_views(p);
-                self.client.opened.clear();
+                self.local.forget_views(p);
+                self.local.opened.clear();
             }
-            let t = self.log_time();
-            let entry = self.client.log.control.sign(
+            let t = self.node.time().await?;
+            let entry = self.local.log.control.sign(
                 kontor_log::control::Body::ShredComplete {
                     partition: p,
                     position: *position,
                 },
                 t,
                 admin.key(),
-                &mut self.client.entropy,
+                &mut self.local.entropy,
             )?;
             self.append_control(entry).await?;
         }

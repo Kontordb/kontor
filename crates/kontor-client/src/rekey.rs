@@ -15,14 +15,14 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-use kontor_caps::{BlockStore, Entropy, WallClock};
+use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::{CipherSuite, DigestBytes, RekeySecret};
 use kontor_page::entry::Origin;
 use kontor_page::manifest::{LogLink, Recert, SignedRecert, Verdict};
 use kontor_page::txn::repack;
 use kontor_types::{Epoch, PartitionId, Version};
 
-use crate::engine::{Client, Engine, Signer};
+use crate::client::{Client, Local, Signer};
 use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel};
 use crate::rebuild::{KeySrc, Plan};
@@ -31,14 +31,14 @@ use crate::tree::{Pages, Tree, leaf_id};
 use kontor_log::KvError;
 use kontor_log::check::check_pages;
 use kontor_log::codec::Writer;
-use kontor_log::log::REASON_REKEY;
+use kontor_log::log::{NodeApi, REASON_REKEY};
 use kontor_log::state::LogState;
 
-impl<S, B, W, E> Engine<S, B, W, E>
+impl<S, N, B, E> Client<S, N, B, E>
 where
     S: CipherSuite,
+    N: NodeApi<S>,
     B: BlockStore,
-    W: WallClock,
     E: Entropy,
 {
     /// Re-keys a partition. `rekeyer` signs the new log manifests,
@@ -52,7 +52,7 @@ where
         admins: &[&Signer<S>],
     ) -> Result<(), KvError> {
         self.live()?;
-        self.client.log.control.writer(&rekeyer.id())?;
+        self.local.log.control.writer(&rekeyer.id())?;
         let [r1, r2] = rebuilders;
         // Every verdict must be recorded, so the rebuild from scratch can
         // trust them (D-195).
@@ -92,12 +92,12 @@ where
         let base = part.accepted.len().checked_sub(1);
         let old_leaves = {
             let node = &mut self.node;
-            let Client {
+            let Local {
                 keys,
                 opened,
                 log: LogState { parts, .. },
                 ..
-            } = &mut self.client;
+            } = &mut self.local;
             let mut src = Pages { node, opened };
             let part = parts.get(&p).ok_or(KvError::Missing)?;
             let k = Keys::new(keys);
@@ -112,7 +112,7 @@ where
                 .map(|(l, _)| leaf_id(b, l))
                 .collect::<Vec<_>>()
         };
-        let fresh = RekeySecret::<S>::generate(&mut self.client.entropy)?.derive(p, &epochs);
+        let fresh = RekeySecret::<S>::generate(&mut self.local.entropy)?.derive(p, &epochs);
 
         // Re-seal every transaction and chain the new manifests.
         let mut new_views = Vec::new();
@@ -126,10 +126,10 @@ where
             let view = self.view(p, v).await?;
             let (checked, old_link, old_hash, m_epoch, prior) = {
                 let node = &mut self.node;
-                let Client {
+                let Local {
                     log: LogState { parts, control, .. },
                     ..
-                } = &mut self.client;
+                } = &mut self.local;
                 let part = parts.get(&p).ok_or(KvError::Missing)?;
                 let c = part.commit(v).ok_or(KvError::Corrupt)?;
                 old_pages.extend(c.manifest.manifest().pages.iter().copied());
@@ -143,7 +143,7 @@ where
                 )
             };
             let mut cts = Vec::with_capacity(checked.entries.len());
-            let k = Keys::new(&self.client.keys);
+            let k = Keys::new(&self.local.keys);
             for (entry, rec) in checked.entries.iter().zip(&view.records) {
                 let Origin::Log(addr) = *entry.origin() else {
                     return Err(KvError::Corrupt);
@@ -173,7 +173,7 @@ where
                 (rekeyer.id(), rekeyer.key()),
                 prior,
                 &limits,
-                &mut self.client.entropy,
+                &mut self.local.entropy,
             )?;
             let encoded = built.manifest.encode()?;
             let vm = built.manifest.verify(&rekeyer.verifying_key())?;
@@ -228,11 +228,11 @@ where
             signatures: Vec::new(),
         };
         for admin in admins {
-            signed.sign(admin.id(), admin.key(), &mut self.client.entropy)?;
+            signed.sign(admin.id(), admin.key(), &mut self.local.entropy)?;
         }
         signed.verify(
-            &self.client.log.control.admins(),
-            usize::from(self.client.log.control.threshold()),
+            &self.local.log.control.admins(),
+            usize::from(self.local.log.control.threshold()),
         )?;
 
         // Durable: new pages and rewrite frames.
@@ -245,31 +245,33 @@ where
         let pages = rewrites
             .iter()
             .flat_map(|(_, _, pages)| pages.iter().map(|(bytes, _)| bytes))
-            .chain(a.pages.iter().map(|(_, bytes, _)| bytes));
-        self.node.put_rewrites(pages, &frames).await?;
+            .chain(a.pages.iter().map(|(_, bytes, _)| bytes))
+            .map(Vec::as_slice)
+            .collect::<Vec<_>>();
+        self.node.put_rewrites(&pages, &frames).await?;
 
         // Stage the new keys under a fresh root (D-187).
-        self.client.keys.rotate_root(&mut self.client.entropy)?;
-        for l in self.client.keys.labels() {
+        self.local.keys.rotate_root(&mut self.local.entropy)?;
+        for l in self.local.keys.labels() {
             match l {
                 LeafLabel::RekeyedEntry(q, _, m) | LeafLabel::RekeyedStructure(q, _, m)
                     if q == p && m >= n =>
                 {
-                    self.client.keys.delete(&l, &mut self.client.entropy)?;
+                    self.local.keys.delete(&l, &mut self.local.entropy)?;
                 }
                 _ => {}
             }
         }
         for (e, nk, sk) in fresh {
-            self.client.keys.insert(
+            self.local.keys.insert(
                 LeafLabel::RekeyedEntry(p, e, n),
                 LeafKey::Entry(nk),
-                &mut self.client.entropy,
+                &mut self.local.entropy,
             )?;
-            self.client.keys.insert(
+            self.local.keys.insert(
                 LeafLabel::RekeyedStructure(p, e, n),
                 LeafKey::Structure(sk),
-                &mut self.client.entropy,
+                &mut self.local.entropy,
             )?;
         }
         self.persist_keys().await?;
@@ -297,7 +299,7 @@ where
     /// not record a re-key whose old keys are already destroyed. Nothing in
     /// it could be read.
     pub(crate) fn check_keys(&self) -> Result<(), KvError> {
-        let keys = &self.client.keys;
+        let keys = &self.local.keys;
         let lookups = Keys::new(keys);
         for (l, _) in keys.iter() {
             if let LeafLabel::RekeyedEntry(p, e, n) = *l
@@ -315,9 +317,9 @@ where
     /// effect and they protect nothing, or the node is hiding it and they
     /// are the ones that matter; the next re-key replaces them.
     pub(crate) async fn clean_keys(&mut self) -> Result<(), KvError> {
-        let rekeys = |p: &PartitionId| self.client.log.parts.get(p).map_or(0, |x| x.rekeys);
+        let rekeys = |p: &PartitionId| self.local.log.parts.get(p).map_or(0, |x| x.rekeys);
         let mut doomed = Vec::new();
-        for (l, _) in self.client.keys.iter() {
+        for (l, _) in self.local.keys.iter() {
             match l {
                 LeafLabel::RekeyedEntry(p, _, m) | LeafLabel::RekeyedStructure(p, _, m)
                     if *m < rekeys(p) =>
@@ -328,7 +330,7 @@ where
                     let n = rekeys(p);
                     if n > 0
                         && self
-                            .client
+                            .local
                             .keys
                             .get(&LeafLabel::RekeyedEntry(*p, *e, n))
                             .is_some()
@@ -343,7 +345,7 @@ where
             return Ok(());
         }
         for l in &doomed {
-            self.client.keys.delete(l, &mut self.client.entropy)?;
+            self.local.keys.delete(l, &mut self.local.entropy)?;
         }
         self.persist_keys().await
     }

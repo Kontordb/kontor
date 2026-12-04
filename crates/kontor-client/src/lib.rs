@@ -1,0 +1,22 @@
+//! A Kontor client (spec doc 15 §9): the keys of one domain's members, and
+//! everything that needs them. It encrypts and signs transactions, rebuilds
+//! and reads trees, and re-keys, against a storage node it does not trust:
+//! it verifies all it gets, and refuses a log older than it has seen.
+
+#![no_std]
+
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
+
+mod client;
+mod keys;
+pub mod keytree;
+mod lru;
+mod rebuild;
+mod rekey;
+mod replay;
+mod tree;
+
+pub use client::{Ack, Client, Op, Opening, Prepared, Signer, Txn, Value};

@@ -10,12 +10,55 @@ use kontor_page::log::VerifiedStatement;
 use kontor_page::manifest::{
     AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, SignedLogManifest,
 };
-use kontor_types::{AuthorId, PageNo, PartitionId};
+use kontor_page::txn::BuiltTx;
+use kontor_types::{AuthorId, LogTime, PageNo, PartitionId};
 
 use crate::KvError;
+use crate::check::PageSource;
 use crate::codec::Reader;
 use crate::control::Entry as ControlEntry;
 use crate::state::Commit;
+
+/// What a client asks of a storage node (spec doc 15 §9.2). Each entry the
+/// node appends comes back for the client to check and follow.
+pub trait NodeApi<S: CipherSuite>: PageSource<S> {
+    /// Fails if this node can no longer be used.
+    fn live(&self) -> Result<(), KvError>;
+
+    /// Log time now.
+    fn time(&mut self) -> impl Future<Output = Result<LogTime, KvError>>;
+
+    /// Appends a signed control entry.
+    fn append_control(
+        &mut self,
+        entry: ControlEntry<S>,
+    ) -> impl Future<Output = Result<Appended<S>, KvError>>;
+
+    /// Orders a transaction.
+    fn order(&mut self, built: BuiltTx<S>) -> impl Future<Output = Result<Appended<S>, KvError>>;
+
+    /// Accepts a tree two members rebuilt alike (D-116).
+    fn accept(
+        &mut self,
+        p: PartitionId,
+        a: Rebuilt<S>,
+        b: Rebuilt<S>,
+    ) -> impl Future<Output = Result<Appended<S>, KvError>>;
+
+    /// Stores a re-key's new pages and rewrite frames. They take effect only
+    /// with the re-certification that follows.
+    fn put_rewrites(
+        &mut self,
+        pages: &[&[u8]],
+        frames: &[Vec<u8>],
+    ) -> impl Future<Output = Result<(), KvError>>;
+
+    /// Switches a partition to its stored rewrites.
+    fn recertify(&mut self, frame: &[u8]) -> impl Future<Output = Result<Appended<S>, KvError>>;
+
+    /// Reclaims pages nothing refers to any more (D-121).
+    fn reclaim(&mut self, dead: &[S::Digest]) -> impl Future<Output = Result<(), KvError>>;
+}
 
 /// An entry the node appended, live or read back during recovery, for a
 /// client to follow in order.

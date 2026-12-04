@@ -22,6 +22,9 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 [policy.kontor-caps]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
+[policy.kontor-client]
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+
 [policy.kontor-crypto]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 

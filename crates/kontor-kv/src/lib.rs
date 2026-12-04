@@ -17,25 +17,19 @@
 //!   re-certification.
 //! - Crash-only: any storage error poisons the engine, and
 //!   [`Engine::open`] recovers by re-verifying everything on disk (doc 03
-//!   §3). A checkpoint from outside detects rollback (D-125).
+//!   §3). A stored checkpoint detects rollback (D-125).
+//!
+//! The work is done by `kontor-client` and `kontor-node`; this crate runs
+//! them in one process.
 
 #![no_std]
 
 extern crate alloc;
 
-#[cfg(test)]
-extern crate std;
-
 mod engine;
-mod keys;
-pub mod keytree;
-mod lru;
-mod rebuild;
-mod rekey;
-mod replay;
-mod tree;
 
-pub use engine::{Ack, Engine, Mirrors, Op, Prepared, Recovery, Signer, Txn, Value};
+pub use engine::{Engine, Mirrors, Recovery};
+pub use kontor_client::{Ack, Op, Prepared, Signer, Txn, Value, keytree};
 pub use kontor_log::log::Rebuilt;
 pub use kontor_log::state::{Checkpoint, Flag, ShredStatus};
 pub use kontor_log::{KvError, control};

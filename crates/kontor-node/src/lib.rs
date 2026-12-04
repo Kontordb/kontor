@@ -23,10 +23,12 @@ use kontor_log::KvError;
 use kontor_log::check::{PageSource, check_pages, check_tx};
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::Entry as ControlEntry;
-use kontor_log::log::{Acceptance, Appended, CommitFrame, REASON_REKEY, Rebuilt, Rekeyed, trimmed};
+use kontor_log::log::{
+    Acceptance, Appended, CommitFrame, NodeApi, REASON_REKEY, Rebuilt, Rekeyed, trimmed,
+};
 use kontor_log::state::{Commit, LogState};
 use kontor_log::store::{
-    F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Store,
+    F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Scan, Store,
 };
 
 /// Clocks may disagree by this much before it is counted (D-131).
@@ -94,19 +96,15 @@ where
         self.store.repairs()
     }
 
-    /// Fails if a storage error stopped this node.
-    pub fn live(&self) -> Result<(), KvError> {
-        if self.poisoned {
-            Err(KvError::Poisoned)
-        } else {
-            Ok(())
-        }
+    /// Reads every frame back from storage, to replay in order.
+    pub async fn scan(&mut self) -> Result<Scan, KvError> {
+        self.store.scan().await
     }
 
     /// Runs a storage write; any failure poisons the engine (crash-only:
     /// no retry after a failed write or sync without re-verifying, doc 03
     /// §3).
-    pub fn poison<T>(&mut self, r: Result<T, KvError>) -> Result<T, KvError> {
+    fn poison<T>(&mut self, r: Result<T, KvError>) -> Result<T, KvError> {
         if let Err(KvError::Io(_)) = &r {
             self.poisoned = true;
         }
@@ -115,7 +113,7 @@ where
 
     /// Log time now: the median of the readable clocks (the node's own and
     /// any witnesses), never below the last log time (D-131).
-    pub fn log_time(&mut self) -> LogTime {
+    fn log_time(&mut self) -> LogTime {
         let readings: Vec<u64> = self
             .clocks
             .iter()
@@ -140,129 +138,6 @@ where
         }
         .await;
         self.poison(r)
-    }
-
-    /// Orders a built transaction: the checks a storage node makes, then
-    /// the durable append. Returns what it appended, for the client to
-    /// follow.
-    pub async fn order(&mut self, built: BuiltTx<S>) -> Result<Appended<S>, KvError> {
-        self.live()?;
-        let submitter = built.manifest.submitter();
-        let key = self.state.control.writer(&submitter)?;
-        let manifest = built.manifest.verify(key)?;
-        let p = manifest.manifest().location.partition;
-        let pages: Vec<Vec<u8>> = built.pages.into_iter().map(|(b, _)| b).collect();
-        let checked = {
-            let part = self.state.part(&p)?;
-            check_tx(
-                &manifest,
-                pages.clone(),
-                self.store.page_size(),
-                &self.state.control,
-                &part.limits,
-            )?
-        };
-        let position = self.state.part(&p)?.head().next()?;
-        self.state
-            .admit(p, &manifest, &checked.statement, position, true)?;
-        let link = LogLink {
-            position,
-            log_time: self.log_time(),
-            control: self.state.control.next(),
-            manifest: *manifest.hash(),
-            prev: self.state.part(&p)?.chain_at(self.state.part(&p)?.head()),
-        };
-        let mut frame = Writer::new();
-        frame
-            .put(&p.to_bytes())
-            .bytes32(&link.encode())?
-            .bytes32(&manifest.signed().encode()?)?
-            .len16(pages.len())?;
-        for page in &pages {
-            frame.bytes32(trimmed(page))?;
-        }
-        let frame = frame.finish();
-        let embedded: Vec<(S::Digest, usize, usize)> = manifest
-            .manifest()
-            .pages
-            .iter()
-            .copied()
-            .zip(CommitFrame::<S>::decode(&frame)?.pages)
-            .map(|(h, (offset, len))| (h, offset, len))
-            .collect();
-        let r = async {
-            self.store
-                .put_frame_with_pages(F_COMMIT, &frame, &embedded)
-                .await?;
-            self.store.sync().await
-        }
-        .await;
-        self.poison(r)?;
-        let commit = Commit {
-            link,
-            manifest: Rc::new(manifest),
-        };
-        self.state
-            .apply_commit(p, commit.clone(), &checked.statement)?;
-        Ok(Appended::Commit {
-            partition: p,
-            commit,
-            statement: Box::new(checked.statement),
-        })
-    }
-
-    /// Appends a control entry durably, then applies it.
-    pub async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<Appended<S>, KvError> {
-        let bytes = entry.encode()?;
-        self.write_frame(F_CONTROL, &bytes).await?;
-        self.state.apply_control(&entry)?;
-        Ok(Appended::Control(Box::new(entry)))
-    }
-
-    /// Checks two rebuilds of the same range by different members and
-    /// accepts the manifest if they are identical (D-116).
-    /// Returns what it accepted, for the client to follow.
-    pub async fn accept(
-        &mut self,
-        p: PartitionId,
-        a: Rebuilt<S>,
-        b: Rebuilt<S>,
-    ) -> Result<Appended<S>, KvError> {
-        self.live()?;
-        if a.manifest != b.manifest {
-            return Err(KvError::Mismatch);
-        }
-        for ((n, bytes, h), (m, mh)) in a.pages.iter().zip(&a.manifest.pages) {
-            if n != m || h != mh || kontor_page::page::page_hash::<S>(bytes) != *h {
-                return Err(KvError::Corrupt);
-            }
-        }
-        let accepted =
-            self.state
-                .verify_accept(p, a.manifest.clone(), &a.signature, &b.signature)?;
-        let mut w = Writer::new();
-        w.put(&p.to_bytes())
-            .bytes32(&a.manifest.encode()?)?
-            .bytes32(&a.signature.encode())?
-            .bytes32(&b.signature.encode())?;
-        let frame = w.finish();
-        let r = async {
-            for (_, bytes, _) in &a.pages {
-                self.store.put_page(bytes).await?;
-            }
-            self.store.put_frame(F_ACCEPT, &frame).await?;
-            self.store.sync().await
-        }
-        .await;
-        self.poison(r)?;
-        let accepted = Rc::new(accepted);
-        let by = [a.signature.rebuilder, b.signature.rebuilder];
-        self.state.apply_accept(p, Rc::clone(&accepted), by)?;
-        Ok(Appended::Accept(Acceptance {
-            partition: p,
-            root: accepted,
-            by,
-        }))
     }
 
     /// Replays an accept frame; returns what it accepted, and from whom.
@@ -294,30 +169,6 @@ where
             root: acc,
             by,
         }))
-    }
-
-    /// Stores a re-key's new pages and rewrite frames durably. They take
-    /// effect only with the re-certification that follows.
-    pub async fn put_rewrites<'a>(
-        &mut self,
-        pages: impl Iterator<Item = &'a Vec<u8>>,
-        frames: &[Vec<u8>],
-    ) -> Result<(), KvError> {
-        let r = async {
-            for bytes in pages {
-                self.store.put_page(bytes).await?;
-            }
-            for f in frames {
-                self.store.put_frame(F_REWRITE, f).await?;
-            }
-            self.store.sync().await
-        }
-        .await;
-        self.poison(r)?;
-        for f in frames {
-            self.replay_rewrite(f)?;
-        }
-        Ok(())
     }
 
     fn replay_tombstone(&mut self, payload: &[u8]) -> Result<(), KvError> {
@@ -392,22 +243,6 @@ where
             commit,
             statement: Box::new(checked.statement),
         })
-    }
-
-    /// Switches a partition to the keys and pages of its staged rewrites.
-    pub async fn recertify(&mut self, frame: &[u8]) -> Result<Appended<S>, KvError> {
-        self.write_frame(F_RECERT, frame).await?;
-        self.replay_recert(frame).await
-    }
-
-    /// Reclaims pages nothing refers to any more (D-121).
-    pub async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {
-        let mut frame = Vec::new();
-        for h in dead {
-            frame.extend_from_slice(h.as_ref());
-        }
-        self.write_frame(F_TOMBSTONE, &frame).await?;
-        self.replay_tombstone(&frame)
     }
 
     /// Applies a frame read back from storage; returns what a client has to
@@ -595,6 +430,184 @@ where
         };
         self.state.apply_rekey(rekeyed.clone())?;
         Ok(Appended::Rekey(rekeyed))
+    }
+}
+
+impl<S, B, W> NodeApi<S> for Node<S, B, W>
+where
+    S: CipherSuite,
+    B: BlockStore,
+    W: WallClock,
+{
+    fn live(&self) -> Result<(), KvError> {
+        if self.poisoned {
+            Err(KvError::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn time(&mut self) -> Result<LogTime, KvError> {
+        Ok(self.log_time())
+    }
+
+    /// Appends a control entry durably, then applies it.
+    async fn append_control(&mut self, entry: ControlEntry<S>) -> Result<Appended<S>, KvError> {
+        let bytes = entry.encode()?;
+        self.write_frame(F_CONTROL, &bytes).await?;
+        self.state.apply_control(&entry)?;
+        Ok(Appended::Control(Box::new(entry)))
+    }
+
+    /// Orders a built transaction: the checks a storage node makes, then
+    /// the durable append. Returns what it appended, for the client to
+    /// follow.
+    async fn order(&mut self, built: BuiltTx<S>) -> Result<Appended<S>, KvError> {
+        self.live()?;
+        let submitter = built.manifest.submitter();
+        let key = self.state.control.writer(&submitter)?;
+        let manifest = built.manifest.verify(key)?;
+        let p = manifest.manifest().location.partition;
+        let pages: Vec<Vec<u8>> = built.pages.into_iter().map(|(b, _)| b).collect();
+        let checked = {
+            let part = self.state.part(&p)?;
+            check_tx(
+                &manifest,
+                pages.clone(),
+                self.store.page_size(),
+                &self.state.control,
+                &part.limits,
+            )?
+        };
+        let position = self.state.part(&p)?.head().next()?;
+        self.state
+            .admit(p, &manifest, &checked.statement, position, true)?;
+        let link = LogLink {
+            position,
+            log_time: self.log_time(),
+            control: self.state.control.next(),
+            manifest: *manifest.hash(),
+            prev: self.state.part(&p)?.chain_at(self.state.part(&p)?.head()),
+        };
+        let mut frame = Writer::new();
+        frame
+            .put(&p.to_bytes())
+            .bytes32(&link.encode())?
+            .bytes32(&manifest.signed().encode()?)?
+            .len16(pages.len())?;
+        for page in &pages {
+            frame.bytes32(trimmed(page))?;
+        }
+        let frame = frame.finish();
+        let embedded: Vec<(S::Digest, usize, usize)> = manifest
+            .manifest()
+            .pages
+            .iter()
+            .copied()
+            .zip(CommitFrame::<S>::decode(&frame)?.pages)
+            .map(|(h, (offset, len))| (h, offset, len))
+            .collect();
+        let r = async {
+            self.store
+                .put_frame_with_pages(F_COMMIT, &frame, &embedded)
+                .await?;
+            self.store.sync().await
+        }
+        .await;
+        self.poison(r)?;
+        let commit = Commit {
+            link,
+            manifest: Rc::new(manifest),
+        };
+        self.state
+            .apply_commit(p, commit.clone(), &checked.statement)?;
+        Ok(Appended::Commit {
+            partition: p,
+            commit,
+            statement: Box::new(checked.statement),
+        })
+    }
+
+    /// Checks two rebuilds of the same range by different members and
+    /// accepts the manifest if they are identical (D-116).
+    /// Returns what it accepted, for the client to follow.
+    async fn accept(
+        &mut self,
+        p: PartitionId,
+        a: Rebuilt<S>,
+        b: Rebuilt<S>,
+    ) -> Result<Appended<S>, KvError> {
+        self.live()?;
+        if a.manifest != b.manifest {
+            return Err(KvError::Mismatch);
+        }
+        for ((n, bytes, h), (m, mh)) in a.pages.iter().zip(&a.manifest.pages) {
+            if n != m || h != mh || kontor_page::page::page_hash::<S>(bytes) != *h {
+                return Err(KvError::Corrupt);
+            }
+        }
+        let accepted =
+            self.state
+                .verify_accept(p, a.manifest.clone(), &a.signature, &b.signature)?;
+        let mut w = Writer::new();
+        w.put(&p.to_bytes())
+            .bytes32(&a.manifest.encode()?)?
+            .bytes32(&a.signature.encode())?
+            .bytes32(&b.signature.encode())?;
+        let frame = w.finish();
+        let r = async {
+            for (_, bytes, _) in &a.pages {
+                self.store.put_page(bytes).await?;
+            }
+            self.store.put_frame(F_ACCEPT, &frame).await?;
+            self.store.sync().await
+        }
+        .await;
+        self.poison(r)?;
+        let accepted = Rc::new(accepted);
+        let by = [a.signature.rebuilder, b.signature.rebuilder];
+        self.state.apply_accept(p, Rc::clone(&accepted), by)?;
+        Ok(Appended::Accept(Acceptance {
+            partition: p,
+            root: accepted,
+            by,
+        }))
+    }
+
+    /// Stores a re-key's new pages and rewrite frames durably. They take
+    /// effect only with the re-certification that follows.
+    async fn put_rewrites(&mut self, pages: &[&[u8]], frames: &[Vec<u8>]) -> Result<(), KvError> {
+        let r = async {
+            for bytes in pages {
+                self.store.put_page(bytes).await?;
+            }
+            for f in frames {
+                self.store.put_frame(F_REWRITE, f).await?;
+            }
+            self.store.sync().await
+        }
+        .await;
+        self.poison(r)?;
+        for f in frames {
+            self.replay_rewrite(f)?;
+        }
+        Ok(())
+    }
+
+    /// Switches a partition to the keys and pages of its staged rewrites.
+    async fn recertify(&mut self, frame: &[u8]) -> Result<Appended<S>, KvError> {
+        self.write_frame(F_RECERT, frame).await?;
+        self.replay_recert(frame).await
+    }
+
+    /// Reclaims pages nothing refers to any more (D-121).
+    async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {
+        let mut frame = Vec::new();
+        for h in dead {
+            frame.extend_from_slice(h.as_ref());
+        }
+        self.write_frame(F_TOMBSTONE, &frame).await?;
+        self.replay_tombstone(&frame)
     }
 }
 
