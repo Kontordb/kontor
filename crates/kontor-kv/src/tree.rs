@@ -24,8 +24,8 @@ use kontor_page::tree::{ChildRef, LeafEntry, LeafValue, NODE_HEADER_LEN, Node, c
 use kontor_types::{Epoch, PageNo, Version};
 
 use crate::KvError;
+use crate::check::PageSource;
 use crate::keys::Keys;
-use crate::node::PageSource;
 
 /// A tree being read: the pages opened so far, from one accepted root.
 pub struct Tree<S: CipherSuite> {

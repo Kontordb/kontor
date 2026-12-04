@@ -13,34 +13,16 @@ use kontor_page::entry::{Ciphertext, Op as RecOp, Origin, SubjectRef, seal_merge
 use kontor_page::log::{BlindId, TxKind};
 use kontor_page::manifest::{AcceptedRoot, RebuildManifest, RebuildSignature, Verdict};
 use kontor_page::tree::{LeafValue, RecordAddr};
-use kontor_types::{AuthorId, Epoch, PageNo, PartitionId, Version};
+use kontor_types::{Epoch, PageNo, PartitionId, Version};
 
 use crate::KvError;
-use crate::engine::{Client, Engine, Row, ShredStatus, Signer, TxView, Value};
+use crate::engine::{Client, Engine, Row, Signer, TxView, Value};
 use crate::keys::{KeyRef, Keys};
 use crate::keytree::LeafLabel;
+use crate::log::Rebuilt;
 use crate::replay::RecordContent;
-use crate::state::LogState;
+use crate::state::{LogState, ShredStatus};
 use crate::tree::{Change, FoldCtx, Pages, Tree, fold, leaf_id};
-
-/// One rebuilder's result: a signed rebuild manifest and its pages.
-pub struct Rebuilt<S: CipherSuite> {
-    pub(crate) manifest: RebuildManifest<S::Digest>,
-    pub(crate) signature: RebuildSignature<S>,
-    pub(crate) pages: Vec<(PageNo, Vec<u8>, S::Digest)>,
-}
-
-impl<S: CipherSuite> Rebuilt<S> {
-    /// The manifest.
-    pub const fn manifest(&self) -> &RebuildManifest<S::Digest> {
-        &self.manifest
-    }
-
-    /// Who rebuilt it.
-    pub const fn rebuilder(&self) -> AuthorId {
-        self.signature.rebuilder
-    }
-}
 
 /// The keys a rebuild seals under.
 pub(crate) enum KeySrc<'a, S: CipherSuite> {

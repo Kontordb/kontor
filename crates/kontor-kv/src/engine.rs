@@ -7,29 +7,27 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, Entropy, WallClock};
-use kontor_crypto::{Blind, BlindingKey, CipherSuite, DigestBytes, EpochKey, sig};
-use kontor_page::entry::{Content, Limits, Op as RecOp, Origin, Record, SubjectRef};
-use kontor_page::header::Location;
+use kontor_crypto::{Blind, BlindingKey, CipherSuite, EpochKey, sig};
+use kontor_page::entry::{Content, Op as RecOp, Origin, Record, SubjectRef};
 use kontor_page::log::{BlindId, SignedStatement, StatementRecords, TxKind, VerifiedStatement};
-use kontor_page::manifest::{
-    AcceptedRoot, LogLink, SignedLogManifest, Verdict, VerifiedLogManifest,
-};
+use kontor_page::manifest::Verdict;
 use kontor_page::txn::{
     BuiltTx, Committed, RecordSpec, TxMeta, assemble, commit_and_sign, commit_own,
 };
 use kontor_types::{
-    AuthorId, ControlPos, DomainId, Epoch, KeyspaceId, LogTime, PageSize, PartitionId, Seq, Version,
+    AuthorId, DomainId, Epoch, KeyspaceId, LogTime, PageSize, PartitionId, Seq, Version,
 };
 
 use crate::KvError;
-use crate::codec::{Reader, Writer};
+use crate::check::PageSource as _;
+use crate::codec::Reader;
 use crate::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
 use crate::keys::Keys;
 use crate::keytree::{Custody, KeyTree, LeafKey, LeafLabel};
-use crate::node::{Appended, Node, PageSource as _};
+use crate::log::Appended;
+use crate::node::Node;
 use crate::replay::{RecordContent, TxRecord, open_entries};
-use crate::resolver::Resolver;
-use crate::state::LogState;
+use crate::state::{Checkpoint, Flag, LogState, Part};
 use crate::store::{F_CHECKPOINT, F_KEYTREE, Store};
 use crate::tree::{Pages, Tree, leaf_id};
 
@@ -125,49 +123,6 @@ pub struct Ack<D> {
     pub chain: D,
 }
 
-/// What a client remembers to detect rollback (D-125): control and
-/// partition log heads it has seen.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Checkpoint<D> {
-    /// Control-log entries seen and the chain hash after the last.
-    pub control: (ControlPos, D),
-    /// Each partition's log position and chain hash.
-    pub logs: Vec<(PartitionId, Version, D)>,
-}
-
-impl<D: DigestBytes> Checkpoint<D> {
-    fn encode(&self) -> Result<Vec<u8>, KvError> {
-        let mut w = Writer::new();
-        w.put(&self.control.0.to_u64().to_be_bytes())
-            .put(self.control.1.as_ref())
-            .len32(self.logs.len())?;
-        for (p, v, chain) in &self.logs {
-            w.put(&p.to_bytes())
-                .put(&v.to_u64().to_be_bytes())
-                .put(chain.as_ref());
-        }
-        Ok(w.finish())
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, KvError> {
-        let mut r = Reader::new(bytes);
-        let digest = |r: &mut Reader<'_>| D::from_slice(r.take(D::LEN)?).ok_or(KvError::Corrupt);
-        let control = (
-            ControlPos::from_u64(u64::from_be_bytes(r.array()?)),
-            digest(&mut r)?,
-        );
-        let n = r.len32()?;
-        let mut logs = Vec::new();
-        for _ in 0..n {
-            let p = PartitionId::from_bytes(r.array()?);
-            let v = Version::from_u64(u64::from_be_bytes(r.array()?));
-            logs.push((p, v, digest(&mut r)?));
-        }
-        r.finish()?;
-        Ok(Self { control, logs })
-    }
-}
-
 /// What recovery found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Recovery {
@@ -175,26 +130,6 @@ pub struct Recovery {
     pub discarded: usize,
     /// Why replay stopped early, if it did.
     pub stopped: Option<KvError>,
-}
-
-/// A shred's deletion-epoch status (D-118, D-182).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ShredStatus {
-    /// Rows are unreadable to honest readers once rebuilt; the secret
-    /// still exists.
-    Pending,
-    /// The subject generation's secret is destroyed.
-    Complete,
-}
-
-/// A transaction applied as a no-op because its write set did not match
-/// its records (D-185), attributed to its author.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Flag {
-    /// Where.
-    pub position: Version,
-    /// Who.
-    pub author: AuthorId,
 }
 
 /// A signed transaction not yet submitted: kept by an offline author and
@@ -255,97 +190,11 @@ impl Txn {
     }
 }
 
-/// One committed transaction.
-pub(crate) struct Commit<S: CipherSuite> {
-    pub(crate) link: LogLink<S::Digest>,
-    /// Shared between the node's and the client's log state while both run
-    /// in one process: it holds a signature of several KiB.
-    pub(crate) manifest: Rc<VerifiedLogManifest<S>>,
-}
-
-impl<S: CipherSuite> Clone for Commit<S> {
-    fn clone(&self) -> Self {
-        Self {
-            link: self.link,
-            manifest: Rc::clone(&self.manifest),
-        }
-    }
-}
-
 /// A committed transaction as a member reads it.
 pub(crate) struct TxView<S: CipherSuite> {
     pub(crate) position: Version,
     pub(crate) statement: VerifiedStatement<S>,
     pub(crate) records: Vec<TxRecord>,
-}
-
-pub(crate) struct ShredRec {
-    pub(crate) position: Version,
-    pub(crate) status: ShredStatus,
-}
-
-/// One partition's state.
-pub(crate) struct Part<S: CipherSuite> {
-    pub(crate) location: Location,
-    pub(crate) limits: Limits,
-    pub(crate) mode: Mode,
-    pub(crate) commits: Vec<Commit<S>>,
-    pub(crate) by_tx: BTreeMap<(AuthorId, Seq), Version>,
-    pub(crate) resolver: Resolver,
-    pub(crate) accepted: Vec<Rc<AcceptedRoot<S>>>,
-    pub(crate) shreds: Vec<ShredRec>,
-    pub(crate) progress: BTreeMap<AuthorId, Version>,
-    pub(crate) flags: Vec<Flag>,
-    /// Re-keys applied (doc 14 §7).
-    pub(crate) rekeys: u32,
-    /// The chain hash at each position before each re-key, which rewrote
-    /// the chain: a checkpoint from before one still names them.
-    pub(crate) former: Vec<Vec<S::Digest>>,
-}
-
-impl<S: CipherSuite> Part<S> {
-    pub(crate) fn head(&self) -> Version {
-        Version::from_u64(u64::try_from(self.commits.len()).unwrap_or(u64::MAX))
-    }
-
-    pub(crate) fn chain_at(&self, v: Version) -> S::Digest {
-        self.commit(v)
-            .map_or(S::Digest::ZERO, |c| c.link.chain::<S>())
-    }
-
-    pub(crate) fn commit(&self, v: Version) -> Option<&Commit<S>> {
-        let i = usize::try_from(v.to_u64()).ok()?.checked_sub(1)?;
-        self.commits.get(i)
-    }
-
-    pub(crate) fn epoch_at(&self, v: Version) -> Epoch {
-        self.commit(v)
-            .map_or(Epoch::ZERO, |c| c.manifest.manifest().epoch)
-    }
-
-    /// The latest accepted tree ending at or before `v`.
-    pub(crate) fn accepted_at(&self, v: Version) -> Option<&AcceptedRoot<S>> {
-        self.accepted
-            .iter()
-            .rev()
-            .map(Rc::as_ref)
-            .find(|a| a.manifest().end <= v)
-    }
-
-    /// The recorded verdict on position `v`, from the accepted rebuild
-    /// covering it (D-195).
-    pub(crate) fn recorded(&self, v: Version) -> Option<Verdict> {
-        self.accepted
-            .iter()
-            .find(|a| a.manifest().start < v && v <= a.manifest().end)
-            .and_then(|a| {
-                a.manifest()
-                    .verdicts
-                    .iter()
-                    .find(|(p, _)| *p == v)
-                    .map(|(_, d)| *d)
-            })
-    }
 }
 
 /// The devices an engine stores on. Each list is a set of mirrors: every
@@ -1305,7 +1154,7 @@ where
         let part = parts.get(&p).ok_or(KvError::Missing)?;
         let commit = part.commit(position).ok_or(KvError::Missing)?;
         let checked =
-            crate::replay::check_pages(node, &commit.manifest, control, &part.limits).await?;
+            crate::check::check_pages(node, &commit.manifest, control, &part.limits).await?;
         let (statement, records) = open_entries(checked, p, &Keys::new(keys))?;
         let view = Rc::new(TxView {
             position,
@@ -1674,57 +1523,5 @@ pub(crate) fn apply_tx<S: CipherSuite>(
             }
             _ => {}
         }
-    }
-}
-
-/// A page with its trailing zero bytes dropped: how a commit frame embeds
-/// its log pages, whose bodies end in zero padding (P-39). Reading pads
-/// them back to the page size, and the page hash is checked as usual.
-pub(crate) fn trimmed(page: &[u8]) -> &[u8] {
-    let n = page
-        .iter()
-        .rposition(|b| *b != 0)
-        .map_or(0, |i| i.saturating_add(1));
-    page.get(..n).unwrap_or(page)
-}
-
-/// A commit frame's payload: partition, log link, signed log manifest,
-/// then the transaction's log pages, trimmed (ENGINE.md).
-pub(crate) struct CommitFrame<S: CipherSuite> {
-    pub(crate) partition: PartitionId,
-    pub(crate) link: LogLink<S::Digest>,
-    pub(crate) signed: SignedLogManifest<S>,
-    /// Each embedded page's offset and length in the payload, in page
-    /// order. Empty: the pages are stored on their own.
-    pub(crate) pages: Vec<(usize, usize)>,
-}
-
-impl<S: CipherSuite> CommitFrame<S> {
-    pub(crate) fn decode(payload: &[u8]) -> Result<Self, KvError> {
-        let mut r = Reader::new(payload);
-        let partition = PartitionId::from_bytes(r.array()?);
-        let link = LogLink::decode(r.bytes32()?)?;
-        let signed = SignedLogManifest::<S>::decode(r.bytes32()?)?;
-        let n = r.u16()?;
-        let mut pages = Vec::with_capacity(usize::from(n));
-        for _ in 0..n {
-            let len = r.len32()?;
-            let offset = payload
-                .len()
-                .checked_sub(r.remaining())
-                .ok_or(KvError::Corrupt)?;
-            r.take(len)?;
-            pages.push((offset, len));
-        }
-        r.finish()?;
-        if !pages.is_empty() && pages.len() != signed.manifest().pages.len() {
-            return Err(KvError::Corrupt);
-        }
-        Ok(Self {
-            partition,
-            link,
-            signed,
-            pages,
-        })
     }
 }

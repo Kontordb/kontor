@@ -9,24 +9,18 @@ use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, WallClock};
 use kontor_crypto::{CipherSuite, DigestBytes};
-use kontor_page::entry::Limits;
-use kontor_page::log::VerifiedStatement;
 use kontor_page::manifest::{
     AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, SignedLogManifest, SignedRecert,
-    VerifiedLogManifest,
 };
-use kontor_page::page::RawPage;
 use kontor_page::txn::BuiltTx;
-use kontor_types::{AuthorId, LogTime, PageIndex, PageSize, PartitionId, Version};
+use kontor_types::{LogTime, PageSize, PartitionId, Version};
 
 use crate::KvError;
+use crate::check::{PageSource, check_pages, check_tx};
 use crate::codec::{Reader, Writer};
-use crate::control::{Control, Entry as ControlEntry};
-use crate::engine::{Commit, CommitFrame, trimmed};
-use crate::rebuild::Rebuilt;
-use crate::rekey::REASON_REKEY;
-use crate::replay::{Checked, check_pages};
-use crate::state::LogState;
+use crate::control::Entry as ControlEntry;
+use crate::log::{Acceptance, Appended, CommitFrame, REASON_REKEY, Rebuilt, Rekeyed, trimmed};
+use crate::state::{Commit, LogState};
 use crate::store::{
     F_ACCEPT, F_COMMIT, F_CONTROL, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Store,
 };
@@ -37,58 +31,6 @@ const CLOCK_BOUND_MS: u64 = 5_000;
 /// A rewritten transaction: partition, position, new link, new manifest.
 type Rewrite<D> = (PartitionId, Version, LogLink<D>, Vec<u8>);
 
-/// An entry the node appended, live or read back during recovery, for a
-/// client to follow in order.
-pub(crate) enum Appended<S: CipherSuite> {
-    Control(Box<ControlEntry<S>>),
-    Commit {
-        partition: PartitionId,
-        commit: Commit<S>,
-        statement: Box<VerifiedStatement<S>>,
-    },
-    Accept(Acceptance<S>),
-    Rekey(Rekeyed<S>),
-}
-
-/// A re-keyed partition: its log and tree under new keys (doc 14 §7).
-pub(crate) struct Rekeyed<S: CipherSuite> {
-    pub(crate) partition: PartitionId,
-    pub(crate) commits: Vec<Commit<S>>,
-    pub(crate) root: Rc<AcceptedRoot<S>>,
-    pub(crate) by: [AuthorId; 2],
-}
-
-impl<S: CipherSuite> Clone for Rekeyed<S> {
-    fn clone(&self) -> Self {
-        Self {
-            partition: self.partition,
-            commits: self.commits.clone(),
-            root: Rc::clone(&self.root),
-            by: self.by,
-        }
-    }
-}
-
-/// Where pages come from, by hash. The caller verifies what it gets: a
-/// storage node is not trusted to return the right bytes.
-pub(crate) trait PageSource<S: CipherSuite> {
-    /// The bytes of the page with hash `h`.
-    async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError>;
-
-    /// The size of every page.
-    fn page_size(&self) -> PageSize;
-}
-
-impl<S: CipherSuite, B: BlockStore> PageSource<S> for Store<S, B> {
-    async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
-        self.get_page(h).await
-    }
-
-    fn page_size(&self) -> PageSize {
-        Self::page_size(self)
-    }
-}
-
 impl<S: CipherSuite, B: BlockStore, W> PageSource<S> for Node<S, B, W> {
     async fn page(&mut self, h: &S::Digest) -> Result<Vec<u8>, KvError> {
         self.store.get_page(h).await
@@ -97,13 +39,6 @@ impl<S: CipherSuite, B: BlockStore, W> PageSource<S> for Node<S, B, W> {
     fn page_size(&self) -> PageSize {
         self.store.page_size()
     }
-}
-
-/// A rebuild the node accepted, and the two members who made it.
-pub(crate) struct Acceptance<S: CipherSuite> {
-    pub(crate) partition: PartitionId,
-    pub(crate) root: Rc<AcceptedRoot<S>>,
-    pub(crate) by: [AuthorId; 2],
 }
 
 /// The storage node: the mirrors, the state of the logs on them, and log
@@ -647,28 +582,4 @@ where
 fn median(mut v: Vec<u64>) -> Option<u64> {
     v.sort_unstable();
     v.get(v.len().checked_div(2)?).copied()
-}
-
-/// Checks a transaction from its page bytes, without storage or keys:
-/// what a storage node does before ordering.
-pub(crate) fn check_tx<S: CipherSuite>(
-    manifest: &VerifiedLogManifest<S>,
-    pages: Vec<Vec<u8>>,
-    page_size: PageSize,
-    control: &Control<S>,
-    limits: &Limits,
-) -> Result<Checked<S>, KvError> {
-    let mut verified = Vec::with_capacity(pages.len());
-    for (i, bytes) in pages.into_iter().enumerate() {
-        let index = PageIndex::from_u32(u32::try_from(i).map_err(|_| KvError::TooLarge)?);
-        verified.push(RawPage::new(bytes, page_size)?.verify_log(manifest, index)?);
-    }
-    let tx = kontor_page::page::read_transaction(manifest, &verified, limits)?;
-    let author = tx.envelope.statement().author;
-    let key = &control.principal(&author).ok_or(KvError::Unauthorized)?.key;
-    let statement = tx.envelope.verify_with(key, manifest)?;
-    Ok(Checked {
-        statement,
-        entries: tx.entries,
-    })
 }

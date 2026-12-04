@@ -23,17 +23,16 @@ use kontor_page::txn::repack;
 use kontor_types::{Epoch, PartitionId, Version};
 
 use crate::KvError;
+use crate::check::check_pages;
 use crate::codec::Writer;
 use crate::engine::{Client, Engine, Signer};
 use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel};
+use crate::log::REASON_REKEY;
 use crate::rebuild::{KeySrc, Plan};
-use crate::replay::{RecordContent, check_pages};
+use crate::replay::RecordContent;
 use crate::state::LogState;
 use crate::tree::{Pages, Tree, leaf_id};
-
-/// Re-certification reason: re-key.
-pub(crate) const REASON_REKEY: u8 = 1;
 
 impl<S, B, W, E> Engine<S, B, W, E>
 where

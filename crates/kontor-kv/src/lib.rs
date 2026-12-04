@@ -26,11 +26,13 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod check;
 mod codec;
 pub mod control;
 mod engine;
 mod keys;
 pub mod keytree;
+mod log;
 mod lru;
 mod node;
 mod rebuild;
@@ -47,10 +49,9 @@ use kontor_caps::IoError;
 use kontor_crypto::CryptoError;
 use kontor_page::FormatError;
 
-pub use engine::{
-    Ack, Checkpoint, Engine, Flag, Mirrors, Op, Prepared, Recovery, ShredStatus, Signer, Txn, Value,
-};
-pub use rebuild::Rebuilt;
+pub use engine::{Ack, Engine, Mirrors, Op, Prepared, Recovery, Signer, Txn, Value};
+pub use log::Rebuilt;
+pub use state::{Checkpoint, Flag, ShredStatus};
 
 /// Why an engine operation failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
