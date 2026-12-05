@@ -25,8 +25,9 @@ pub struct Kept<S: CipherSuite, T, B> {
     answers: BTreeMap<u64, u64>,
     /// The log position after them.
     end: u64,
-    /// The newest answer, until the client asks for what follows it. By then
-    /// it has checked it.
+    /// The newest answer, until the client asks for a frame after its start.
+    /// The client reads frames in order, so by then it has checked the ones
+    /// before that frame, and only those are kept.
     new: Option<(u64, Vec<u8>)>,
 }
 
@@ -44,6 +45,26 @@ fn last(answer: &[u8]) -> Option<(&[u8], u64)> {
         rest = more;
     }
     last
+}
+
+/// The frames in an answer that come before `to`, as an answer. `None` if
+/// there are none.
+fn before(answer: &[u8], to: u64) -> Option<Vec<u8>> {
+    let (0, mut rest) = answer.split_first()? else {
+        return None;
+    };
+    let mut out = alloc::vec![0];
+    while let Some(id) = rest.first_chunk() {
+        if u64::from_be_bytes(*id) >= to {
+            break;
+        }
+        let len = u32::from_be_bytes(rest.get(9..13)?.try_into().ok()?);
+        let len = usize::try_from(len).ok()?.checked_add(13)?;
+        let (frame, more) = rest.split_at_checked(len)?;
+        out.extend_from_slice(frame);
+        rest = more;
+    }
+    (out.len() > 1).then_some(out)
 }
 
 impl<S: CipherSuite, T: Transport, B: BlockStore> Kept<S, T, B> {
@@ -110,9 +131,13 @@ impl<S: CipherSuite, T: Transport, B: BlockStore> Transport for Kept<S, T, B> {
         let Some(from) = from else {
             return self.transport.call(request).await;
         };
-        let read = |(_, a): &mut (u64, Vec<u8>)| last(a).is_some_and(|(_, end)| end == from);
-        if let Some((start, answer)) = self.new.take_if(read) {
-            self.keep(start, &answer).await;
+        // A request for a frame before the end of the newest answer is a
+        // retry after the client found something wrong at that frame.
+        if let Some((start, answer)) = self.new.take()
+            && start < from
+            && let Some(checked) = before(&answer, from)
+        {
+            self.keep(start, &checked).await;
         }
         if let Some(answer) = self.kept(from).await {
             return Ok(answer);

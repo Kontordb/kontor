@@ -394,7 +394,7 @@ where
                 if c.control().shredder(&admin.id()).is_err() {
                     continue;
                 }
-                let now = c.node.time().await?;
+                let now = c.time().await?;
                 let least = c.control().policy().retention;
                 let to = name(t.id, period(now, days));
                 for old in 0..over(now, days, least) {
@@ -638,7 +638,7 @@ where
                 continue;
             };
             let now = match kept {
-                Some(days) => Some(period(c.node.time().await?, days)),
+                Some(days) => Some(period(c.time().await?, days)),
                 None => None,
             };
             let t = self.catalog.table(&index.table)?;
@@ -673,7 +673,7 @@ where
     async fn write(&mut self, table: &Table, changes: &[Change]) -> Result<(), DbError> {
         let kept = match self.catalog.table(table)?.schema.retention {
             Some(days) => {
-                let now = self.client(self.home)?.node.time().await?;
+                let now = self.client(self.home)?.time().await?;
                 Some(period(now, days))
             }
             None => None,

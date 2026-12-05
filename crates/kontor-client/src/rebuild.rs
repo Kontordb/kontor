@@ -709,7 +709,7 @@ where
             self.forget_recoverable(admin).await?;
         }
         for (position, _) in &ready {
-            let t = self.node.time().await?;
+            let t = self.time().await?;
             let entry = self.local.log.control.sign(
                 kontor_log::control::Body::ShredComplete {
                     partition: p,

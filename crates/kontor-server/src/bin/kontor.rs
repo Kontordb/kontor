@@ -35,6 +35,7 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use core::net::SocketAddr;
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::PathBuf;
@@ -47,7 +48,9 @@ use kontor_client::{Client, Opening, Signer};
 use kontor_crypto::sig::VerifyingKey;
 use kontor_crypto::{HolderKey, V1Aes, kem};
 use kontor_exec::{Executor, Fifo};
-use kontor_host_std::{FileBlockStore, FileSecrets, OsEntropy, TlsDialer, TransportKey};
+use kontor_host_std::{
+    FileBlockStore, FileSecrets, OsEntropy, SystemWallClock, TlsDialer, TransportKey,
+};
 use kontor_ir::{Statement, Value};
 use kontor_log::KvError;
 use kontor_log::check::PageSource as _;
@@ -263,7 +266,9 @@ impl Device {
         let group = MlsMember::load(saved, OsEntropy::open()?)?;
         o.join(Box::new(group))?;
         self.check(&mut o).await?;
-        Ok(Box::pin(o.finish()).await?)
+        let mut c = Box::pin(o.finish()).await?;
+        c.set_clock(Rc::new(SystemWallClock));
+        Ok(c)
     }
 
     async fn init(&self) -> Result<(), Failure> {
@@ -297,6 +302,7 @@ impl Device {
         let mut o = Opening::guest(node, home, e, custody).await?;
         self.check(&mut o).await?;
         let mut c = Box::pin(o.finish()).await?;
+        c.set_clock(Rc::new(SystemWallClock));
         let device = self.me.verifying_key();
         let shares = Box::pin(c.approve_recovery(&code, &device, &public)).await?;
         let domain = c.control().domain().ok_or(KvError::Missing)?;
@@ -320,6 +326,7 @@ impl Device {
         let mut o = Opening::guest(node, home, OsEntropy::open()?, custody).await?;
         self.check(&mut o).await?;
         let mut guest = Box::pin(o.finish()).await?;
+        guest.set_clock(Rc::new(SystemWallClock));
         let domain = guest.control().domain().ok_or(KvError::Missing)?;
         let (group, package) = MlsMember::apply(domain, self.me.id(), OsEntropy::open()?)?;
         guest.found_group(Box::new(group)).await?;

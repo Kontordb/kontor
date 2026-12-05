@@ -272,7 +272,7 @@ where
         admin: &Signer<S>,
         age: u64,
     ) -> Result<(), KvError> {
-        let now = self.node.time().await?.to_u64();
+        let now = self.time().await?.to_u64();
         let due: Vec<PartitionId> = self
             .control()
             .partitions()

@@ -184,7 +184,7 @@ where
     pub async fn renew_recovery(&mut self, admin: &Signer<S>) -> Result<(), KvError> {
         self.live()?;
         for _ in 0..ATTEMPTS {
-            let now = self.node.time().await?;
+            let now = self.time().await?;
             let old = self.recovery()?.slot.as_ref().map(|s| s.pages.clone());
             let (next, inbox, slot) = self.local.make_slot(now)?;
             let size = self.node.page_size();

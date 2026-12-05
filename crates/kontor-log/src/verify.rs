@@ -41,7 +41,7 @@ pub async fn verify_commit<S: CipherSuite, N: PageSource<S>>(
     } else {
         check_tx(&manifest, pages, pages_of.page_size(), control, limits)?
     };
-    state.admit(p, &manifest, &checked.statement, link.position, false)?;
+    state.admit(p, &manifest, &checked.statement, link.position, true)?;
     if link.control > state.control.next() {
         return Err(KvError::Corrupt);
     }

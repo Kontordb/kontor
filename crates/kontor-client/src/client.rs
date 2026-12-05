@@ -7,7 +7,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use kontor_caps::{BlockStore, Entropy};
+use kontor_caps::{BlockStore, Entropy, WallClock};
 use kontor_crypto::{Blind, BlindingKey, CipherSuite, EpochKey, sig};
 use kontor_page::entry::{Content, Op as RecOp, Origin, Record, SubjectRef};
 use kontor_page::log::{BlindId, SignedStatement, StatementRecords, TxKind, VerifiedStatement};
@@ -15,7 +15,7 @@ use kontor_page::manifest::Verdict;
 use kontor_page::txn::{
     BuiltTx, Committed, RecordSpec, TxMeta, assemble, commit_and_sign, commit_own,
 };
-use kontor_types::{AuthorId, DomainId, Epoch, KeyspaceId, PartitionId, Seq, Version};
+use kontor_types::{AuthorId, DomainId, Epoch, KeyspaceId, LogTime, PartitionId, Seq, Version};
 
 use crate::group::{Group, Membership};
 use crate::keys::Keys;
@@ -221,6 +221,8 @@ pub(crate) struct Local<S: CipherSuite, B, E> {
     pub(crate) group: Option<Membership<S>>,
     /// A shred or a re-key left keys to destroy.
     untidy: bool,
+    /// The device's own clock, which bounds the node's time.
+    clock: Option<Rc<dyn WallClock>>,
     /// This client's own copy of what the logs say. It reads this, never
     /// the node's, and applies each entry itself.
     pub(crate) log: LogState<S>,
@@ -292,6 +294,9 @@ impl<S: CipherSuite> Default for PartCache<S> {
     }
 }
 
+/// How far past the device's clock the node's time may be, in milliseconds.
+pub const AHEAD: u64 = 60 * 60 * 1000;
+
 impl<S: CipherSuite, B, E> Local<S, B, E> {
     pub(crate) fn new(
         home: Store<S, B>,
@@ -308,6 +313,7 @@ impl<S: CipherSuite, B, E> Local<S, B, E> {
             next_seq: BTreeMap::new(),
             group: None,
             untidy: false,
+            clock: None,
             log: LogState::new(),
             next_frame: 0,
             history: History::new(),
@@ -435,13 +441,31 @@ where
         Ok(())
     }
 
+    /// Lets the device's own clock bound the time the node gives: steps
+    /// that depend on time use no time more than [`AHEAD`] past it. A node
+    /// whose clock is ahead can then neither shred history early nor cut
+    /// short a delay (D-244); it can only hold such steps back.
+    pub fn set_clock(&mut self, clock: Rc<dyn WallClock>) {
+        self.local.clock = Some(clock);
+    }
+
+    /// The node's time, but no later than the device's clock allows.
+    pub(crate) async fn time(&mut self) -> Result<LogTime, KvError> {
+        let t = self.node.time().await?;
+        let Some(clock) = &self.local.clock else {
+            return Ok(t);
+        };
+        let mine = clock.now().map_err(|_| KvError::Config)?.to_millis();
+        Ok(t.min(LogTime::from_u64(mine.saturating_add(AHEAD))))
+    }
+
     pub(crate) async fn sign_control(
         &mut self,
         admin: &Signer<S>,
         body: Body<S>,
     ) -> Result<(), KvError> {
         self.live()?;
-        let t = self.node.time().await?;
+        let t = self.time().await?;
         let entry = self
             .local
             .log
