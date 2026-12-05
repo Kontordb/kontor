@@ -119,6 +119,10 @@ impl Catalog {
     /// need a place.
     pub fn apply(&mut self, s: &Statement, place: Option<Place>) -> Result<(), QueryError> {
         let next = self.next.checked_add(1).ok_or(QueryError::Range)?;
+        // The last number is kept for rosters of periods (kontor-client).
+        if next == u32::MAX {
+            return Err(QueryError::Range);
+        }
         match s {
             Statement::CreateKeyspace(name) => {
                 if self.keyspaces.contains_key(name) {
@@ -213,9 +217,6 @@ impl Catalog {
                 _ => Err(QueryError::Null(name.clone())),
             }
         };
-        if s.retention.is_some() && s.subject.is_some() {
-            return Err(QueryError::Shape);
-        }
         let all = |names: &[String]| names.iter().map(place).collect::<Result<Vec<_>, _>>();
         let key = all(&s.key)?;
         if key.is_empty() {

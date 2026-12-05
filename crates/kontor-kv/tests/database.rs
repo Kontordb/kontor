@@ -398,6 +398,65 @@ fn history_can_be_forgotten() {
     });
 }
 
+/// A table with both data subjects and a retention forgets each subject's
+/// old history when the period ends, and a subject wholly when asked (D-247).
+#[test]
+fn subjects_with_history_can_be_forgotten() {
+    run(11, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define(
+            "CREATE TABLE s.t (id INT PRIMARY KEY, who TEXT NOT NULL, n INT) \
+             SEALED BY SUBJECT (who) AS person NONCRITICAL RETENTION 1 DAYS",
+        )
+        .await
+        .unwrap();
+        db.run("INSERT INTO s.t (id, who, n) VALUES (1, 'ann', 1), (2, 'bo', 1), (3, 'cy', 1)")
+            .await
+            .unwrap();
+        db.run("UPDATE s.t SET n = 2 WHERE id = 1").await.unwrap();
+        // Cy has history only.
+        db.run("DELETE FROM s.t WHERE id = 3").await.unwrap();
+        let table = Table {
+            keyspace: "s".into(),
+            name: "t".into(),
+        };
+        let p = db.db.catalog().table(&table).unwrap().place(&[]).unwrap();
+        let p = p.partition;
+        let both = [&db.w.alice, &db.w.bob];
+        let alice = &db.w.alice;
+        let c = db.db.client(HOME).unwrap();
+        c.grant_shred(alice, alice.id()).await.unwrap();
+        let then = c.head(p).unwrap();
+        let mut seen = Vec::new();
+        for days in [0, 3] {
+            let d = MonoDuration::from_millis(days * 86_400_000).unwrap();
+            let until = db.w.time.now().checked_add(d).unwrap();
+            db.w.time.sleep_until(until).await;
+            Box::pin(db.db.forget_history(alice)).await.unwrap();
+            let c = db.db.client(HOME).unwrap();
+            c.rebuild_all(both, 0).await.unwrap();
+            c.complete_shreds(alice, p).await.unwrap();
+            seen.push(c.scan(p, &[], None, Some(then)).await.unwrap().len());
+        }
+        // Rows and roster at first; then nothing of that period.
+        assert!(seen.first() > Some(&0), "{seen:?}");
+        assert_eq!(seen.get(1), Some(&0));
+        let all = "SELECT id, who, n FROM s.t ORDER BY id";
+        let ann = [Int(1), Text("ann".into()), Int(2)];
+        let bo = [Int(2), Text("bo".into()), Int(1)];
+        assert_eq!(db.rows(all).await, [ann, bo.clone()]);
+
+        // Ann is forgotten, in every period she wrote in.
+        db.run("UPDATE s.t SET n = 3 WHERE id = 1").await.unwrap();
+        let ann = Text("ann".into());
+        assert_eq!(db.db.forget(&db.w.alice, "staff", &ann).await, Ok(0));
+        assert_eq!(db.db.forget(&db.w.alice, "person", &ann).await, Ok(1));
+        assert_eq!(db.db.forget(&db.w.alice, "person", &ann).await, Ok(0));
+        assert_eq!(db.rows(all).await, [bo]);
+    });
+}
+
 /// Indexes find rows by other columns, and follow the rows.
 #[test]
 fn indexes_find_rows() {

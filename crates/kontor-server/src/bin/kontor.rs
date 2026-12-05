@@ -44,7 +44,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use kontor_caps::{Entropy as _, PeerIdentity, SecretStore as _};
-use kontor_client::database::{Answer, Database, subject};
+use kontor_client::database::{Answer, Database};
 use kontor_client::group::sign_application;
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Opening, Signer};
@@ -400,15 +400,21 @@ impl Device {
     }
 
     async fn forget(&self, kind: &str, who: &str) -> Result<(), Failure> {
-        let mut c = Box::pin(self.open()).await?;
-        let mut names = vec![subject(kind, &Value::Text(who.into()))];
-        names.extend(who.parse().ok().map(|n| subject(kind, &Value::Int(n))));
-        let all: Vec<_> = c.control().partitions().map(|(p, _)| *p).collect();
-        for p in all {
-            for n in &names {
-                Box::pin(c.shred(&self.me, p, n)).await?;
-            }
+        let c = Box::pin(self.open()).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let mut db = Database::new(c)?;
+        // Subjects have types: the person could be either.
+        let mut values = vec![Value::Text(who.into())];
+        values.extend(who.parse().ok().map(Value::Int));
+        let mut shredded = 0usize;
+        for v in &values {
+            let n = Box::pin(db.forget(&self.me, kind, v)).await?;
+            shredded = shredded.saturating_add(n);
         }
+        if shredded == 0 {
+            say(&format!("no rows of {kind} {who}"))?;
+        }
+        let mut c = db.detach(domain).ok_or(KvError::Missing)?;
         self.attest(&mut c).await
     }
 

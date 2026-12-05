@@ -411,10 +411,6 @@ impl Parser {
                 return Err(self.error("one list of columns"));
             }
         }
-        // Both choose the key that a row is sealed with.
-        if s.retention.is_some() && s.subject.is_some() {
-            return Err(self.error("a subject or a retention, not both"));
-        }
         Ok(s)
     }
 

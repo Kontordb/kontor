@@ -17,12 +17,12 @@ use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Mode, Schema};
 use kontor_log::log::NodeApi;
-use kontor_query::{Catalog, Change, Place, Plan, QueryError, Row, Scan};
+use kontor_query::{Catalog, Change, Place, Plan, QueryError, Row, Scan, TableInfo};
 use kontor_query::{index_entry, index_target, key, read_row, write_row};
 use kontor_types::{DomainId, KeyspaceId, PartitionId};
 
 use crate::client::Value as Stored;
-use crate::retention::{name, over, period};
+use crate::retention::{name, over, pair, period, roster, roster_entry};
 use crate::{Client, Op, Signer, Txn};
 
 /// How much of a statement is in one row. Rows have to fit into a page.
@@ -189,6 +189,22 @@ pub fn subject(kind: &str, v: &Value) -> Vec<u8> {
 
 /// The first byte of a subject's name; retention periods have another.
 const SUBJECT: u8 = 1;
+
+/// The data subject of a row, if its table has them.
+fn whose(t: &TableInfo, row: &Row) -> Option<Vec<u8>> {
+    let v = row.get(t.subject?)?;
+    Some(subject(&t.subject_kind, v))
+}
+
+/// What a row is sealed for, written in `period` if its table has a
+/// retention: its data subject, the period, or both.
+fn sealed_for(t: &TableInfo, period: Option<u64>, row: &Row) -> Option<Vec<u8>> {
+    match (period, whose(t, row)) {
+        (Some(n), Some(who)) => Some(pair(t.id, n, &who)),
+        (Some(n), None) => Some(name(t.id, n)),
+        (None, who) => who,
+    }
+}
 
 /// Adds what the transaction wrote to what it read.
 fn overlay(txn: &Txn, lo: &[u8], hi: Option<&[u8]>, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>) {
@@ -409,13 +425,85 @@ where
                 }
                 let now = c.time().await?;
                 let least = c.control().policy().retention;
-                let to = name(t.id, period(now, days));
-                for old in 0..over(now, days, least) {
-                    Box::pin(c.succeed(admin, place.partition, &name(t.id, old), &to)).await?;
+                let (current, until) = (period(now, days), over(now, days, least));
+                if t.subject.is_none() {
+                    let to = name(t.id, current);
+                    for old in 0..until {
+                        Box::pin(c.succeed(admin, place.partition, &name(t.id, old), &to)).await?;
+                    }
+                    continue;
+                }
+                // Each subject that wrote in a period that is over moves on.
+                let p = place.partition;
+                let at = |n: u64| [roster(t.id), n.to_be_bytes().to_vec()].concat();
+                let ended = c.scan(p, &at(0), Some(&at(until)), None).await?;
+                for (k, who) in ended {
+                    let Stored::Bytes(who) = who else {
+                        return Err(KvError::Corrupt.into());
+                    };
+                    let old = k.get(8..16).and_then(|n| n.try_into().ok());
+                    let old = u64::from_be_bytes(old.ok_or(KvError::Corrupt)?);
+                    let (from, to) = (pair(t.id, old, &who), pair(t.id, current, &who));
+                    let tag = c.subject_tag(p, &to)?;
+                    let first = Op::Put {
+                        key: roster_entry(t.id, current, &tag),
+                        value: who,
+                        subject: Some(to.clone()),
+                    };
+                    let skip = Some(&roster(t.id)[..]);
+                    Box::pin(c.succeed_with(admin, p, &from, &to, skip, Some(first))).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Erases data subject `who` of `kind` (D-247) from every table that names
+    /// that kind, in every partition where `admin` may shred.
+    /// [`Client::complete_shreds`] makes it final. Returns how many of its
+    /// secrets were shredded: none if no such subject has rows.
+    pub async fn forget(
+        &mut self,
+        admin: &Signer<S>,
+        kind: &str,
+        who: &Value,
+    ) -> Result<usize, DbError> {
+        if self.open.is_some() {
+            return Err(DbError::Transaction);
+        }
+        self.refresh().await?;
+        let who = subject(kind, who);
+        let mut shredded = 0usize;
+        let (catalog, clients) = (&self.catalog, &mut self.clients);
+        for t in catalog.tables() {
+            if t.subject.is_none() || t.subject_kind != kind {
+                continue;
+            }
+            for place in t.places.values() {
+                let Some(c) = clients.get_mut(&place.domain) else {
+                    continue;
+                };
+                if c.control().shredder(&admin.id()).is_err() {
+                    continue;
+                }
+                let p = place.partition;
+                let periods = match t.schema.retention {
+                    Some(days) => Some(0..=period(c.time().await?, days)),
+                    None => None,
+                };
+                let names: Vec<Vec<u8>> = match periods {
+                    Some(all) => all.map(|n| pair(t.id, n, &who)).collect(),
+                    None => vec![who.clone()],
+                };
+                for name in names {
+                    if c.knows(p, &name)? {
+                        Box::pin(c.shred(admin, p, &name)).await?;
+                        shredded = shredded.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(shredded)
     }
 
     /// Begins a transaction, which can use one partition.
@@ -655,13 +743,6 @@ where
                 None => None,
             };
             let t = self.catalog.table(&index.table)?;
-            let subject = |row: &Row| match (now, kept) {
-                (Some(now), Some(_)) => Some(name(t.id, now)),
-                _ => t
-                    .subject
-                    .and_then(|i| row.get(i))
-                    .map(|v| subject(&t.subject_kind, v)),
-            };
             let rows = c.scan(p.partition, &lo, Some(&hi), None).await?;
             let mut ops = Vec::new();
             for (k, v) in rows {
@@ -669,10 +750,19 @@ where
                     return Err(KvError::Corrupt.into());
                 };
                 let row = read_row(t, &k, &v)?;
+                let sealed = sealed_for(t, now, &row);
+                if let (Some(now), Some(who), Some(sealed)) = (now, whose(t, &row), &sealed) {
+                    let tag = c.subject_tag(p.partition, sealed)?;
+                    ops.push(Op::Put {
+                        key: roster_entry(t.id, now, &tag),
+                        value: who,
+                        subject: Some(sealed.clone()),
+                    });
+                }
                 ops.push(Op::Put {
                     key: index_entry(t, ix, &row),
                     value: Vec::new(),
-                    subject: subject(&row),
+                    subject: sealed,
                 });
             }
             for chunk in ops.chunks(FILL) {
@@ -695,13 +785,16 @@ where
             None => None,
         };
         let t = self.catalog.table(table)?;
-        let subject = |row: &Row| match kept {
-            Some(period) => Some(name(t.id, period)),
-            None => t
-                .subject
-                .and_then(|i| row.get(i))
-                .map(|v| subject(&t.subject_kind, v)),
-        };
+        let subject = |row: &Row| sealed_for(t, kept, row);
+        // Which subjects wrote in this period, where.
+        let mut rostered = BTreeSet::new();
+        if let Some(now) = kept {
+            for row in changes.iter().flat_map(|c| c.old.iter().chain(&c.new)) {
+                if let (Some(who), Some(sealed)) = (whose(t, row), subject(row)) {
+                    rostered.insert((t.place(row), t.id, now, who, sealed));
+                }
+            }
+        }
         let mut deletes = Vec::new();
         let mut puts = Vec::new();
         for c in changes {
@@ -779,6 +872,16 @@ where
                 }
             }
             txn.write(op);
+        }
+        for (place, table, now, who, sealed) in rostered {
+            let place = place.ok_or(DbError::NoPlace)?;
+            let (c, txn) = self.enter(place)?;
+            let tag = c.subject_tag(place.partition, &sealed)?;
+            txn.write(Op::Put {
+                key: roster_entry(table, now, &tag),
+                value: who,
+                subject: Some(sealed),
+            });
         }
         Ok(())
     }
