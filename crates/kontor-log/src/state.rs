@@ -273,6 +273,11 @@ impl<S: CipherSuite> LogState<S> {
         }
         if s.kind == TxKind::Serializable {
             part.resolver.check(&s.read_set, s.read_version)?;
+            // A shred deletes rows without naming them: a transaction that
+            // read before it may have read them, and conflicts.
+            if part.shreds.iter().any(|x| x.position > s.read_version) {
+                return Err(KvError::Conflict);
+            }
         }
         Ok(())
     }

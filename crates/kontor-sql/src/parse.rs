@@ -372,6 +372,7 @@ impl Parser {
             checks: Vec::new(),
             sealed: Vec::new(),
             subject: None,
+            subject_kind: None,
             retention: None,
         };
         self.parens(|p| p.list(|p| p.part(&mut s)))?;
@@ -401,6 +402,9 @@ impl Parser {
                     return Err(self.error("one subject"));
                 }
                 s.subject = Some(self.parens(Self::name)?);
+                if self.word("as") {
+                    s.subject_kind = Some(self.name()?);
+                }
             } else if s.sealed.is_empty() {
                 s.sealed = self.names()?;
             } else {

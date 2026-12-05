@@ -166,16 +166,29 @@ type Entry = (Option<Place>, Vec<u8>, Option<Vec<u8>>);
 /// Index entries written in one transaction when an index is made.
 const FILL: usize = 256;
 
-/// What a data subject is called when its rows are shredded (D-18).
-pub fn subject(v: &Value) -> Vec<u8> {
-    match v {
-        Value::Null => Vec::new(),
-        Value::Bool(b) => vec![u8::from(*b)],
-        Value::Int(n) => n.to_be_bytes().to_vec(),
-        Value::Text(s) => s.as_bytes().to_vec(),
-        Value::Bytes(b) => b.clone(),
-    }
+/// What a data subject is called: its kind (D-247), then its value with its
+/// type, so that subjects of different kinds or types never meet.
+pub fn subject(kind: &str, v: &Value) -> Vec<u8> {
+    let (tag, bytes) = match v {
+        Value::Null => (0, Vec::new()),
+        Value::Bool(b) => (1, vec![u8::from(*b)]),
+        Value::Int(n) => (2, n.to_be_bytes().to_vec()),
+        Value::Text(s) => (3, s.as_bytes().to_vec()),
+        Value::Bytes(b) => (4, b.clone()),
+    };
+    let len = u32::try_from(kind.len()).unwrap_or(u32::MAX);
+    [
+        &[SUBJECT][..],
+        &len.to_be_bytes(),
+        kind.as_bytes(),
+        &[tag],
+        &bytes,
+    ]
+    .concat()
 }
+
+/// The first byte of a subject's name; retention periods have another.
+const SUBJECT: u8 = 1;
 
 /// Adds what the transaction wrote to what it read.
 fn overlay(txn: &Txn, lo: &[u8], hi: Option<&[u8]>, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>) {
@@ -644,7 +657,10 @@ where
             let t = self.catalog.table(&index.table)?;
             let subject = |row: &Row| match (now, kept) {
                 (Some(now), Some(_)) => Some(name(t.id, now)),
-                _ => t.subject.and_then(|i| row.get(i)).map(subject),
+                _ => t
+                    .subject
+                    .and_then(|i| row.get(i))
+                    .map(|v| subject(&t.subject_kind, v)),
             };
             let rows = c.scan(p.partition, &lo, Some(&hi), None).await?;
             let mut ops = Vec::new();
@@ -681,7 +697,10 @@ where
         let t = self.catalog.table(table)?;
         let subject = |row: &Row| match kept {
             Some(period) => Some(name(t.id, period)),
-            None => t.subject.and_then(|i| row.get(i)).map(subject),
+            None => t
+                .subject
+                .and_then(|i| row.get(i))
+                .map(|v| subject(&t.subject_kind, v)),
         };
         let mut deletes = Vec::new();
         let mut puts = Vec::new();

@@ -5,7 +5,7 @@
 //! kontor init    --dir <directory> --node <identity>@<address>
 //!                (--witness <name>=<identity>@<address> | --no-witness)
 //! kontor sql     --dir <directory> [<statement>]
-//! kontor forget  --dir <directory> <data subject>
+//! kontor forget  --dir <directory> <kind> <data subject>
 //! kontor tend    --dir <directory>
 //! kontor recover (as init)
 //! kontor apply   (as init) > <application>
@@ -21,7 +21,9 @@
 //!
 //! `sql` reads statements from standard input unless it is given one. Each ends
 //! with a semicolon at the end of a line. `forget` makes a person's rows
-//! unreadable, which `tend` completes. Run `tend` daily.
+//! unreadable, which `tend` completes: those of every table that seals by a
+//! subject of that kind (`SEALED BY SUBJECT (column) AS kind`; without `AS`,
+//! the kind is the table's name, as `keyspace.table`). Run `tend` daily.
 //!
 //! Another device, or another person's, sends an application. Once an admin has
 //! added it, it can use `sql`. Make sure who sent it: it can read everything.
@@ -397,10 +399,10 @@ impl Device {
         self.attest(&mut c).await
     }
 
-    async fn forget(&self, who: &str) -> Result<(), Failure> {
+    async fn forget(&self, kind: &str, who: &str) -> Result<(), Failure> {
         let mut c = Box::pin(self.open()).await?;
-        let mut names = vec![subject(&Value::Text(who.into()))];
-        names.extend(who.parse().ok().map(|n| subject(&Value::Int(n))));
+        let mut names = vec![subject(kind, &Value::Text(who.into()))];
+        names.extend(who.parse().ok().map(|n| subject(kind, &Value::Int(n))));
         let all: Vec<_> = c.control().partitions().map(|(p, _)| *p).collect();
         for p in all {
             for n in &names {
@@ -530,7 +532,10 @@ async fn run(o: Options) -> Result<(), Failure> {
         (Some("members"), None) => d.members().await,
         (Some("remove"), Some(_)) => d.remove(rest).await,
         (Some("tend"), None) => d.tend().await,
-        (Some("forget"), Some(who)) => d.forget(who).await,
+        (Some("forget"), Some(_)) => match rest {
+            [kind, who] => d.forget(kind, who).await,
+            _ => Err("use: forget <kind> <data subject>".into()),
+        },
         (Some("sql"), s) => d.sql(s).await,
         _ => {
             Err("use: key, init, sql, forget, tend, recover, apply, add, members or remove".into())

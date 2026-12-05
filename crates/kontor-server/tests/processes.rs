@@ -257,7 +257,7 @@ fn a_person_uses_the_programs() {
 
     let sql = "CREATE KEYSPACE app;
         CREATE TABLE app.notes (id INT PRIMARY KEY, owner TEXT NOT NULL, note TEXT)
-            SEALED BY SUBJECT (owner);
+            SEALED BY SUBJECT (owner) AS person;
         CREATE TABLE app.seen (id INT PRIMARY KEY) NONCRITICAL RETENTION 30 DAYS;
         INSERT INTO app.seen (id) VALUES (1);
         INSERT INTO app.notes (id, owner, note) VALUES (1, 'erin', 'a; b'), (2, 'frank', 'c');
@@ -273,7 +273,7 @@ fn a_person_uses_the_programs() {
         kontor(&laptop, &all, "").unwrap(),
         "id\tnote\n1\ta; b\n2\tc\n"
     );
-    kontor(&laptop, &["forget", "erin"], "").unwrap();
+    kontor(&laptop, &["forget", "person", "erin"], "").unwrap();
     kontor(&laptop, &["tend"], "").unwrap();
     assert_eq!(kontor(&laptop, &all, "").unwrap(), "id\tnote\n2\tc\n");
 

@@ -291,6 +291,9 @@ pub struct Schema {
     pub sealed: Vec<String>,
     /// The column that names the data subject, whose rows can be erased (D-18).
     pub subject: Option<String>,
+    /// What kind of subject it names. Tables that name the same kind share
+    /// subjects; without one, the table has a kind of its own (D-247).
+    pub subject_kind: Option<String>,
     /// Days that its history is kept, if not forever (D-82).
     pub retention: Option<u32>,
 }
@@ -641,7 +644,10 @@ impl Ir for Schema {
             call("key", nodes(&self.key)),
             call("check", nodes(&self.checks)),
             call("sealed", nodes(&self.sealed)),
-            call("subject", self.subject.iter().map(Ir::node)),
+            call(
+                "subject",
+                self.subject.iter().chain(&self.subject_kind).map(Ir::node),
+            ),
         ];
         let retention = retention.map(|n| call("retention", [n]));
         call("create-table", parts.into_iter().chain(retention))
@@ -664,7 +670,11 @@ impl Ir for Schema {
             sealed: all(part("sealed", sealed)?)?,
             subject: match part("subject", subject)? {
                 [] => None,
-                [s] => Some(String::read(s)?),
+                [s, ..] => Some(String::read(s)?),
+            },
+            subject_kind: match part("subject", subject)? {
+                [] | [_] => None,
+                [_, k] => Some(String::read(k)?),
                 _ => return Err(IrError::Shape),
             },
             retention: match rest {

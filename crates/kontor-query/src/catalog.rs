@@ -1,6 +1,7 @@
 //! What tables there are: the result of every schema statement so far.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -33,6 +34,8 @@ pub struct TableInfo {
     pub sealed: Vec<usize>,
     /// Where the column is that names the data subject.
     pub subject: Option<usize>,
+    /// What kind of subject it names: the schema's, or the table's name.
+    pub subject_kind: String,
     /// Its policies.
     pub policies: Vec<Policy>,
     /// Its indexes.
@@ -229,6 +232,10 @@ impl Catalog {
             key,
             sealed,
             subject: s.subject.as_ref().map(place).transpose()?,
+            subject_kind: s
+                .subject_kind
+                .clone()
+                .unwrap_or_else(|| format!("{}.{}", s.table.keyspace, s.table.name)),
             policies: Vec::new(),
             indexes: Vec::new(),
             places: unsealed.into_iter().collect(),

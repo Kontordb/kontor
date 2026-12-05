@@ -341,7 +341,7 @@ fn subjects_can_be_shredded() {
         let alice = &db.w.alice;
         let c = db.db.client(HOME).unwrap();
         c.grant_shred(alice, alice.id()).await.unwrap();
-        c.shred(alice, place.partition, &subject(&Text("ann".into())))
+        c.shred(alice, place.partition, &subject("s.t", &Text("ann".into())))
             .await
             .unwrap();
         assert_eq!(db.rows("SELECT id FROM s.t").await, [[Int(2)]]);
@@ -460,7 +460,7 @@ fn indexes_find_rows() {
         let alice = &db.w.alice;
         let c = db.db.client(HOME).unwrap();
         c.grant_shred(alice, alice.id()).await.unwrap();
-        c.shred(alice, place.partition, &subject(&Text("bo".into())))
+        c.shred(alice, place.partition, &subject("s.t", &Text("bo".into())))
             .await
             .unwrap();
         let all = c.scan(place.partition, &[], None, None).await.unwrap();

@@ -619,6 +619,7 @@ where
         subject: &[u8],
     ) -> Result<crate::Ack<S::Digest>, KvError> {
         self.live()?;
+        self.resolve_shreds(p).await?;
         let tag = self.subject_tag(p, subject)?;
         let generation = self.local.subjects(p).generation(&tag);
         let part = self.part(&p)?;

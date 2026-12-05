@@ -68,6 +68,10 @@ const GOOD: &[(&str, &str)] = &[
         "(create-table b.orders ((id uuid) (customer uuid) (region text nullable) (amount int nullable)) (key id) (check (> amount 0)) (sealed region) (subject customer))",
     ),
     (
+        "CREATE TABLE b.staff (id INT PRIMARY KEY, who INT NOT NULL) SEALED BY SUBJECT (who) AS person",
+        "(create-table b.staff ((id int) (who int)) (key id) (check) (sealed) (subject who person))",
+    ),
+    (
         "CREATE PARTITION OF b.orders FOR ('eu')",
         "(create-partition b.orders (\"eu\"))",
     ),

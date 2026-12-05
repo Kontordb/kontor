@@ -800,6 +800,10 @@ where
     ) -> Result<Prepared<S>, KvError> {
         self.live()?;
         let p = txn.partition;
+        // Subjects are sealed under their current generations.
+        if self.reads(p) {
+            self.resolve_shreds(p).await?;
+        }
         let part = self.part(&p)?;
         let mode = part.mode;
         let location = part.location;
@@ -1282,7 +1286,10 @@ where
         if self.local.group.is_some() {
             Box::pin(self.settle_keys()).await?;
         }
-        Ok(())
+        // Which writes count depends on the shreds: every client resolves
+        // those it has followed before it reads or writes again.
+        let ids: Vec<PartitionId> = self.local.log.parts.keys().copied().collect();
+        self.resolve_all(&ids).await
     }
 
     /// Stores the keys other members sent, and destroys those that nobody

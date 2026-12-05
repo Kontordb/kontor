@@ -39,6 +39,8 @@ pub(crate) fn over(now: LogTime, days: u32, least: u32) -> u64 {
 /// What a period is called, as a data subject.
 pub(crate) fn name(table: u32, period: u64) -> Vec<u8> {
     [
+        // Unlike a subject's (database.rs), whose first byte is 1.
+        &[2][..],
         &b"retention"[..],
         &table.to_be_bytes(),
         &period.to_be_bytes(),
