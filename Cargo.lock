@@ -701,6 +701,7 @@ dependencies = [
 name = "kontor-host-std"
 version = "0.0.0"
 dependencies = [
+ "ed25519-dalek",
  "kontor-caps",
  "kontor-crypto",
  "kontor-exec",
@@ -765,6 +766,7 @@ dependencies = [
  "openmls",
  "openmls_memory_storage",
  "openmls_traits",
+ "rayon",
  "sha2",
  "tls_codec",
  "zeroize",

@@ -101,10 +101,20 @@ impl TransportKey {
     }
 }
 
-/// The identity in a raw public key.
+/// The identity in a raw public key, if it is one that only the holder of
+/// its private key can sign for.
 fn identity(spki: &[u8]) -> Option<PeerIdentity> {
     let key = spki.strip_prefix(&SPKI)?;
-    Some(PeerIdentity::from_bytes(key.try_into().ok()?))
+    let id = PeerIdentity::from_bytes(key.try_into().ok()?);
+    usable(&id).then_some(id)
+}
+
+/// Whether `id` is an Ed25519 key that only the holder of its private key
+/// can sign for. The 8 keys of small order are not: a signature that verifies
+/// for every message can be made without one (D-243), and AWS-LC, which
+/// checks handshake signatures, accepts it.
+pub fn usable(id: &PeerIdentity) -> bool {
+    ed25519_dalek::VerifyingKey::from_bytes(&id.to_bytes()).is_ok_and(|k| !k.is_weak())
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -596,6 +606,19 @@ fn attend(tcp: Tcp, config: Arc<ServerConfig>, to_node: &SyncSender<Request>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dependency review (D-243): a peer could use a key of small order
+    /// without holding any private key. Now such keys are no identity.
+    #[test]
+    fn keys_of_small_order_are_no_identity() {
+        let mut point = [0u8; 32];
+        point[0] = 1;
+        let weak = [&SPKI[..], &point].concat();
+        assert_eq!(identity(&weak), None);
+        let key = TransportKey::from_seed(&[7; 32]).unwrap();
+        let real = [&SPKI[..], &key.identity().to_bytes()].concat();
+        assert_eq!(identity(&real), Some(key.identity()));
+    }
 
     /// Red-team claim 4 (D-243): connections from one machine filled every
     /// slot. Now one address gets no more than its share.

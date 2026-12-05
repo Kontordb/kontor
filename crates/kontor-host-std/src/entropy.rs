@@ -5,8 +5,8 @@ use std::io::Read as _;
 
 use kontor_caps::{Entropy, EntropyError};
 
-/// Randomness from `/dev/urandom`, which on every supported Unix blocks
-/// only until the kernel's pool is first seeded.
+/// Randomness from `/dev/urandom`. Linux does not wait for its pool to be
+/// seeded before answering; it is seeded early in boot.
 pub struct OsEntropy {
     source: File,
 }

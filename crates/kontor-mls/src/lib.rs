@@ -12,10 +12,10 @@ use std::sync::PoisonError;
 
 use openmls::prelude::{
     BasicCredential, Capabilities, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn,
-    LeafNodeIndex, LeafNodeParameters, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
-    MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider, ProcessedMessageContent,
-    ProcessedWelcome, ProtocolMessage, ProtocolVersion, SignatureScheme, StagedCommit,
-    StagedWelcome, Welcome,
+    LeafNodeIndex, LeafNodeParameters, Lifetime, MlsGroup, MlsGroupCreateConfig,
+    MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider,
+    ProcessedMessageContent, ProcessedWelcome, ProtocolMessage, ProtocolVersion, SignatureScheme,
+    StagedCommit, StagedWelcome, Welcome,
 };
 use openmls_memory_storage::MemoryStorage;
 use openmls_traits::crypto::OpenMlsCrypto as _;
@@ -90,6 +90,28 @@ fn refused<T>(_: T) -> KvError {
     KvError::Crypto(CryptoError::Malformed)
 }
 
+/// The lifetime of every key package: always. OpenMLS checks a new member's
+/// package against each member's own clock as it follows the change, so a
+/// package that can expire splits the group between those who followed in
+/// time and those who did not (D-243). Membership ends by removal instead.
+fn always() -> Lifetime {
+    Lifetime::init(0, u64::MAX)
+}
+
+/// Whether a package's lifetime is [`always`].
+fn lasts(l: &Lifetime) -> bool {
+    l.not_before() == 0 && l.not_after() == u64::MAX
+}
+
+/// Runs `f` so that what OpenMLS does in parallel is done one piece at a
+/// time, in order. OpenMLS hands that work to rayon, and each piece draws
+/// from this device's entropy: on one thread, the same entropy gives the same
+/// change (D-99, D-243).
+fn in_order<R: Send>(f: impl FnOnce() -> R + Send) -> Result<R, KvError> {
+    let one = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+    Ok(one.map_err(refused)?.install(f))
+}
+
 impl<E: Entropy + Send> MlsMember<E> {
     fn new(domain: DomainId, id: AuthorId, entropy: E) -> Result<Self, KvError> {
         let provider = Provider {
@@ -124,6 +146,7 @@ impl<E: Entropy + Send> MlsMember<E> {
             .ciphersuite(SUITE)
             .capabilities(capabilities())
             .use_ratchet_tree_extension(true)
+            .lifetime(always())
             .build();
         let signer = DeviceKey {
             crypto: &m.provider.crypto,
@@ -144,6 +167,7 @@ impl<E: Entropy + Send> MlsMember<E> {
         };
         let package = KeyPackage::builder()
             .leaf_node_capabilities(capabilities())
+            .key_package_lifetime(always())
             .build(SUITE, &m.provider, &signer, m.credential())
             .map_err(refused)?;
         let package = package.key_package().tls_serialize_detached();
@@ -249,8 +273,10 @@ fn acceptable(
     };
     let mut seen = present.clone();
     let added = c.add_proposals().all(|a| {
-        let leaf = a.add_proposal().key_package().leaf_node();
-        identity(leaf.credential().serialized_content()).is_some_and(|id| seen.insert(id))
+        let package = a.add_proposal().key_package();
+        let leaf = package.leaf_node();
+        lasts(package.life_time())
+            && identity(leaf.credential().serialized_content()).is_some_and(|id| seen.insert(id))
     });
     is(c.update_path_leaf_node())
         && added
@@ -296,7 +322,7 @@ impl<E: Entropy + Send> Group for MlsMember<E> {
         );
         // One that another member's entry overtook.
         g.clear_pending_commit(&p.storage).map_err(refused)?;
-        let (commit, welcome) = match change {
+        let made = in_order(|| match change {
             Change::Add(id, package) => {
                 let k = KeyPackageIn::tls_deserialize_exact(package).map_err(refused)?;
                 let k = k.validate(&p.crypto, ProtocolVersion::Mls10);
@@ -307,12 +333,12 @@ impl<E: Entropy + Send> Group for MlsMember<E> {
                 let present = g
                     .members()
                     .any(|m| identity(m.credential.serialized_content()) == Some(id));
-                if named != Some(id) || present {
+                if named != Some(id) || present || !lasts(k.life_time()) {
                     return Err(KvError::Unauthorized);
                 }
                 let packages = [k];
                 let (c, w, _) = g.add_members(p, &signer, &packages).map_err(refused)?;
-                (c, Some(w))
+                Ok((c, Some(w)))
             }
             Change::Remove(id) => {
                 let gone: Vec<LeafNodeIndex> = g
@@ -324,13 +350,14 @@ impl<E: Entropy + Send> Group for MlsMember<E> {
                     return Err(KvError::Missing);
                 }
                 let (c, w, _) = g.remove_members(p, &signer, &gone).map_err(refused)?;
-                (c, w)
+                Ok((c, w))
             }
             Change::Refresh => {
                 let update = g.self_update(p, &signer, LeafNodeParameters::default());
-                (update.map_err(refused)?.into_commit(), None)
+                Ok((update.map_err(refused)?.into_commit(), None))
             }
-        };
+        });
+        let (commit, welcome) = made??;
         let mut w = Writer::new();
         w.bytes32(&encode(&commit)?)?;
         if let Some(m) = welcome {

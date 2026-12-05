@@ -1,2 +1,15 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# Build settings that dependencies would otherwise take from the build machine
+# (supply-chain/agent-reviews.md). `force` overrides the environment.
+[env]
+# aws-lc-sys builds from its bundled sources, never from an AWS-LC it finds
+# installed (through OPENSSL_DIR or pkg-config), and never links its prebuilt
+# NASM objects on Windows: install nasm there.
+AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }
+AWS_LC_SYS_PREBUILT_NASM = { value = "0", force = true }
+# libcrux's build scripts switch on its AVX2 and NEON code whatever the
+# features say. Kontor uses the portable code (spec doc 09 §8).
+LIBCRUX_DISABLE_SIMD256 = { value = "1", force = true }
+LIBCRUX_DISABLE_SIMD128 = { value = "1", force = true }

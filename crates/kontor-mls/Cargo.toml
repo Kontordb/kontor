@@ -18,6 +18,8 @@ openmls = "=0.9.2"
 openmls_memory_storage = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_traits = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 tls_codec = "=0.5.0"
+# OpenMLS's own; Kontor runs its parallel work on one thread.
+rayon = { version = "=1.12.0", default-features = false }
 # The primitives kontor-crypto uses, for the MLS suite's parameters.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa87"] }

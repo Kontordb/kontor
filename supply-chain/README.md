@@ -18,6 +18,10 @@ counts besides those audits:
   the script. That is a mechanical check, not a review: code can do these
   things in ways it does not recognize.
 
+- **Agent reviews** (`agent-reviews.md`): AI agents reviewed the riskiest
+  crates, and others tried to disprove what they found. They are not audits
+  and record no criterion; what they found is fixed or written down there.
+
 Everything else is an **exemption**: a recorded, unaudited backlog, not an
 approval. Each exemption lists only the criteria still missing. The backlog
 must be audited before the first external security review (M1 exit, spec

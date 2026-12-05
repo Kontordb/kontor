@@ -113,7 +113,7 @@ notes = "Not reviewed. aws-lc-rs is a cryptographic library using AWS-LC for its
 [[exemptions.aws-lc-sys]]
 version = "0.47.0"
 criteria = "safe-to-deploy"
-notes = "Not reviewed. AWS-LC is a general-purpose cryptographic library maintained by the AWS Cryptography team for AWS and their customers. It is based on code from the Google BoringSSL project and the OpenSSL project. Linked into the storage node program, through aws-lc-rs. Published by justsmth."
+notes = "Not reviewed. AWS-LC is a general-purpose cryptographic library maintained by the AWS Cryptography team for AWS and their customers. It is based on code from the Google BoringSSL project and the OpenSSL project. Linked into the storage node program, through aws-lc-rs. Published by justsmth. Agent review (supply-chain/agent-reviews.md): its build would take an installed AWS-LC and link prebuilt objects on Windows; .cargo/config.toml turns both off. At run time it reads OPENSSL_ia32cap or OPENSSL_armcap."
 
 [[exemptions.bindgen]]
 version = "0.73.2"
@@ -128,7 +128,7 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 [[exemptions.blake3]]
 version = "1.8.9"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Not reviewed. the BLAKE3 hash function. Linked into the engine, through kontor-crypto. Published by oconnor663."
+notes = "Not reviewed. the BLAKE3 hash function. Linked into the engine, through kontor-crypto. Agent review (supply-chain/agent-reviews.md): with `pure`, no C or assembly is built, but on x86 its build script still runs the C compiler to probe flags, so it does not meet no-ambient-authority as written. Published by oconnor663."
 
 [[exemptions.block-buffer]]
 version = "0.12.1"
@@ -143,7 +143,7 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 [[exemptions.cc]]
 version = "1.12.0"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Not reviewed. A build-time dependency for Cargo build scripts to assist in invoking the native C compiler to compile native C code into a static archive to be linked into Rust code. Used at build time, through blake3, crabgrind. Published by github:rust-lang/cc-rs."
+notes = "Not reviewed. A build-time dependency for Cargo build scripts to assist in invoking the native C compiler to compile native C code into a static archive to be linked into Rust code. Used at build time, through aws-lc-sys, blake3, cmake, crabgrind. Agent review (supply-chain/agent-reviews.md): a compiler driver; no network. Published by github:rust-lang/cc-rs."
 
 [[exemptions.cexpr]]
 version = "0.6.0"
@@ -313,7 +313,7 @@ notes = "Base for imported audits of newer versions. Not itself used."
 [[exemptions.getrandom]]
 version = "0.4.3"
 criteria = "no-ambient-authority"
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+notes = "Built only on Windows build machines, in a build script, through jobserver; never linked into a Kontor program (agent review, supply-chain/agent-reviews.md)."
 
 [[exemptions.ghash]]
 version = "0.6.0"
@@ -403,12 +403,12 @@ notes = "Not reviewed. Macros needed in libcrux. Used at build time, through lib
 [[exemptions.libcrux-ml-dsa]]
 version = "0.0.12"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Not reviewed. Libcrux ML-DSA implementation. Linked into the engine, through kontor-crypto. Published by jschneider-bensch."
+notes = "Not reviewed. Libcrux ML-DSA implementation. Linked into the engine, through kontor-crypto. Published by jschneider-bensch. Agent review (supply-chain/agent-reviews.md): as libcrux-ml-kem, .cargo/config.toml keeps it portable."
 
 [[exemptions.libcrux-ml-kem]]
 version = "0.0.12"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Not reviewed. Libcrux ML-KEM & Kyber implementations. Linked into the engine, through kontor-crypto. Published by jschneider-bensch."
+notes = "Not reviewed. Libcrux ML-KEM & Kyber implementations. Linked into the engine, through kontor-crypto. Published by jschneider-bensch. Agent review (supply-chain/agent-reviews.md): its build script enables AVX2 or NEON code unless LIBCRUX_DISABLE_SIMD256/128 are set, as .cargo/config.toml does."
 
 [[exemptions.libcrux-platform]]
 version = "0.0.4"
@@ -478,7 +478,7 @@ notes = "Not reviewed. Single assignment cells and lazy values. Linked into the 
 [[exemptions.openmls]]
 version = "0.9.2"
 criteria = "safe-to-deploy"
-notes = "Not reviewed. A Rust implementation of the Messaging Layer Security (MLS) protocol, as defined in RFC 9420. Linked into clients that share keys through a group, through kontor-mls. Published by kkohbrok."
+notes = "Not reviewed. A Rust implementation of the Messaging Layer Security (MLS) protocol, as defined in RFC 9420. Linked into clients that share keys through a group, through kontor-mls. Published by kkohbrok. Agent review (supply-chain/agent-reviews.md): checks key-package lifetimes against the system clock and runs commits on rayon's threads; kontor-mls makes packages last and commits run on one thread."
 
 [[exemptions.openmls_memory_storage]]
 version = "0.6.0"

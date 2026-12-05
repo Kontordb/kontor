@@ -92,7 +92,11 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--data" => data.push(value.into()),
             "--client" => {
                 let key = key_bytes(&value).ok_or_else(bad)?;
-                clients.insert(PeerIdentity::from_bytes(key));
+                let id = PeerIdentity::from_bytes(key);
+                if !kontor_host_std::usable(&id) {
+                    return Err(bad());
+                }
+                clients.insert(id);
             }
             "--witness" => witness = Some(value),
             "--http" => http = Some(value.parse().map_err(|_| bad())?),

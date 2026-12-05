@@ -121,8 +121,9 @@ struct Peer {
 impl Peer {
     fn read(s: &str) -> Option<Self> {
         let (id, address) = s.split_once('@')?;
+        let identity = PeerIdentity::from_bytes(key_bytes(id)?);
         Some(Self {
-            identity: PeerIdentity::from_bytes(key_bytes(id)?),
+            identity: kontor_host_std::usable(&identity).then_some(identity)?,
             address: address.parse().ok()?,
         })
     }

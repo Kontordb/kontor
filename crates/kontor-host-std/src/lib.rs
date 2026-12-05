@@ -29,4 +29,4 @@ pub use entropy::OsEntropy;
 pub use file_store::FileBlockStore;
 pub use http::HttpWitness;
 pub use secrets::FileSecrets;
-pub use tls::{Request, TlsDialer, TlsLink, TlsServer, TransportKey};
+pub use tls::{Request, TlsDialer, TlsLink, TlsServer, TransportKey, usable};

@@ -1275,6 +1275,7 @@ dependencies = [
 name = "kontor-host-std"
 version = "0.0.0"
 dependencies = [
+ "ed25519-dalek",
  "kontor-caps",
  "kontor-types",
  "rustls",
