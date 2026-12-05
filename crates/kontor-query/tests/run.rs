@@ -46,6 +46,7 @@ impl Db {
                 | Statement::DropTable(_)
                 | Statement::CreatePartition(..)
                 | Statement::CreatePolicy(_)
+                | Statement::CreateIndex(_)
         );
         if ddl {
             let place = Place {

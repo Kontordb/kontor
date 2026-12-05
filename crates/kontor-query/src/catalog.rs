@@ -35,8 +35,21 @@ pub struct TableInfo {
     pub subject: Option<usize>,
     /// Its policies.
     pub policies: Vec<Policy>,
+    /// Its indexes.
+    pub indexes: Vec<IndexInfo>,
     /// Its partitions, by the values of the sealed columns.
     pub places: BTreeMap<Row, Place>,
+}
+
+/// An index.
+#[derive(Debug)]
+pub struct IndexInfo {
+    /// Its name.
+    pub name: String,
+    /// Its number, never used again, from the same series as tables'.
+    pub id: u32,
+    /// Where its columns are in the table's rows.
+    pub columns: Vec<usize>,
 }
 
 impl TableInfo {
@@ -150,6 +163,30 @@ impl Catalog {
                     t.policies.push(p.clone());
                 }
             }
+            Statement::CreateIndex(ix) => {
+                let id = self.next;
+                let t = self.tables.get_mut(&ix.table);
+                let t = t.ok_or_else(|| QueryError::Unknown(ix.table.name.clone()))?;
+                if t.indexes.iter().any(|i| i.name == ix.name) {
+                    return Err(QueryError::Exists(ix.name.clone()));
+                }
+                let mut columns = Vec::new();
+                for c in &ix.columns {
+                    let i = t.column(c)?;
+                    if columns.contains(&i) {
+                        return Err(QueryError::Ambiguous(c.clone()));
+                    }
+                    columns.push(i);
+                }
+                if columns.is_empty() {
+                    return Err(QueryError::Shape);
+                }
+                t.indexes.push(IndexInfo {
+                    name: ix.name.clone(),
+                    id,
+                    columns,
+                });
+            }
             Statement::Select(_)
             | Statement::Insert(..)
             | Statement::Update(..)
@@ -193,6 +230,7 @@ impl Catalog {
             sealed,
             subject: s.subject.as_ref().map(place).transpose()?,
             policies: Vec::new(),
+            indexes: Vec::new(),
             places: unsealed.into_iter().collect(),
         })
     }

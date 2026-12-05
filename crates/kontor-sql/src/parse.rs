@@ -8,8 +8,8 @@ use alloc::{borrow::ToOwned as _, vec};
 use core::mem;
 
 use kontor_ir::{
-    Action, Column, Enforced, Expr, Fold, Join, Named, Op, Policy, Query, Schema, Statement, Step,
-    Table, Type, Value,
+    Action, Column, Enforced, Expr, Fold, Index, Join, Named, Op, Policy, Query, Schema, Statement,
+    Step, Table, Type, Value,
 };
 
 use crate::SqlError;
@@ -301,7 +301,18 @@ impl Parser {
         if self.word("policy") {
             return self.policy().map(Statement::CreatePolicy);
         }
-        Err(self.error("keyspace, table, partition or policy"))
+        if self.word("index") {
+            let name = self.name()?;
+            self.need("on")?;
+            let table = self.table()?;
+            let columns = self.names()?;
+            return Ok(Statement::CreateIndex(Index {
+                name,
+                table,
+                columns,
+            }));
+        }
+        Err(self.error("keyspace, table, partition, policy or index"))
     }
 
     /// An optional `WHERE`.

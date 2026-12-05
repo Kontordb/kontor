@@ -19,9 +19,9 @@ mod eval;
 mod plan;
 mod row;
 
-pub use catalog::{Catalog, Place, TableInfo};
+pub use catalog::{Catalog, IndexInfo, Place, TableInfo};
 pub use plan::{Change, Plan, Scan};
-pub use row::{key, read_row, write_row};
+pub use row::{index_entry, index_target, key, read_row, write_row};
 
 /// A row's values.
 pub type Row = Vec<Value>;

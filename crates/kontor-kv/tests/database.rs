@@ -17,7 +17,7 @@ use kontor_kv::control::Role;
 use kontor_kv::domain::Policy;
 use kontor_log::store::Store;
 use kontor_node::Node;
-use kontor_query::QueryError;
+use kontor_query::{Plan, QueryError};
 use kontor_sim::{
     ClockFaults, DiskFaults, Sim, SimBlockStore, SimClock, SimEntropy, SimRng, SimWallClock,
 };
@@ -395,5 +395,78 @@ fn history_can_be_forgotten() {
             let rows = db.rows(&format!("SELECT * FROM s.{t} ORDER BY id")).await;
             assert_eq!(rows, [[Int(1), Int(3)], [Int(2), Int(2)]]);
         }
+    });
+}
+
+/// Indexes find rows by other columns, and follow the rows.
+#[test]
+fn indexes_find_rows() {
+    run(10, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define(
+            "CREATE TABLE s.t (id INT PRIMARY KEY, who TEXT NOT NULL, n INT) SEALED BY SUBJECT (who)",
+        )
+        .await
+        .unwrap();
+        for (i, who) in (0..40).zip(["ann", "bo", "cy"].into_iter().cycle()) {
+            db.run(&format!(
+                "INSERT INTO s.t (id, who, n) VALUES ({i}, '{who}', {})",
+                i % 7
+            ))
+            .await
+            .unwrap();
+        }
+        let bo = "SELECT id FROM s.t WHERE who = 'bo' AND n >= 3 ORDER BY id";
+        let before = db.rows(bo).await;
+        db.define("CREATE INDEX by_who ON s.t (who, n)")
+            .await
+            .unwrap();
+        let plan = |db: &Db, sql: &str| {
+            let s = kontor_sql::parse(sql).unwrap();
+            let p = Plan::new(db.db.catalog(), &s, &[], &[]).unwrap();
+            p.scans.first().unwrap().via.is_some()
+        };
+        assert!(plan(&db, bo));
+        assert!(!plan(&db, "SELECT id FROM s.t WHERE id = 3"));
+        assert_eq!(db.rows(bo).await, before);
+        assert_eq!(before.len(), 7);
+
+        db.run("UPDATE s.t SET who = 'bo' WHERE id = 0")
+            .await
+            .unwrap();
+        db.run("UPDATE s.t SET n = 0 WHERE id = 4").await.unwrap();
+        db.run("DELETE FROM s.t WHERE id = 10").await.unwrap();
+        db.run("INSERT INTO s.t (id, who, n) VALUES (100, 'bo', 5)")
+            .await
+            .unwrap();
+        let ids: Vec<Vec<Value>> = [13, 19, 25, 31, 34, 100]
+            .into_iter()
+            .map(|i| vec![Int(i)])
+            .collect();
+        let found = db.rows(bo).await;
+        let scan = db
+            .rows("SELECT id FROM s.t WHERE n + 0 >= 3 AND who || '' = 'bo' ORDER BY id")
+            .await;
+        assert_eq!(found, scan);
+        assert_eq!(found, ids);
+
+        // Entries are sealed for the row's subject, and go with it.
+        let table = Table {
+            keyspace: "s".into(),
+            name: "t".into(),
+        };
+        let place = db.db.catalog().table(&table).unwrap().place(&[]).unwrap();
+        let alice = &db.w.alice;
+        let c = db.db.client(HOME).unwrap();
+        c.grant_shred(alice, alice.id()).await.unwrap();
+        c.shred(alice, place.partition, &subject(&Text("bo".into())))
+            .await
+            .unwrap();
+        let all = c.scan(place.partition, &[], None, None).await.unwrap();
+        assert!(db.rows(bo).await.is_empty());
+        let left = db.rows("SELECT count(*) FROM s.t").await;
+        assert_eq!(left, [[Int(26)]]);
+        assert!(all.len() < 2 * 26 + 10);
     });
 }

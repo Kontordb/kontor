@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use kontor_ir::{Type, Value};
 
-use crate::{QueryError, Row, TableInfo};
+use crate::{IndexInfo, QueryError, Row, TableInfo};
 
 /// Whether a column of type `ty` can hold `v`, which is not null.
 pub(crate) const fn fits(ty: Type, v: &Value) -> bool {
@@ -127,6 +127,37 @@ pub fn read_row(t: &TableInfo, key: &[u8], value: &[u8]) -> Result<Row, QueryErr
     }
     if k.is_empty() && v.is_empty() {
         Ok(row)
+    } else {
+        Err(QueryError::Corrupt)
+    }
+}
+
+/// The entry for a row in an index: the indexed values and then the primary
+/// key, so that rows with the same values have entries of their own.
+pub fn index_entry(t: &TableInfo, ix: &IndexInfo, row: &[Value]) -> Vec<u8> {
+    let mut out = ix.id.to_be_bytes().to_vec();
+    for i in ix.columns.iter().chain(&t.key) {
+        if let Some(v) = row.get(*i) {
+            write(&mut out, v);
+        }
+    }
+    out
+}
+
+/// Where the row is that an index entry is for.
+pub fn index_target(t: &TableInfo, ix: &IndexInfo, entry: &[u8]) -> Result<Vec<u8>, QueryError> {
+    let mut r = entry
+        .strip_prefix(&ix.id.to_be_bytes())
+        .ok_or(QueryError::Corrupt)?;
+    for _ in &ix.columns {
+        read(&mut r).ok_or(QueryError::Corrupt)?;
+    }
+    let mut values = Vec::new();
+    for _ in &t.key {
+        values.push(read(&mut r).ok_or(QueryError::Corrupt)?);
+    }
+    if r.is_empty() {
+        Ok(key(t, &values))
     } else {
         Err(QueryError::Corrupt)
     }

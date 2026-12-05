@@ -310,6 +310,17 @@ pub struct Policy {
     pub enforced: Enforced,
 }
 
+/// An index over columns of a table, for finding its rows by their values.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Index {
+    /// Its name.
+    pub name: String,
+    /// The table.
+    pub table: Table,
+    /// The columns, in the order the index sorts by.
+    pub columns: Vec<String>,
+}
+
 /// Something to run.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Statement {
@@ -332,6 +343,8 @@ pub enum Statement {
     CreatePartition(Table, Vec<Value>, Option<[u8; 16]>),
     /// Creates a policy.
     CreatePolicy(Policy),
+    /// Creates an index.
+    CreateIndex(Index),
 }
 
 impl Statement {
@@ -714,6 +727,10 @@ impl Ir for Statement {
                 call("create-partition", parts.into_iter().chain(domain))
             }
             Self::CreatePolicy(p) => p.node(),
+            Self::CreateIndex(i) => call(
+                "create-index",
+                [i.name.node(), i.table.node(), list(nodes(&i.columns))],
+            ),
         }
     }
 
@@ -738,6 +755,11 @@ impl Ir for Statement {
                 Self::CreatePartition(Table::read(t)?, all(items(values)?)?, Some(domain))
             }
             ("create-policy", _) => Self::CreatePolicy(Policy::read(n)?),
+            ("create-index", [name, t, columns]) => Self::CreateIndex(Index {
+                name: String::read(name)?,
+                table: Table::read(t)?,
+                columns: all(items(columns)?)?,
+            }),
             _ => return Err(IrError::Shape),
         })
     }

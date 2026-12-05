@@ -18,7 +18,7 @@ use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Mode, Schema};
 use kontor_log::log::NodeApi;
 use kontor_query::{Catalog, Change, Place, Plan, QueryError, Row, Scan};
-use kontor_query::{read_row, write_row};
+use kontor_query::{index_entry, index_target, key, read_row, write_row};
 use kontor_types::{DomainId, KeyspaceId, PartitionId};
 
 use crate::client::Value as Stored;
@@ -159,6 +159,12 @@ fn digest<S: CipherSuite>(made: &[Made]) -> S::Digest {
     let parts: Vec<&[u8]> = made.iter().map(|m| m.0.as_slice()).collect();
     hash::<S>(Label::Schema, &parts)
 }
+
+/// An index entry: where, its key, and whose it is.
+type Entry = (Option<Place>, Vec<u8>, Option<Vec<u8>>);
+
+/// Index entries written in one transaction when an index is made.
+const FILL: usize = 256;
 
 /// What a data subject is called when its rows are shredded (D-18).
 pub fn subject(v: &Value) -> Vec<u8> {
@@ -314,7 +320,11 @@ where
         self.from = None;
         self.made.clear();
         out?;
-        self.refresh().await
+        self.refresh().await?;
+        if let Statement::CreateIndex(index) = s {
+            self.fill(admin, index).await?;
+        }
+        Ok(())
     }
 
     async fn create(
@@ -504,9 +514,22 @@ where
             .filter(|(values, p)| matches(values) && self.clients.contains_key(&p.domain))
             .map(|(_, p)| *p)
             .collect();
+        let via = match s.via {
+            Some(id) => Some(
+                t.indexes
+                    .iter()
+                    .position(|i| i.id == id)
+                    .ok_or(KvError::Corrupt)?,
+            ),
+            None => None,
+        };
         let mut out = Vec::new();
         for p in places {
             let hi = s.hi.as_deref();
+            if let Some(ix) = via {
+                out.extend(self.load_via(s, p, ix, reads).await?);
+                continue;
+            }
             let found = if reads {
                 let c = self.client(p.domain)?;
                 match hi {
@@ -542,6 +565,109 @@ where
             }
         }
         Ok(out)
+    }
+
+    /// The rows that an index's entries in a range lead to. A row is read
+    /// again, so the plan checks what it has now: an entry is only a hint.
+    async fn load_via(
+        &mut self,
+        s: &Scan,
+        p: Place,
+        ix: usize,
+        reads: bool,
+    ) -> Result<Vec<Row>, DbError> {
+        let hi = s.hi.as_deref().ok_or(KvError::Corrupt)?;
+        let entries: Vec<Vec<u8>> = if reads {
+            let c = self.client(p.domain)?;
+            let found = c.scan(p.partition, &s.lo, Some(hi), None).await?;
+            found.into_iter().map(|(k, _)| k).collect()
+        } else {
+            let (c, txn) = self.enter(p)?;
+            let found = c.txn_scan(txn, &s.lo, Some(hi)).await?;
+            let mut rows: BTreeMap<Vec<u8>, Vec<u8>> =
+                found.into_iter().map(|(k, _)| (k, Vec::new())).collect();
+            overlay(txn, &s.lo, Some(hi), &mut rows);
+            rows.into_keys().collect()
+        };
+        let mut keys = BTreeSet::new();
+        {
+            let t = self.catalog.table(&s.table)?;
+            let index = t.indexes.get(ix).ok_or(KvError::Corrupt)?;
+            for e in &entries {
+                keys.insert(index_target(t, index, e)?);
+            }
+        }
+        let mut out = Vec::new();
+        for key in keys {
+            let value = if reads {
+                self.client(p.domain)?.get(p.partition, &key, None).await?
+            } else {
+                let (c, txn) = self.enter(p)?;
+                let v = c.txn_get(txn, &key).await?;
+                let mut rows = BTreeMap::new();
+                if let Some(Stored::Bytes(v)) = v {
+                    rows.insert(key.clone(), v);
+                }
+                overlay(txn, &key, None, &mut rows);
+                rows.remove(&key).map(Stored::Bytes)
+            };
+            match value {
+                Some(Stored::Bytes(v)) => {
+                    let t = self.catalog.table(&s.table)?;
+                    out.push(read_row(t, &key, &v)?);
+                }
+                Some(Stored::Counter(_)) => return Err(KvError::Corrupt.into()),
+                // The row went since: honest clients remove entries with rows.
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds entries for the rows a new index is over. Later writes keep them.
+    async fn fill(&mut self, admin: &Signer<S>, index: &kontor_ir::Index) -> Result<(), DbError> {
+        let t = self.catalog.table(&index.table)?;
+        let ix = t.indexes.iter().find(|i| i.name == index.name);
+        let ix = ix.ok_or(KvError::Corrupt)?;
+        let places: Vec<Place> = t.places.values().copied().collect();
+        let lo = key(t, []);
+        let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
+        let kept = t.schema.retention;
+        for p in places {
+            let Some(c) = self.clients.get_mut(&p.domain) else {
+                continue;
+            };
+            let now = match kept {
+                Some(days) => Some(period(c.node.time().await?, days)),
+                None => None,
+            };
+            let t = self.catalog.table(&index.table)?;
+            let subject = |row: &Row| match (now, kept) {
+                (Some(now), Some(_)) => Some(name(t.id, now)),
+                _ => t.subject.and_then(|i| row.get(i)).map(subject),
+            };
+            let rows = c.scan(p.partition, &lo, Some(&hi), None).await?;
+            let mut ops = Vec::new();
+            for (k, v) in rows {
+                let Stored::Bytes(v) = v else {
+                    return Err(KvError::Corrupt.into());
+                };
+                let row = read_row(t, &k, &v)?;
+                ops.push(Op::Put {
+                    key: index_entry(t, ix, &row),
+                    value: Vec::new(),
+                    subject: subject(&row),
+                });
+            }
+            for chunk in ops.chunks(FILL) {
+                let mut txn = c.begin(p.partition)?;
+                for op in chunk {
+                    txn.write(op.clone());
+                }
+                Box::pin(c.commit(txn, admin)).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn write(&mut self, table: &Table, changes: &[Change]) -> Result<(), DbError> {
@@ -581,6 +707,41 @@ where
                     subject,
                 };
                 puts.push((place, key, stays, op));
+            }
+        }
+        // Index entries, which go with their rows.
+        for c in changes {
+            let entries = |row: &Option<Row>| -> Vec<Entry> {
+                let Some(row) = row else { return Vec::new() };
+                let ix = t.indexes.iter();
+                ix.map(|ix| (t.place(row), index_entry(t, ix, row), subject(row)))
+                    .collect()
+            };
+            let (old, new) = (entries(&c.old), entries(&c.new));
+            for (place, key, subject) in &old {
+                if !new
+                    .iter()
+                    .any(|(p, k, s)| p == place && k == key && s == subject)
+                {
+                    let op = Op::Delete {
+                        key: key.clone(),
+                        subject: subject.clone(),
+                    };
+                    deletes.push((*place, op));
+                }
+            }
+            for (place, key, subject) in new {
+                if !old
+                    .iter()
+                    .any(|(p, k, s)| *p == place && *k == key && *s == subject)
+                {
+                    let op = Op::Put {
+                        key: key.clone(),
+                        value: Vec::new(),
+                        subject,
+                    };
+                    puts.push((place, key, true, op));
+                }
             }
         }
         for (place, op) in deletes {

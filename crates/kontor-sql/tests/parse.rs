@@ -56,6 +56,10 @@ const GOOD: &[(&str, &str)] = &[
         "(create-keyspace billing)",
     ),
     (
+        "CREATE INDEX by_name ON a.b (name, id)",
+        "(create-index by_name a.b (name id))",
+    ),
+    (
         "CREATE TABLE app.sessions (id UUID PRIMARY KEY) NONCRITICAL RETENTION 30 DAYS",
         "(create-table app.sessions ((id uuid)) (key id) (check) (sealed) (subject) (retention 30))",
     ),

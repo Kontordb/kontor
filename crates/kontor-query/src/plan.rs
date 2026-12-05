@@ -30,6 +30,8 @@ pub struct Scan {
     pub lo: Vec<u8>,
     /// Where they end, or `None` for the one row at the start.
     pub hi: Option<Vec<u8>>,
+    /// The index that `lo` and `hi` are in, if not the table.
+    pub via: Option<u32>,
     /// Columns that are compared with values.
     bounds: Vec<(usize, Op, Value)>,
 }
@@ -137,7 +139,8 @@ impl Plan {
             | Statement::CreateTable(_)
             | Statement::DropTable(_)
             | Statement::CreatePartition(..)
-            | Statement::CreatePolicy(_) => return Err(QueryError::Shape),
+            | Statement::CreatePolicy(_)
+            | Statement::CreateIndex(_) => return Err(QueryError::Shape),
         };
         let mut scans = p.scans;
         for s in &mut scans {
@@ -234,36 +237,63 @@ impl Write {
 }
 
 impl Scan {
-    /// Finds where the rows are.
+    /// Finds where the rows are: by primary key, or through the index that
+    /// narrows them down most.
     fn narrow(&mut self, t: &TableInfo) {
-        let is = |i: usize, ops: &[Op]| {
-            let mut bounds = self.bounds.iter();
-            let found = bounds.find(|(j, op, _)| *j == i && ops.contains(op));
-            found.map(|(.., v)| v.clone())
-        };
-        self.sealed = t.sealed.iter().map(|i| is(*i, &[Op::Eq])).collect();
-        let mut values = Vec::new();
-        let mut rest = t.key.iter();
+        self.sealed = t.sealed.iter().map(|i| self.is(*i, &[Op::Eq])).collect();
+        let (mut best, lo, hi) = self.range(&t.key, key(t, []), true);
+        (self.lo, self.hi, self.via) = (lo, hi, None);
+        for ix in &t.indexes {
+            let (score, lo, hi) = self.range(&ix.columns, ix.id.to_be_bytes().to_vec(), false);
+            if score > best {
+                best = score;
+                (self.lo, self.hi, self.via) = (lo, hi, Some(ix.id));
+            }
+        }
+    }
+
+    /// The value a column is compared with in one of these ways.
+    fn is(&self, i: usize, ops: &[Op]) -> Option<Value> {
+        let mut bounds = self.bounds.iter();
+        let found = bounds.find(|(j, op, _)| *j == i && ops.contains(op));
+        found.map(|(.., v)| v.clone())
+    }
+
+    /// Where keys that begin with `prefix` and then the values of `columns`
+    /// are, and how well that narrows them down. With `whole`, a key that has
+    /// a value for each column is one row.
+    fn range(
+        &self,
+        columns: &[usize],
+        mut lo: Vec<u8>,
+        whole: bool,
+    ) -> (usize, Vec<u8>, Option<Vec<u8>>) {
+        let mut score = 0usize;
+        let mut rest = columns.iter();
         let next = loop {
             let Some(i) = rest.next() else { break None };
-            match is(*i, &[Op::Eq]) {
-                Some(v) => values.push(v),
+            match self.is(*i, &[Op::Eq]) {
+                Some(v) => {
+                    write(&mut lo, &v);
+                    score = score.saturating_add(2);
+                }
                 None => break Some(*i),
             }
         };
-        self.lo = key(t, &values);
         let Some(i) = next else {
-            self.hi = None;
-            return;
+            let hi = (!whole).then(|| after(lo.clone()));
+            return (score, lo, hi);
         };
-        let mut hi = self.lo.clone();
-        if let Some(v) = is(i, &[Op::Gt, Op::Ge]) {
-            write(&mut self.lo, &v);
+        let mut hi = lo.clone();
+        if let Some(v) = self.is(i, &[Op::Gt, Op::Ge]) {
+            write(&mut lo, &v);
+            score = score.saturating_add(1);
         }
-        if let Some(v) = is(i, &[Op::Lt, Op::Le]) {
+        if let Some(v) = self.is(i, &[Op::Lt, Op::Le]) {
             write(&mut hi, &v);
+            score = score.saturating_add(1);
         }
-        self.hi = Some(after(hi));
+        (score, lo, Some(after(hi)))
     }
 }
 
@@ -397,6 +427,7 @@ impl Planner<'_> {
             sealed: Vec::new(),
             lo: Vec::new(),
             hi: None,
+            via: None,
             bounds: Vec::new(),
         });
         let mut out = Planned {
