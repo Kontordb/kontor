@@ -1,0 +1,65 @@
+# Changelog
+
+Decision IDs (`D-n`) refer to the specification,
+[Kontordb/spec](https://github.com/Kontordb/spec).
+
+## [0.1.0] - 2026-12-05
+
+The first preview: milestone M1, a secure single storage node
+([spec doc 15](https://github.com/Kontordb/spec/blob/master/docs/15-m1-plan.md)).
+**Do not trust it with data you need.** Nobody outside the project has
+reviewed it, and the formats will change without a way to migrate.
+
+### What it does
+
+- **`kontor`**, a client program for one person: it sets up a domain with a
+  printed recovery code, runs SQL, erases data subjects, does the daily
+  upkeep, adds and removes devices and people, and recovers on a new device.
+- **`kontor-server`**, a storage node that stores, orders and verifies data
+  it cannot read, or a witness that notices when a node hides or rewrites
+  history. A witness also speaks the C2SP protocol over HTTP, and `kontor`
+  can use any C2SP witness, over HTTP or HTTPS (D-249).
+- **Encryption on the client.** Pages are sealed with keys only the domain's
+  members hold. Key exchange is ML-KEM-1024; signatures are hybrid Ed25519
+  and ML-DSA-65; links are TLS 1.3 with X25519MLKEM768 only.
+- **SQL** over encrypted partitions: keyspaces, tables, policies, secondary
+  indexes, sealed columns and data subjects.
+- **Erasure.** A data subject's rows are sealed with its own secret and can
+  be shredded; subjects have kinds and types (D-247). Tables can forget their
+  history after a retention period, with or without data subjects (D-82,
+  D-248).
+- **Groups and recovery.** Members share keys through an MLS group. A
+  domain's keys can be recovered from Shamir shares held by devices, codes,
+  trustees or a parent domain.
+- **Audited reads** under one-time passes that only the domain can trace
+  (D-229).
+- **Assurance.** A deterministic fault simulation (9,000 seeds gate each
+  change), TLA+ models with frame-level trace validation, fuzzing, and a
+  test for each way a node can cheat.
+
+### Security review
+
+There has been no human security review (D-243). In its place:
+
+- Four AI agents attacked the code as a lying node, through keys and
+  recovery, through erasure, and over the network. Others tried to disprove
+  each finding with tests. 15 confirmed findings are fixed, each with a test
+  that reproduced it first; 3 are recorded as limits (spec doc 15 §9.16).
+- AI agents reviewed the riskiest dependencies, again with a skeptic for
+  each finding. Six findings are fixed: among them, builds no longer take
+  cryptography installed on the build machine, ML-KEM and ML-DSA run their
+  portable code, and MLS groups no longer depend on members' clocks. These
+  are reviews, not audits; see `supply-chain/agent-reviews.md`. Most dependencies remain recorded
+  exemptions in `supply-chain/config.toml`, not audits.
+
+### Known limits
+
+See spec doc 15 §9 and doc 16. Among them: one storage node, no
+replication yet; every member's device holds every key of the domain; the
+node's clock bounds recovery delays, checked against the device's.
+
+### Binaries
+
+`kontor-v0.1.0-x86_64-linux.tar.gz` holds `kontor` and `kontor-server` for
+Linux on x86_64, built by GitHub Actions on Ubuntu 24.04 from this tag.
+`SHA256SUMS` has its checksum.

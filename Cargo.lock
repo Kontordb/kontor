@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-bench"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -648,14 +648,14 @@ dependencies = [
 
 [[package]]
 name = "kontor-caps"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-types",
 ]
 
 [[package]]
 name = "kontor-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-crypto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
@@ -692,14 +692,14 @@ dependencies = [
 
 [[package]]
 name = "kontor-exec"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
 ]
 
 [[package]]
 name = "kontor-host-std"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "kontor-caps",
@@ -714,11 +714,11 @@ dependencies = [
 
 [[package]]
 name = "kontor-ir"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "kontor-kv"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-client",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-log"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-mls"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-node"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-page"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-query"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-ir",
  "kontor-sql",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-client",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-sim"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-exec",
@@ -833,18 +833,18 @@ dependencies = [
 
 [[package]]
 name = "kontor-sql"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-ir",
 ]
 
 [[package]]
 name = "kontor-types"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "kontor-wire"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-witness"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "kontor-caps",
@@ -1654,7 +1654,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "zeroize"

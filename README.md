@@ -8,7 +8,7 @@ This repository is the code. The specification lives in
 [Kontordb/spec](https://github.com/Kontordb/spec); commits reference its
 decision IDs (`D-n`).
 
-Status: milestone **M1** (a secure single node, as a preview), following
+Status: **v0.1.0**, milestone **M1** (a secure single node, as a preview), following
 [spec doc 15](https://github.com/Kontordb/spec/blob/master/docs/15-m1-plan.md).
 **Do not trust it with data you need:** nothing has been reviewed by others, and
 formats still change.
@@ -40,6 +40,10 @@ kontor init --dir me --node <identity>@127.0.0.1:7001 \
             --witness example.com/witness=<identity>@127.0.0.1:7002
 kontor sql --dir me
 ```
+
+A witness that someone else runs will do too, if it speaks the C2SP protocol
+and knows your log: `--witness <its verifier key>@https://...`. Start
+`kontor-server --witness` with `--http <address>` to offer yours that way.
 
 `init` prints a recovery code. Keep it: it is the only way back if `me` is lost,
 and whoever has it can read everything. Run `kontor tend` daily.

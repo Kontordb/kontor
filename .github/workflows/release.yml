@@ -1,0 +1,53 @@
+# A release: pushing a tag `v<version>` builds the programs and publishes
+# them, with their checksums, as a GitHub release whose notes are the tag's
+# section of CHANGELOG.md. The toolchain comes from rust-toolchain.toml, and
+# Cargo.lock decides every dependency.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: The tag names the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME"
+      - name: Build
+        run: cargo build --release --locked -p kontor-server --bins
+      - name: Package
+        run: |
+          name="kontor-${GITHUB_REF_NAME}-x86_64-linux"
+          mkdir "$name"
+          cp target/release/kontor target/release/kontor-server "$name/"
+          cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > SHA256SUMS
+      - name: Notes
+        run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '
+            /^## / { inside = (index($0, "[" v "]") == 4) ; next }
+            inside { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "Kontor $GITHUB_REF_NAME" \
+            --notes-file notes.md --prerelease \
+            kontor-*.tar.gz SHA256SUMS
