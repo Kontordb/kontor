@@ -70,9 +70,11 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Fetch TLC (pinned)
+        # Our copy: upstream re-publishes the 1.8.0 pre-release.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          gh release download tools-tlc-1.8.0 -p tla2tools.jar -D "$RUNNER_TEMP"
           echo "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
       - run: tla/check-models.sh "$RUNNER_TEMP/tla2tools.jar"
 
@@ -90,9 +92,11 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Fetch TLC (pinned)
+        # Our copy: upstream re-publishes the 1.8.0 pre-release.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          gh release download tools-tlc-1.8.0 -p tla2tools.jar -D "$RUNNER_TEMP"
           echo "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
       - name: Record traces of 8 fresh seeds
         env:

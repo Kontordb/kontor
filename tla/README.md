@@ -96,4 +96,4 @@ simulation found them; the trace showed what the engine wrote):
 tla/check-models.sh tla2tools.jar
 ```
 
-The nightly workflow runs both scripts with TLC v1.8.0, pinned by its SHA-256.
+The nightly workflow runs both scripts with TLC v1.8.0, pinned by its SHA-256. Upstream re-publishes that pre-release, so the workflow fetches a copy from the release `tools-tlc-1.8.0` of this repository.

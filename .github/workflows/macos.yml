@@ -1,10 +1,8 @@
-# The full test suite on macOS (spec doc 15 §2). Weekly and on request, because
-# GitHub counts each macOS minute of a private repository as ten.
+# The full test suite on macOS (spec doc 15 §2). Only on request: GitHub counts
+# each macOS minute of a private repository as ten.
 name: macOS
 
 on:
-  schedule:
-    - cron: "17 5 * * 1"
   workflow_dispatch:
 
 permissions:
