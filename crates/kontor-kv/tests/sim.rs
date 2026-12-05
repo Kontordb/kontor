@@ -986,7 +986,8 @@ fn a_network_under_faults() {
 /// counting it, so nothing replaced it before the other copy rotted too. 55,
 /// with a network: a node whose sync had failed still served the frame, and
 /// the client took the commit for done. 1002391, with a network: a lost page of
-/// an old tree made recovery void every later frame.
+/// an old tree made recovery void every later frame. 1000237, with a network:
+/// the same with the pages of an old re-key.
 #[test]
 fn seeds_that_found_bugs() {
     for seed in [
@@ -1000,7 +1001,7 @@ fn seeds_that_found_bugs() {
         );
     }
     assert_eq!(run_seeds::<Local>(2040..2041, true), Ok(()), "seed 2040");
-    for seed in [55, 1_002_391] {
+    for seed in [55, 1_002_391, 1_000_237] {
         let r = run_seeds::<Networked>(seed..seed + 1, true);
         assert_eq!(r, Ok(()), "seed {seed}");
     }

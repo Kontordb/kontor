@@ -233,12 +233,14 @@ where
         })
     }
 
-    /// Checks a re-certification against the stored rewrites, and that every
-    /// page of the new tree is here.
-    fn check_recert(&self, payload: &[u8]) -> Result<Rekeyed<S>, KvError> {
+    /// Checks a re-certification against the stored rewrites, and, if it is
+    /// the newest frame, that every page of the new tree is here.
+    fn check_recert(&self, payload: &[u8], newest: bool) -> Result<Rekeyed<S>, KvError> {
         let r = self.rewrites.verify(&self.state, payload)?;
         let mut pages = r.root.manifest().pages.iter();
-        if pages.all(|(_, h)| self.store.has_page(h)) {
+        // As with accepted trees, nobody repairs the pages of old ones, which
+        // later trees replaced (found by the simulation, seed 1000237).
+        if !newest || pages.all(|(_, h)| self.store.has_page(h)) {
             Ok(r)
         } else {
             Err(KvError::Corrupt)
@@ -331,7 +333,7 @@ where
                 Ok(None)
             }
             F_RECERT => {
-                let r = self.check_recert(payload)?;
+                let r = self.check_recert(payload, last)?;
                 self.apply_recert(r).map(Some)
             }
             F_TOMBSTONE => self.replay_tombstone(payload).map(|()| None),
@@ -547,7 +549,7 @@ where
     /// Switches a partition to the keys and pages of its staged rewrites.
     async fn recertify(&mut self, frame: &[u8]) -> Result<Reply<S>, KvError> {
         self.live()?;
-        let r = self.check_recert(frame)?;
+        let r = self.check_recert(frame, true)?;
         self.write_frame(F_RECERT, frame).await?;
         self.apply_recert(r).map(|a| self.reply(a))
     }
