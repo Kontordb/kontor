@@ -5,10 +5,25 @@ crates require `safe-to-deploy` plus Kontor's `no-ambient-authority`
 criterion (`audits.toml`) for every dependency.
 
 Audits are imported from Mozilla, Google, the Bytecode Alliance, Zcash, and
-ISRG (`config.toml`). None of them certifies `no-ambient-authority`, so
-every third-party crate is currently an **exemption**: a recorded,
-unaudited backlog, not an approval. The backlog must be audited before the
-first external security review (M1 exit, spec doc 07).
+ISRG (`config.toml`). None of them certifies `no-ambient-authority`. What
+counts besides those audits:
+
+- **Trusted publishers** (`audits.toml`, `[[trusted]]`): for `safe-to-deploy`
+  only, publishers that those organizations trust. Nobody at Kontor reviewed
+  their crates.
+- **`ambient-scan.sh`**: a script that searches a crate's sources for files,
+  sockets, processes, the environment, threads, clocks, randomness, global
+  mutable state, foreign functions and inline assembly. Where it finds none,
+  `audits.toml` records an audit for `no-ambient-authority` whose `who` is
+  the script. That is a mechanical check, not a review: code can do these
+  things in ways it does not recognize.
+
+Everything else is an **exemption**: a recorded, unaudited backlog, not an
+approval. Each exemption lists only the criteria still missing. The backlog
+must be audited before the first external security review (M1 exit, spec
+doc 07). `cargo vet suggest` ranks it by size; the largest are aws-lc-sys
+(2.1 million lines, mostly generated bindings), ring, libc, openmls,
+fiat-crypto and syn.
 
 Notes for the audit:
 

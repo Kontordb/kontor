@@ -9,4 +9,417 @@ mutable state, unless that is its declared purpose. Build scripts and
 procedural macros are held to the same standard at build time.
 """
 
-[audits]
+[[audits.aes]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.9.4"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.block-buffer]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.12.1"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.cfg-if]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "1.0.5"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.chacha20]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.10.2"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.cipher]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.5.2"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.cpubits]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.1.1"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.ctr]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.10.1"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.ctutils]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.4.8"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.curve25519-dalek-derive]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.1.1"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.digest]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.11.3"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.either]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "1.19.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.ghash]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.6.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.hkdf]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.13.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.hmac]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.13.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.hybrid-array]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.4.15"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.inout]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.2.6"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.itoa]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "1.0.19"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.libcrux-macros]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.0.4"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.libcrux-traits]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.0.10"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.openmls_serialization_helpers]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.1.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.openmls_traits]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.6.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.poly1305]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.9.1"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.polyval]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.7.3"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.serde_bytes]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.11.19"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.shlex]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "2.0.1"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.signature]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "3.0.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.thiserror-impl]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "2.0.21"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.tls_codec]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.5.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.tls_codec_derive]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.5.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.typenum]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "1.20.1"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.unicode-ident]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "1.0.27"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.universal-hash]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.6.1"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[audits.untrusted]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "0.9.0"
+notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
+[[trusted.aho-corasick]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-03-28"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.autocfg]]
+criteria = "safe-to-deploy"
+user-id = 539 # Josh Stone (cuviper)
+start = "2019-05-22"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.bumpalo]]
+criteria = "safe-to-deploy"
+user-id = 696 # Nick Fitzgerald (fitzgen)
+start = "2019-03-16"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.itoa]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-05-02"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.memchr]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-07-07"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.num-bigint]]
+criteria = "safe-to-deploy"
+user-id = 539 # Josh Stone (cuviper)
+start = "2019-09-04"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.num-integer]]
+criteria = "safe-to-deploy"
+user-id = 539 # Josh Stone (cuviper)
+start = "2019-05-20"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.num-traits]]
+criteria = "safe-to-deploy"
+user-id = 539 # Josh Stone (cuviper)
+start = "2019-05-20"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.prettyplease]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2022-01-04"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.proc-macro2]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-04-23"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.quote]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-04-09"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.rayon]]
+criteria = "safe-to-deploy"
+user-id = 539 # Josh Stone (cuviper)
+start = "2019-06-13"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.regex]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-02-27"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.regex-automata]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-02-25"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.regex-syntax]]
+criteria = "safe-to-deploy"
+user-id = 189 # Andrew Gallant (BurntSushi)
+start = "2019-03-30"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.rustversion]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-07-08"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.serde]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-03-01"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.serde_bytes]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-02-25"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.serde_core]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2025-09-13"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.serde_derive]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-03-01"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.serde_json]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-02-28"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.syn]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-03-01"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.thiserror]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-10-09"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.thiserror-impl]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-10-09"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.unicode-ident]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2021-10-02"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.windows-link]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2024-07-17"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.windows-targets]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2022-09-09"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.windows_aarch64_gnullvm]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2022-09-01"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.windows_i686_gnullvm]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2024-04-02"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.windows_x86_64_gnullvm]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2022-09-01"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
+[[trusted.zmij]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2025-12-18"
+end = "2027-12-05"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."

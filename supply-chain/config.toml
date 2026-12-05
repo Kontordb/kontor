@@ -77,7 +77,7 @@ notes = "Not reviewed. Traits for Authenticated Encryption with Associated Data 
 
 [[exemptions.aes]]
 version = "0.9.4"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Pure Rust implementation of the Advanced Encryption Standard (a.k.a. Rijndael). Linked into the engine, through aes-gcm, aes-gcm-siv. Published by github:RustCrypto/block-ciphers."
 
 [[exemptions.aes-gcm]]
@@ -92,7 +92,7 @@ notes = "Not reviewed. Pure Rust implementation of the AES-GCM-SIV Misuse-Resist
 
 [[exemptions.aho-corasick]]
 version = "1.1.5"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.arrayvec]]
@@ -102,7 +102,7 @@ notes = "Not reviewed. A vector with fixed capacity, backed by an array (it can 
 
 [[exemptions.autocfg]]
 version = "1.5.1"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.aws-lc-rs]]
@@ -132,7 +132,7 @@ notes = "Not reviewed. the BLAKE3 hash function. Linked into the engine, through
 
 [[exemptions.block-buffer]]
 version = "0.12.1"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Buffer types for block processing of data. Linked into the engine, through cipher, digest. Published by github:RustCrypto/utils."
 
 [[exemptions.bumpalo]]
@@ -152,13 +152,8 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.cfg-if]]
 version = "1.0.5"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. A macro to ergonomically define an item depending on a large number of #[cfg] parameters. Structured like an if-else chain, the first matching branch is the item that gets emitted. Linked into the engine, through blake3, chacha20, curve25519-dalek and 5 more. Published by rust-lang-owner."
-
-[[exemptions.chacha20]]
-version = "0.10.2"
-criteria = "no-ambient-authority"
-notes = "Not reviewed. The ChaCha20 stream cipher (RFC 8439) implemented in pure Rust using traits from the RustCrypto `cipher` crate, with optional architecture-specific hardware acceleration (AVX2, SSE2). Additionally provides the ChaCha8, ChaCha12, XChaCha20, XChaCha12 and XChaCha8 stream ciphers, and also optional rand_core-compatible RNGs based on those ciphers. Linked into the engine, through chacha20poly1305, rand. Published by github:RustCrypto/stream-ciphers."
 
 [[exemptions.chacha20poly1305]]
 version = "0.11.0"
@@ -167,7 +162,7 @@ notes = "Not reviewed. Pure Rust implementation of the ChaCha20Poly1305 Authenti
 
 [[exemptions.cipher]]
 version = "0.5.2"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Traits for describing block ciphers and stream ciphers. Linked into the engine, through aes, aes-gcm, aes-gcm-siv and 3 more. Published by github:RustCrypto/traits."
 
 [[exemptions.clang-sys]]
@@ -197,7 +192,7 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.cpubits]]
 version = "0.1.1"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Compile-time detection heuristics for the optimal word size to use for the target CPU, which in some cases may differ from its address size a.k.a. `target_pointer_width`. Implemented as `macro_rules!`. Linked into the engine, through aes, polyval. Published by github:RustCrypto/utils."
 
 [[exemptions.cpufeatures]]
@@ -232,12 +227,12 @@ notes = "Not reviewed. Common traits used by cryptographic algorithms. Linked in
 
 [[exemptions.ctr]]
 version = "0.10.1"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. CTR block modes of operation. Linked into the engine, through aes-gcm, aes-gcm-siv. Published by github:RustCrypto/block-modes."
 
 [[exemptions.ctutils]]
 version = "0.4.8"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Constant-time utility library with selection and equality testing support targeting cryptographic applications. Supports `const fn` where appropriate. Built on the `cmov` crate which provides architecture-specific predication intrinsics. Heavily inspired by the `subtle` crate. Linked into the engine, through aes-gcm, aes-gcm-siv, digest and 1 more. Published by github:RustCrypto/utils."
 
 [[exemptions.curve25519-dalek]]
@@ -250,20 +245,10 @@ version = "0.1.0"
 criteria = "safe-to-deploy"
 notes = "Base for imported audits of newer versions. Not itself used."
 
-[[exemptions.curve25519-dalek-derive]]
-version = "0.1.1"
-criteria = "no-ambient-authority"
-notes = "Not reviewed. curve25519-dalek Derives. Used at build time, through curve25519-dalek. Published by rozbb."
-
 [[exemptions.digest]]
 version = "0.11.3"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Not reviewed. Traits for cryptographic hash functions and message authentication codes. Linked into the engine, through curve25519-dalek, hmac, sha2. Published by github:RustCrypto/traits."
-
-[[exemptions.dunce]]
-version = "1.0.5"
 criteria = "safe-to-deploy"
-notes = "Not reviewed. Normalize Windows paths to the most compatible format, avoiding UNC where possible. Used at build time, through aws-lc-sys."
+notes = "Not reviewed. Traits for cryptographic hash functions and message authentication codes. Linked into the engine, through curve25519-dalek, hmac, sha2. Published by github:RustCrypto/traits."
 
 [[exemptions.ed25519]]
 version = "3.0.0"
@@ -326,18 +311,13 @@ criteria = "safe-to-deploy"
 notes = "Base for imported audits of newer versions. Not itself used."
 
 [[exemptions.getrandom]]
-version = "0.2.17"
-criteria = "safe-to-deploy"
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
-
-[[exemptions.getrandom]]
 version = "0.4.3"
 criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.ghash]]
 version = "0.6.0"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Universal hash over GF(2^128) useful for constructing a Message Authentication Code (MAC), as in the AES-GCM authenticated encryption cipher. Linked into the engine, through aes-gcm. Published by github:RustCrypto/universal-hashes."
 
 [[exemptions.glob]]
@@ -377,28 +357,23 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.hkdf]]
 version = "0.13.0"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. HMAC-based Extract-and-Expand Key Derivation Function (HKDF). Linked into the engine, through kontor-crypto. Published by github:RustCrypto/KDFs."
 
 [[exemptions.hmac]]
 version = "0.13.0"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Generic implementation of Hash-based Message Authentication Code (HMAC). Linked into the engine, through hkdf, kontor-crypto. Published by github:RustCrypto/MACs."
 
 [[exemptions.hybrid-array]]
 version = "0.4.15"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Hybrid typenum-based and const generic array types designed to provide the flexibility of typenum-based expressions while also allowing interoperability and a transition path to const generics. Linked into the engine, through block-buffer, crypto-common, inout. Published by github:RustCrypto/hybrid-array."
 
 [[exemptions.inout]]
 version = "0.2.6"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Custom reference types for code generic over in-place and buffer-to-buffer modes of operation. Linked into the engine, through aead, cipher. Published by github:RustCrypto/utils."
-
-[[exemptions.itoa]]
-version = "1.0.19"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Not reviewed. Fast integer primitive to string conversion. Used by tests or tools, through serde_json. Published by dtolnay."
 
 [[exemptions.jobserver]]
 version = "0.1.35"
@@ -422,7 +397,7 @@ notes = "Not reviewed. Libcrux intrinsics crate. Linked into the engine, through
 
 [[exemptions.libcrux-macros]]
 version = "0.0.4"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Macros needed in libcrux. Used at build time, through libcrux-ml-dsa. Published by jschneider-bensch."
 
 [[exemptions.libcrux-ml-dsa]]
@@ -452,7 +427,7 @@ notes = "Not reviewed. Libcrux SHA-3 implementation. Linked into the engine, thr
 
 [[exemptions.libcrux-traits]]
 version = "0.0.10"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Traits for cryptographic algorithms. Linked into the engine, through libcrux-ml-kem, libcrux-sha3. Published by jschneider-bensch."
 
 [[exemptions.libloading]]
@@ -467,7 +442,7 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.memchr]]
 version = "2.8.3"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Not reviewed. Provides extremely fast (uses SIMD on x86_64, aarch64 and wasm32) routines for 1, 2 or 3 byte search and single substring search. Used by tests or tools, through aho-corasick, nom, regex and 2 more. Published by BurntSushi."
 
 [[exemptions.minimal-lexical]]
@@ -482,12 +457,12 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.num-bigint]]
 version = "0.4.8"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.num-integer]]
 version = "0.1.47"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.num-traits]]
@@ -537,17 +512,17 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.poly1305]]
 version = "0.9.1"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. The Poly1305 universal hash function and message authentication code. Linked into the engine, through chacha20poly1305. Published by github:RustCrypto/universal-hashes."
 
 [[exemptions.polyval]]
 version = "0.7.3"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. POLYVAL is a GHASH-like universal hash over GF(2^128) useful for constructing a Message Authentication Code (MAC). Linked into the engine, through aes-gcm-siv, ghash. Published by github:RustCrypto/universal-hashes."
 
 [[exemptions.prettyplease]]
 version = "0.3.0"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.proc-macro-error-attr2]]
@@ -562,7 +537,7 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.proc-macro2]]
 version = "1.0.107"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Not reviewed. A substitute implementation of the compiler's `proc_macro` API to decouple token-based libraries from the procedural macro use case. Used at build time, through bindgen, curve25519-dalek-derive, hax-lib-macros and 8 more. Published by dtolnay."
 
 [[exemptions.quote]]
@@ -590,29 +565,19 @@ version = "0.10.1"
 criteria = "no-ambient-authority"
 notes = "Not reviewed. Core random number generation traits and tools for implementation. Linked into the engine, through chacha20, getrandom, rand. Published by github:rust-random/rand_core."
 
-[[exemptions.rayon]]
-version = "1.12.0"
-criteria = "safe-to-deploy"
-notes = "Not reviewed. Simple work-stealing parallelism for Rust. Linked into clients that share keys through a group, through openmls. Published by cuviper."
-
-[[exemptions.rayon-core]]
-version = "1.13.0"
-criteria = "safe-to-deploy"
-notes = "Not reviewed. Core APIs for Rayon. Linked into clients that share keys through a group, through rayon. Published by cuviper."
-
 [[exemptions.regex]]
 version = "1.13.2"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.regex-automata]]
 version = "0.4.19"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.regex-syntax]]
 version = "0.8.12"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.ring]]
@@ -647,7 +612,7 @@ notes = "Not reviewed. Web PKI X.509 Certificate Verification. Linked into the s
 
 [[exemptions.rustversion]]
 version = "1.0.23"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Not reviewed. Conditional compilation according to rustc compiler version. Used at build time, through constant_time_eq, crabgrind, wasm-bindgen. Published by dtolnay."
 
 [[exemptions.semver]]
@@ -657,27 +622,22 @@ notes = "Not reviewed. Parser and evaluator for Cargo's flavor of Semantic Versi
 
 [[exemptions.serde]]
 version = "1.0.229"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
-
-[[exemptions.serde_bytes]]
-version = "0.11.19"
-criteria = "safe-to-deploy"
-notes = "Not reviewed. Optimized handling of `&[u8]` and `Vec<u8>` for Serde. Linked into clients that share keys through a group, through openmls, tls_codec. Published by dtolnay."
 
 [[exemptions.serde_core]]
 version = "1.0.229"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Not reviewed. Serde traits only, with no support for derive -- use the `serde` crate instead. Used by tests or tools, through serde, serde_json. Published by dtolnay."
 
 [[exemptions.serde_derive]]
 version = "1.0.229"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.serde_json]]
 version = "1.0.154"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Not reviewed. A JSON serialization file format. Used by tests or tools, through hax-lib-macros-types, kontor-crypto. Published by dtolnay."
 
 [[exemptions.sha2]]
@@ -685,14 +645,9 @@ version = "0.11.3"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Not reviewed. Pure Rust implementation of the SHA-2 hash function family including SHA-224, SHA-256, SHA-384, and SHA-512. Linked into the engine, through ed25519-dalek, kontor-crypto. Published by github:RustCrypto/hashes."
 
-[[exemptions.shlex]]
-version = "2.0.1"
-criteria = "no-ambient-authority"
-notes = "Not reviewed. Split a string into shell words, like Python's shlex. Used at build time, through bindgen, cc. Published by fenhl."
-
 [[exemptions.signature]]
 version = "3.0.0"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Traits for cryptographic signature algorithms (e.g. ECDSA, Ed25519). Linked into the engine, through ed25519. Published by github:RustCrypto/traits."
 
 [[exemptions.slab]]
@@ -707,23 +662,13 @@ notes = "Not reviewed. Pure-Rust traits and utilities for constant-time cryptogr
 
 [[exemptions.syn]]
 version = "2.0.119"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Not reviewed. Parser for Rust source code. Used at build time, through curve25519-dalek-derive, hax-lib-macros, proc-macro-error2. Published by dtolnay."
 
 [[exemptions.syn]]
 version = "3.0.10"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Not reviewed. Parser for Rust source code. Used at build time, through bindgen, libcrux-macros, prettyplease and 2 more. Published by dtolnay."
-
-[[exemptions.thiserror]]
-version = "2.0.21"
-criteria = "safe-to-deploy"
-notes = "Not reviewed. derive(Error). Linked into clients that share keys through a group, through openmls, openmls_memory_storage, openmls_serialization_helpers. Published by dtolnay."
-
-[[exemptions.thiserror-impl]]
-version = "2.0.21"
-criteria = "safe-to-deploy"
-notes = "Not reviewed. Implementation detail of the `thiserror` crate. Used at build time, through thiserror. Published by dtolnay."
 
 [[exemptions.tls_codec]]
 version = "0.5.0"
@@ -737,23 +682,13 @@ notes = "Not reviewed. Derive macros for the tls_codec trait. Used at build time
 
 [[exemptions.typenum]]
 version = "1.20.1"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "safe-to-deploy"
 notes = "Not reviewed. Typenum is a Rust library for type-level numbers evaluated at compile time. It currently supports bits, unsigned integers, and signed integers. It also provides a type-level array of type-level numbers, but its implementation is incomplete. Linked into the engine, through hybrid-array. Published by paholg."
-
-[[exemptions.unicode-ident]]
-version = "1.0.27"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Not reviewed. Determine whether characters have the XID_Start or XID_Continue properties according to Unicode Standard Annex #31. Used at build time, through proc-macro2, syn, wasm-bindgen-shared. Published by dtolnay."
 
 [[exemptions.universal-hash]]
 version = "0.6.1"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Not reviewed. Traits which describe the functionality of universal hash functions (UHFs). Linked into the engine, through poly1305, polyval. Published by github:RustCrypto/traits."
-
-[[exemptions.untrusted]]
-version = "0.9.0"
 criteria = "safe-to-deploy"
-notes = "Not reviewed. Safe, fast, zero-panic, zero-crashing, zero-allocation parsing of untrusted inputs in Rust. Linked into the storage node program, through ring, rustls-webpki."
+notes = "Not reviewed. Traits which describe the functionality of universal hash functions (UHFs). Linked into the engine, through poly1305, polyval. Published by github:RustCrypto/traits."
 
 [[exemptions.uuid]]
 version = "1.29.3"
@@ -795,16 +730,6 @@ version = "0.52.0"
 criteria = "safe-to-deploy"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
-[[exemptions.windows-targets]]
-version = "0.52.6"
-criteria = "safe-to-deploy"
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
-
-[[exemptions.windows_aarch64_gnullvm]]
-version = "0.52.6"
-criteria = "safe-to-deploy"
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
-
 [[exemptions.windows_aarch64_msvc]]
 version = "0.52.6"
 criteria = "safe-to-deploy"
@@ -815,22 +740,12 @@ version = "0.52.6"
 criteria = "safe-to-deploy"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
-[[exemptions.windows_i686_gnullvm]]
-version = "0.52.6"
-criteria = "safe-to-deploy"
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
-
 [[exemptions.windows_i686_msvc]]
 version = "0.52.6"
 criteria = "safe-to-deploy"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.windows_x86_64_gnu]]
-version = "0.52.6"
-criteria = "safe-to-deploy"
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
-
-[[exemptions.windows_x86_64_gnullvm]]
 version = "0.52.6"
 criteria = "safe-to-deploy"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
@@ -847,5 +762,5 @@ notes = "Not reviewed. Securely clear secrets from memory with a simple trait bu
 
 [[exemptions.zmij]]
 version = "1.0.23"
-criteria = ["safe-to-deploy", "no-ambient-authority"]
+criteria = "no-ambient-authority"
 notes = "Not reviewed. A double-to-string conversion algorithm based on Schubfach and xjb. Used by tests or tools, through serde_json. Published by dtolnay."
