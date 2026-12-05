@@ -1,12 +1,7 @@
 //! `kontor-server`: a storage node, or a witness.
 //!
 //! ```text
-//! kontor-server --listen <address> --key <file> --data <directory>...
-//!               --client <identity>... [--suite aes|chacha|fips]
-//!               [--page-size <bytes>] [--passes]
-//! kontor-server --listen <address> --key <file> --data <directory>
-//!               --client <identity>... --witness <name>
-//!               --log <origin>=<key>... [--http <address>]
+#![doc = include_str!("usage/kontor-server.txt")]
 //! ```
 //!
 //! Each `--data` directory of a node is a mirror; give two or more, on
@@ -59,6 +54,8 @@ use heads::FileHeads;
 /// Pages per segment file.
 const SLOTS: u64 = 4096;
 
+const USAGE: &str = include_str!("usage/kontor-server.txt");
+
 struct Options {
     listen: SocketAddr,
     key: PathBuf,
@@ -72,7 +69,8 @@ struct Options {
     passes: bool,
 }
 
-fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
+/// The options, or `None` when help was asked for.
+fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let (mut listen, mut key, mut data) = (None, None, Vec::new());
     let mut clients = BTreeSet::new();
     let (mut witness, mut logs, mut http) = (None, Vec::new(), None);
@@ -80,6 +78,9 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut args = args.skip(1);
     let mut passes = false;
     while let Some(name) = args.next() {
+        if name == "--help" || name == "-h" {
+            return Ok(None);
+        }
         if name == "--passes" {
             passes = true;
             continue;
@@ -120,7 +121,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
     if http.is_some() && witness.is_none() {
         return Err("only a witness serves HTTP".into());
     }
-    Ok(Options {
+    Ok(Some(Options {
         listen: listen.ok_or("--listen is required")?,
         key: key.ok_or("--key is required")?,
         data,
@@ -131,7 +132,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
         http,
         logs,
         passes,
-    })
+    }))
 }
 
 /// Reads the key file, or creates it, readable only by its owner.
@@ -245,17 +246,24 @@ async fn witness(o: Options, name: String) -> Result<(), String> {
     reason = "the composition root reads its arguments and reports why it stops"
 )]
 fn main() -> ExitCode {
-    let r = options(std::env::args()).and_then(|o| {
-        let mut exec = Executor::new(Fifo);
-        let r = match (o.witness.clone(), o.suite.as_str()) {
-            (Some(name), _) => exec.run(witness(o, name)),
-            (None, "aes") => exec.run(node::<V1Aes>(o)),
-            (None, "chacha") => exec.run(node::<V1Chacha>(o)),
-            (None, "fips") => exec.run(node::<V1Fips>(o)),
-            (None, other) => return Err(format!("unknown suite {other}")),
-        };
-        r.ok().flatten().unwrap_or(Err("stalled".into()))
-    });
+    let r = options(std::env::args())
+        .map_err(|e| format!("{e} (see --help)"))
+        .and_then(|o| {
+            let Some(o) = o else {
+                return std::io::stdout()
+                    .write_all(USAGE.as_bytes())
+                    .map_err(|e| e.to_string());
+            };
+            let mut exec = Executor::new(Fifo);
+            let r = match (o.witness.clone(), o.suite.as_str()) {
+                (Some(name), _) => exec.run(witness(o, name)),
+                (None, "aes") => exec.run(node::<V1Aes>(o)),
+                (None, "chacha") => exec.run(node::<V1Chacha>(o)),
+                (None, "fips") => exec.run(node::<V1Fips>(o)),
+                (None, other) => return Err(format!("unknown suite {other}")),
+            };
+            r.ok().flatten().unwrap_or(Err("stalled".into()))
+        });
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

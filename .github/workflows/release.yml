@@ -20,7 +20,7 @@ jobs:
     name: Linux x86_64
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: The tag names the version in Cargo.toml

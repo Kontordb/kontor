@@ -1,0 +1,12 @@
+kontor key     --dir <directory> --log <name>
+kontor init    --dir <directory> --node <identity>@<address>
+               (--witness <name>=<identity>@<address>
+                | --witness <verifier key>@<URL> | --no-witness)
+kontor sql     --dir <directory> [<statement>]
+kontor forget  --dir <directory> <kind> <data subject>
+kontor tend    --dir <directory>
+kontor recover (as init)
+kontor apply   (as init) > <application>
+kontor add     --dir <directory> (admin | member) < <application>
+kontor members --dir <directory>
+kontor remove  --dir <directory> <member>...

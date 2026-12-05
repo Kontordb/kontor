@@ -1,18 +1,7 @@
 //! `kontor`: a domain of one's own, on a storage node that is not trusted.
 //!
 //! ```text
-//! kontor key     --dir <directory> --log <name>
-//! kontor init    --dir <directory> --node <identity>@<address>
-//!                (--witness <name>=<identity>@<address>
-//!                 | --witness <verifier key>@<URL> | --no-witness)
-//! kontor sql     --dir <directory> [<statement>]
-//! kontor forget  --dir <directory> <kind> <data subject>
-//! kontor tend    --dir <directory>
-//! kontor recover (as init)
-//! kontor apply   (as init) > <application>
-//! kontor add     --dir <directory> (admin | member) < <application>
-//! kontor members --dir <directory>
-//! kontor remove  --dir <directory> <member>...
+#![doc = include_str!("../usage/kontor.txt")]
 //! ```
 //!
 //! `key` makes the device's keys and prints what the node and the witness have
@@ -77,6 +66,8 @@ type Me = Client<S, Node, FileBlockStore, OsEntropy>;
 
 /// Pages per segment file.
 const SLOTS: u64 = 4096;
+
+const USAGE: &str = include_str!("../usage/kontor.txt");
 /// Transactions after which the trees are rebuilt.
 const BEHIND: usize = 1000;
 /// Milliseconds.
@@ -136,10 +127,14 @@ struct Options {
     words: Vec<String>,
 }
 
-fn options(args: impl Iterator<Item = String>) -> Result<Options, Failure> {
+/// The options, or `None` when help was asked for.
+fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, Failure> {
     let (mut set, mut words) = (BTreeMap::new(), Vec::new());
     let mut args = args.skip(1);
     while let Some(a) = args.next() {
+        if a == "--help" || a == "-h" {
+            return Ok(None);
+        }
         match a.strip_prefix("--") {
             None => words.push(a),
             Some("no-witness") => {
@@ -153,11 +148,11 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, Failure> {
         }
     }
     let dir = set.remove("dir").ok_or("--dir is required")?;
-    Ok(Options {
+    Ok(Some(Options {
         dir: dir.into(),
         set,
         words,
-    })
+    }))
 }
 
 /// This device's keys, and how to reach the others.
@@ -588,7 +583,7 @@ async fn run(o: Options) -> Result<(), Failure> {
         },
         (Some("sql"), s) => d.sql(s).await,
         _ => {
-            Err("use: key, init, sql, forget, tend, recover, apply, add, members or remove".into())
+            Err("use: key, init, sql, forget, tend, recover, apply, add, members or remove (see --help)".into())
         }
     }
 }
@@ -599,10 +594,15 @@ async fn run(o: Options) -> Result<(), Failure> {
     reason = "the composition root reads its arguments and reports why it stops"
 )]
 fn main() -> ExitCode {
-    let r = options(std::env::args()).and_then(|o| {
-        let r = Executor::new(Fifo).run(run(o));
-        r.ok().flatten().unwrap_or(Err("stalled".into()))
-    });
+    let r = options(std::env::args())
+        .map_err(|e| Failure::from(format!("{e} (see --help)")))
+        .and_then(|o| {
+            let Some(o) = o else {
+                return Ok(std::io::stdout().write_all(USAGE.as_bytes())?);
+            };
+            let r = Executor::new(Fifo).run(run(o));
+            r.ok().flatten().unwrap_or(Err("stalled".into()))
+        });
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

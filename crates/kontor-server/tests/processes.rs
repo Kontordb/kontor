@@ -369,3 +369,27 @@ fn a_witness_can_be_reached_over_http() {
     let said = kontor(&device, &[&all[..], &["--witness", &w]].concat(), "");
     assert!(said.unwrap_err().contains("witness"));
 }
+
+#[test]
+fn the_programs_show_how_to_use_them() {
+    for (program, first) in [
+        (env!("CARGO_BIN_EXE_kontor"), "kontor key "),
+        (
+            env!("CARGO_BIN_EXE_kontor-server"),
+            "kontor-server --listen ",
+        ),
+    ] {
+        for help in ["--help", "-h"] {
+            let out = Command::new(program).arg(help).output().unwrap();
+            assert!(out.status.success());
+            assert!(String::from_utf8(out.stdout).unwrap().starts_with(first));
+        }
+        let out = Command::new(program).arg("--bogus").output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("(see --help)")
+        );
+    }
+}
