@@ -43,6 +43,7 @@ use std::process::ExitCode;
 
 use kontor_caps::{Entropy as _, PeerIdentity, SecretStore as _};
 use kontor_client::database::{Answer, Database, subject};
+use kontor_client::group::sign_application;
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Opening, Signer};
 use kontor_crypto::sig::VerifyingKey;
@@ -309,13 +310,11 @@ impl Device {
         let lost: Vec<_> = c.control().admins().iter().map(|(id, _)| *id).collect();
         let group = MlsMember::found(domain, self.me.id(), OsEntropy::open()?)?;
         let shares = [shares];
-        let c = c.recover(&self.me, &secret, &shares, Box::new(group));
+        // The lost admins are revoked as this device becomes one.
+        let c = c.recover(&self.me, &secret, &shares, &lost, Box::new(group));
         let mut c = Box::pin(c).await?;
         c.add_principal(&self.me, self.second.verifying_key(), Role::Admin)
             .await?;
-        for id in lost {
-            c.revoke(&self.me, id).await?;
-        }
         c.grant_shred(&self.me, self.me.id()).await?;
         self.attest(&mut c).await
     }
@@ -330,10 +329,12 @@ impl Device {
         let domain = guest.control().domain().ok_or(KvError::Missing)?;
         let (group, package) = MlsMember::apply(domain, self.me.id(), OsEntropy::open()?)?;
         guest.found_group(Box::new(group)).await?;
+        let mut e = OsEntropy::open()?;
+        let signed = sign_application(&self.me, domain, &package, &mut e)?;
         let mut w = Writer::new();
         w.put(&self.me.verifying_key().to_bytes())
             .put(&self.second.verifying_key().to_bytes())
-            .put(&package);
+            .put(&signed);
         Ok(w.finish())
     }
 

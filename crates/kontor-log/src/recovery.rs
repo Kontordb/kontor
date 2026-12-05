@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use kontor_caps::Entropy;
 use kontor_crypto::kem::EncapsKey;
 use kontor_crypto::{CipherSuite, HolderKey, SigContext, sig};
-use kontor_types::{ControlPos, DomainId, LogTime};
+use kontor_types::{AuthorId, ControlPos, DomainId, LogTime};
 
 use crate::KvError;
 use crate::codec::{Reader, Writer};
@@ -39,6 +39,9 @@ pub struct Holder<S: CipherSuite> {
     pub seal: EncapsKey,
     /// Checks what it approves.
     pub sign: sig::VerifyingKey<S>,
+    /// The principal whose device it is, for a device: revoking the
+    /// principal ends the holder's part (D-246).
+    pub principal: Option<AuthorId>,
 }
 
 impl<S: CipherSuite> Holder<S> {
@@ -48,6 +51,15 @@ impl<S: CipherSuite> Holder<S> {
             kind,
             seal: EncapsKey::from_bytes(&key.seal.to_bytes())?,
             sign: key.sign.verifying_key(),
+            principal: None,
+        })
+    }
+
+    /// The device of `principal`, as a holder.
+    pub fn device(key: &HolderKey<S>, principal: AuthorId) -> Result<Self, KvError> {
+        Ok(Self {
+            principal: Some(principal),
+            ..Self::new(Kind::Device, key)?
         })
     }
 }
@@ -67,6 +79,18 @@ pub enum Rule {
 }
 
 impl Rule {
+    /// Whether these holders are enough to change the plan: one more than it
+    /// takes to recover, where there is one more (D-128).
+    pub fn met_strictly(&self, holders: &BTreeSet<u8>) -> bool {
+        match self {
+            Self::Holder(n) => holders.contains(n),
+            Self::Any { needed, of } => {
+                let more = usize::from(*needed).saturating_add(1).min(of.len());
+                of.iter().filter(|r| r.met(holders)).count() >= more
+            }
+        }
+    }
+
     /// Whether these holders are enough.
     pub fn met(&self, holders: &BTreeSet<u8>) -> bool {
         match self {
@@ -175,15 +199,19 @@ impl<S: CipherSuite> Plan<S> {
         w.u32(self.delay)
             .u8(u8::try_from(self.holders.len()).map_err(|_| KvError::TooLarge)?);
         for h in &self.holders {
-            w.u8(match h.kind {
-                Kind::Device => 1,
-                Kind::Code => 2,
-                Kind::Trustee => 3,
-                Kind::Escrow => 4,
-                Kind::Parent => 5,
+            w.u8(match (h.kind, h.principal) {
+                (Kind::Device, None) => 1,
+                (Kind::Device, Some(_)) => 6,
+                (Kind::Code, _) => 2,
+                (Kind::Trustee, _) => 3,
+                (Kind::Escrow, _) => 4,
+                (Kind::Parent, _) => 5,
             })
             .put(&h.seal.to_bytes())
             .put(&h.sign.to_bytes());
+            if let (Kind::Device, Some(p)) = (h.kind, h.principal) {
+                w.put(&p.to_bytes());
+            }
         }
         self.rule.write(w)
     }
@@ -192,17 +220,27 @@ impl<S: CipherSuite> Plan<S> {
         let delay = r.u32()?;
         let mut holders = Vec::new();
         for _ in 0..r.u8()? {
+            let tag = r.u8()?;
+            let kind = match tag {
+                1 | 6 => Kind::Device,
+                2 => Kind::Code,
+                3 => Kind::Trustee,
+                4 => Kind::Escrow,
+                5 => Kind::Parent,
+                _ => return Err(KvError::Corrupt),
+            };
+            let seal = EncapsKey::from_bytes(&r.array()?)?;
+            let sign = sig::VerifyingKey::from_bytes(&r.array()?)?;
+            let principal = if tag == 6 {
+                Some(AuthorId::from_bytes(r.array()?))
+            } else {
+                None
+            };
             holders.push(Holder {
-                kind: match r.u8()? {
-                    1 => Kind::Device,
-                    2 => Kind::Code,
-                    3 => Kind::Trustee,
-                    4 => Kind::Escrow,
-                    5 => Kind::Parent,
-                    _ => return Err(KvError::Corrupt),
-                },
-                seal: EncapsKey::from_bytes(&r.array()?)?,
-                sign: sig::VerifyingKey::from_bytes(&r.array()?)?,
+                kind,
+                seal,
+                sign,
+                principal,
             });
         }
         let rule = Rule::read(r, 0)?;
@@ -302,6 +340,8 @@ pub struct Recovery<S: CipherSuite> {
     pub slot: Option<Slot<S>>,
     /// When each holder last showed that it has its share.
     pub seen: Vec<Option<LogTime>>,
+    /// Revoked principals: their devices hold no shares any more (D-246).
+    pub(crate) revoked: BTreeSet<AuthorId>,
     /// Plans so far.
     plans: u32,
 }
@@ -313,8 +353,15 @@ impl<S: CipherSuite> Recovery<S> {
             plan,
             pending: None,
             slot: None,
+            revoked: BTreeSet::new(),
             plans: 1,
         }
+    }
+
+    /// Whether a holder's part has ended: it is the device of a revoked
+    /// principal. New slots give it no share, and nothing it approves counts.
+    pub fn gone(&self, h: &Holder<S>) -> bool {
+        h.principal.is_some_and(|p| self.revoked.contains(&p))
     }
 
     /// Whether holders seen since `t` could recover the domain's keys.
@@ -381,8 +428,8 @@ impl<S: CipherSuite> Recovery<S> {
         let mut holders = BTreeSet::new();
         for a in approvals {
             let h = self.plan.holders.get(usize::from(a.holder));
-            let key = &h.ok_or(KvError::Unauthorized)?.sign;
-            key.verify(SigContext::Recovery, &m, &a.signature)?;
+            let h = h.filter(|h| !self.gone(h)).ok_or(KvError::Unauthorized)?;
+            h.sign.verify(SigContext::Recovery, &m, &a.signature)?;
             holders.insert(a.holder);
         }
         Ok(holders)
@@ -414,9 +461,10 @@ impl<S: CipherSuite> Recovery<S> {
         }
     }
 
-    /// Whether the plan can change to `plan`. An admin asks for it, and the
-    /// holders it takes to recover agree: that is stricter than recovering
-    /// (D-128). Keeping the plan, which cancels a change, needs no holders.
+    /// Whether the plan can change to `plan`. An admin asks for it, and one
+    /// more holder agrees than it takes to recover, where the plan has one
+    /// more (D-128). Keeping the plan, which cancels a change, needs no
+    /// holders.
     pub(crate) fn check_plan(
         recovery: Option<&Self>,
         domain: DomainId,
@@ -430,7 +478,7 @@ impl<S: CipherSuite> Recovery<S> {
             return Ok(());
         };
         let holders = r.verify(domain, Act::Change(plan), approvals)?;
-        if r.plan.rule.met(&holders) || r.plan.encode()? == plan.encode()? {
+        if r.plan.rule.met_strictly(&holders) || r.plan.encode()? == plan.encode()? {
             Ok(())
         } else {
             Err(KvError::Unauthorized)

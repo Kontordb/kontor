@@ -1,4 +1,5 @@
 use kontor_client::group::{Change, Group as _};
+use kontor_log::KvError;
 use kontor_sim::{SimEntropy, SimRng};
 use kontor_types::{AuthorId, DomainId};
 use openmls_traits::crypto::OpenMlsCrypto as _;
@@ -41,7 +42,17 @@ fn members_ignore_what_is_not_valid() {
     let everyone = |_: &AuthorId| true;
     let mut a = MlsMember::found(DOMAIN, id(1), entropy(1)).unwrap();
     let (mut b, application) = MlsMember::apply(DOMAIN, id(2), entropy(2)).unwrap();
-    let add = a.change(Change::Add(&application)).unwrap();
+    // A package for someone else, or for someone in the group already.
+    assert_eq!(
+        a.change(Change::Add(id(3), &application)),
+        Err(KvError::Unauthorized)
+    );
+    let (_, again) = MlsMember::apply(DOMAIN, id(1), entropy(5)).unwrap();
+    assert_eq!(
+        a.change(Change::Add(id(1), &again)),
+        Err(KvError::Unauthorized)
+    );
+    let add = a.change(Change::Add(id(2), &application)).unwrap();
     a.follow(id(1), &add, &everyone);
     b.follow(id(1), &add, &everyone);
 
@@ -59,7 +70,7 @@ fn members_ignore_what_is_not_valid() {
         assert!(b.open(id(1), rubbish).is_none());
     }
     let (_, stranger) = MlsMember::apply(DOMAIN, id(3), entropy(3)).unwrap();
-    let add = a.change(Change::Add(&stranger)).unwrap();
+    let add = a.change(Change::Add(id(3), &stranger)).unwrap();
     b.follow(id(1), &add, &|x| *x != id(3));
     let (message, secret) = a.seal().unwrap();
     assert!(b.open(id(1), &message).unwrap().ct_eq(&secret));

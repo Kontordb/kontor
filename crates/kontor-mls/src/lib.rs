@@ -7,7 +7,7 @@ mod crypto;
 #[cfg(test)]
 mod tests;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
 
 use openmls::prelude::{
@@ -182,6 +182,14 @@ impl<E: Entropy + Send> MlsMember<E> {
         })
     }
 
+    /// Who has a device in the group.
+    fn present(&self) -> BTreeSet<AuthorId> {
+        let members = self.group.iter().flat_map(MlsGroup::members);
+        members
+            .filter_map(|m| identity(m.credential.serialized_content()))
+            .collect()
+    }
+
     fn process(&mut self, from: AuthorId, message: &[u8]) -> Option<ProcessedMessageContent> {
         let g = self.group.as_mut().filter(|g| g.is_active())?;
         let message = MlsMessageIn::tls_deserialize_exact(message).ok()?;
@@ -228,12 +236,24 @@ fn identity(credential: &[u8]) -> Option<AuthorId> {
     credential.try_into().ok().map(AuthorId::from_bytes)
 }
 
-/// Whether a change brings in only members, and leaves `from` who they are.
-fn acceptable(c: &StagedCommit, from: AuthorId, member: &dyn Fn(&AuthorId) -> bool) -> bool {
+/// Whether a change brings in only members, each with one device, and leaves
+/// `from` who they are. `present` is who has a device in the group now.
+fn acceptable(
+    c: &StagedCommit,
+    from: AuthorId,
+    present: &BTreeSet<AuthorId>,
+    member: &dyn Fn(&AuthorId) -> bool,
+) -> bool {
     let is = |l: Option<&openmls::prelude::LeafNode>| {
         l.is_none_or(|l| identity(l.credential().serialized_content()) == Some(from))
     };
+    let mut seen = present.clone();
+    let added = c.add_proposals().all(|a| {
+        let leaf = a.add_proposal().key_package().leaf_node();
+        identity(leaf.credential().serialized_content()).is_some_and(|id| seen.insert(id))
+    });
     is(c.update_path_leaf_node())
+        && added
         && c.credentials_to_verify()
             .all(|x| identity(x.serialized_content()).is_some_and(|id| member(&id)))
 }
@@ -277,10 +297,20 @@ impl<E: Entropy + Send> Group for MlsMember<E> {
         // One that another member's entry overtook.
         g.clear_pending_commit(&p.storage).map_err(refused)?;
         let (commit, welcome) = match change {
-            Change::Add(package) => {
+            Change::Add(id, package) => {
                 let k = KeyPackageIn::tls_deserialize_exact(package).map_err(refused)?;
                 let k = k.validate(&p.crypto, ProtocolVersion::Mls10);
-                let packages = [k.map_err(refused)?];
+                let k = k.map_err(refused)?;
+                // The package names the principal it is for, which has no
+                // device in the group yet.
+                let named = identity(k.leaf_node().credential().serialized_content());
+                let present = g
+                    .members()
+                    .any(|m| identity(m.credential.serialized_content()) == Some(id));
+                if named != Some(id) || present {
+                    return Err(KvError::Unauthorized);
+                }
+                let packages = [k];
                 let (c, w, _) = g.add_members(p, &signer, &packages).map_err(refused)?;
                 (c, Some(w))
             }
@@ -324,7 +354,7 @@ impl<E: Entropy + Send> Group for MlsMember<E> {
             }
         } else if let Some(ProcessedMessageContent::StagedCommitMessage(c)) =
             self.process(from, commit)
-            && acceptable(&c, from, member)
+            && acceptable(&c, from, &self.present(), member)
             && let Some(g) = self.group.as_mut()
         {
             let _ = g.merge_staged_commit(&self.provider, *c);

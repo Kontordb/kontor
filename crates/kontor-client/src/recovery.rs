@@ -17,7 +17,7 @@ use kontor_log::log::NodeApi;
 use kontor_log::recovery::{Act, Approval, Plan, Recovery, Rule, Slot};
 use kontor_page::header::MAGIC;
 use kontor_page::page::page_hash;
-use kontor_types::LogTime;
+use kontor_types::{AuthorId, LogTime};
 
 use crate::client::{Local, Opening};
 use crate::group::{ATTEMPTS, Group, Membership};
@@ -118,7 +118,12 @@ impl<S: CipherSuite, B, E: Entropy> Local<S, B, E> {
         let mut w = Writer::new();
         for (n, share) in plan.rule.shares().iter().zip(&shares) {
             let h = plan.holders.get(usize::from(*n)).ok_or(KvError::Corrupt)?;
-            w.bytes32(&seal_key(&h.seal, HELD, share, &mut self.entropy)?)?;
+            if recovery.gone(h) {
+                // The device of a revoked principal gets nothing (D-246).
+                w.bytes32(&[])?;
+            } else {
+                w.bytes32(&seal_key(&h.seal, HELD, share, &mut self.entropy)?)?;
+            }
         }
         w.bytes32(&keys)?;
         Ok((next, inbox, w.finish()))
@@ -312,6 +317,7 @@ where
         device: &Signer<S>,
         key: &DecapsKey,
         approvals: &[Vec<u8>],
+        replaces: &[AuthorId],
         group: Box<dyn Group>,
     ) -> Result<Self, KvError> {
         self.catch_up().await?;
@@ -362,6 +368,7 @@ where
         let body = Body::Restore {
             key: Box::new(device.verifying_key()),
             approvals: approved,
+            replaces: replaces.to_vec(),
         };
         c.sign_control(device, body).await?;
         Box::pin(c.renew_recovery(device)).await?;

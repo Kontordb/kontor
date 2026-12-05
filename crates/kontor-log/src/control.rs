@@ -121,12 +121,15 @@ pub enum Body<S: CipherSuite> {
     /// A holder still has its share (D-27).
     Present(alloc::boxed::Box<Approval<S>>),
     /// Holders of enough shares make a new device an admin. It signs this
-    /// itself.
+    /// itself, and revokes the admins it replaces in the same entry, so that
+    /// a thief holding one of them cannot act after it (D-245).
     Restore {
         /// Its key.
         key: alloc::boxed::Box<sig::VerifyingKey<S>>,
         /// What they approved.
         approvals: Vec<Approval<S>>,
+        /// The admins it replaces.
+        replaces: Vec<AuthorId>,
     },
     /// Sets who can tell whose a pass is, by the key that seals requests.
     Auditor(alloc::boxed::Box<EncapsKey>),
@@ -159,6 +162,12 @@ pub struct Schema<D> {
 
 /// The longest request for passes.
 const MAX_REQUEST: usize = 4096;
+
+/// For how many hours an admin that holders restored can be revoked only by
+/// another restore (D-245): the default delay of a recovery plan.
+const RESTORED_GUARD: u32 = 72;
+
+const HOUR: u64 = 3_600_000;
 
 /// A signed control-log entry.
 pub struct Entry<S: CipherSuite> {
@@ -305,9 +314,17 @@ impl<S: CipherSuite> Body<S> {
                 write_digests::<S>(w, pages)?;
             }
             Self::Present(a) => a.write(w.u8(17)),
-            Self::Restore { key, approvals } => {
+            Self::Restore {
+                key,
+                approvals,
+                replaces,
+            } => {
                 write_vk(w.u8(18), key);
                 write_approvals(w, approvals)?;
+                w.len32(replaces.len())?;
+                for id in replaces {
+                    w.put(&id.to_bytes());
+                }
             }
             Self::Auditor(key) => {
                 w.u8(19).put(&key.to_bytes());
@@ -424,6 +441,14 @@ impl<S: CipherSuite> Body<S> {
             18 => Self::Restore {
                 key: alloc::boxed::Box::new(read_vk(r)?),
                 approvals: read_approvals(r)?,
+                replaces: {
+                    let n = r.len32()?;
+                    let mut ids = Vec::new();
+                    for _ in 0..n {
+                        ids.push(AuthorId::from_bytes(r.array()?));
+                    }
+                    ids
+                },
             },
             19 => Self::Auditor(alloc::boxed::Box::new(EncapsKey::from_bytes(&r.array()?)?)),
             20 => Self::Request(r.bytes32()?.to_vec()),
@@ -507,6 +532,8 @@ pub struct Principal<S: CipherSuite> {
     pub role: Role,
     /// Where it was revoked, if it was.
     pub revoked: Option<ControlPos>,
+    /// When recovery holders made it an admin, if they did.
+    pub restored: Option<LogTime>,
 }
 
 /// A partition's configuration.
@@ -800,7 +827,19 @@ impl<S: CipherSuite> Control<S> {
                 }
                 true
             }
-            Body::Revoke(id) => self.principals.contains_key(id),
+            Body::Revoke(id) => {
+                let p = self.principals.get(id);
+                // An admin that holders restored can be revoked only by
+                // holders, until the delay is over (D-245).
+                let guard = u64::from(RESTORED_GUARD).saturating_mul(HOUR);
+                let fresh = p
+                    .and_then(|p| p.restored)
+                    .is_some_and(|t| e.log_time.to_u64() < t.to_u64().saturating_add(guard));
+                if fresh {
+                    return Err(KvError::Unauthorized);
+                }
+                p.is_some()
+            }
             Body::ShredGrant(id) => {
                 self.active(id, &[Role::Admin])
                     .ok_or(KvError::Unauthorized)?;
@@ -859,9 +898,19 @@ impl<S: CipherSuite> Control<S> {
                 self.recoverable()?.check_present(domain, a)?;
                 true
             }
-            Body::Restore { key, approvals } => {
+            Body::Restore {
+                key,
+                approvals,
+                replaces,
+            } => {
                 if self.principals.contains_key(&id_of(key)) {
                     return Err(KvError::Exists);
+                }
+                if replaces
+                    .iter()
+                    .any(|id| self.active(id, &[Role::Admin]).is_none())
+                {
+                    return Err(KvError::Missing);
                 }
                 let domain = self.domain.ok_or(KvError::Missing)?;
                 self.recoverable()?.check_restore(domain, key, approvals)?;
@@ -875,6 +924,24 @@ impl<S: CipherSuite> Control<S> {
     /// and an admin signature valid at this point of the log.
     pub fn apply(&mut self, e: &Entry<S>) -> Result<(), KvError> {
         self.check(e)?;
+        self.apply_body(e)?;
+        // Devices of revoked principals hold no shares any more (D-246).
+        if matches!(
+            e.body,
+            Body::Revoke(_) | Body::Restore { .. } | Body::Plan { .. } | Body::Slot { .. }
+        ) && let Some(r) = &mut self.recovery
+        {
+            r.revoked = self
+                .principals
+                .iter()
+                .filter(|(_, p)| p.revoked.is_some())
+                .map(|(id, _)| *id)
+                .collect();
+        }
+        Ok(())
+    }
+
+    fn apply_body(&mut self, e: &Entry<S>) -> Result<(), KvError> {
         match &e.body {
             Body::Genesis {
                 domain,
@@ -893,6 +960,7 @@ impl<S: CipherSuite> Control<S> {
                             key: a.clone(),
                             role: Role::Admin,
                             revoked: None,
+                            restored: None,
                         },
                     );
                 }
@@ -908,6 +976,7 @@ impl<S: CipherSuite> Control<S> {
                         key: (**key).clone(),
                         role: *role,
                         revoked: None,
+                        restored: None,
                     },
                 );
             }
@@ -982,13 +1051,19 @@ impl<S: CipherSuite> Control<S> {
                 let r = self.recovery.as_mut().ok_or(KvError::Missing)?;
                 r.present(a.holder, e.log_time);
             }
-            Body::Restore { key, .. } => {
+            Body::Restore { key, replaces, .. } => {
                 let admin = Principal {
                     key: (**key).clone(),
                     role: Role::Admin,
                     revoked: None,
+                    restored: Some(e.log_time),
                 };
                 self.principals.insert(id_of(key), admin);
+                for id in replaces {
+                    let p = self.principals.get_mut(id).ok_or(KvError::Missing)?;
+                    p.revoked.get_or_insert(e.pos);
+                    self.shred_grants.remove(id);
+                }
             }
             Body::Auditor(key) => {
                 let key = EncapsKey::from_bytes(&key.to_bytes())?;

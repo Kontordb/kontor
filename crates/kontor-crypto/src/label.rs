@@ -171,11 +171,13 @@ pub enum SigContext {
     Recovery,
     /// Pages an admin has a node reclaim (D-121).
     Reclaim,
+    /// A device's application to join a domain's group.
+    Apply,
 }
 
 impl SigContext {
     /// Every context, for registry checks.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Txn,
         Self::Submit,
         Self::Grant,
@@ -188,6 +190,7 @@ impl SigContext {
         Self::Floor,
         Self::Recovery,
         Self::Reclaim,
+        Self::Apply,
     ];
 
     /// The context's registered string.
@@ -205,6 +208,7 @@ impl SigContext {
             Self::Floor => "floor",
             Self::Recovery => "recovery",
             Self::Reclaim => "reclaim",
+            Self::Apply => "apply",
         }
     }
 }

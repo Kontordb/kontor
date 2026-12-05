@@ -8,12 +8,12 @@ use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::kem::DecapsKey;
-use kontor_crypto::{CipherSuite, DigestBytes, Label, Secret32, WrapKey, hash, sig};
+use kontor_crypto::{CipherSuite, DigestBytes, Label, Secret32, SigContext, WrapKey, hash, sig};
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Control, Entry, Role, id_of};
 use kontor_log::log::NodeApi;
-use kontor_types::{AuthorId, ControlPos, Epoch, PartitionId};
+use kontor_types::{AuthorId, ControlPos, DomainId, Epoch, PartitionId};
 
 use crate::client::Local;
 use crate::keytree::{KeyTree, LeafKey, LeafLabel, pack, unpack};
@@ -26,8 +26,8 @@ pub(crate) const ATTEMPTS: u32 = 8;
 /// A change to who is in the group.
 #[derive(Clone, Copy, Debug)]
 pub enum Change<'a> {
-    /// Adds a device by what it sent to apply.
-    Add(&'a [u8]),
+    /// Adds the device of a principal by what it sent to apply.
+    Add(AuthorId, &'a [u8]),
     /// Removes a principal's device.
     Remove(AuthorId),
     /// Replaces this device's own secrets, so that stolen ones are of no
@@ -71,6 +71,35 @@ pub(crate) struct Membership<S: CipherSuite> {
     pub(crate) inbox: Option<DecapsKey>,
     /// Something changed since the group was last stored.
     pub(crate) changed: bool,
+}
+
+/// What a device sends an admin to join `domain`: its group package, signed
+/// with its principal's key.
+pub fn sign_application<S: CipherSuite, E: Entropy>(
+    signer: &Signer<S>,
+    domain: DomainId,
+    package: &[u8],
+    entropy: &mut E,
+) -> Result<Vec<u8>, KvError> {
+    let message = [&domain.to_bytes()[..], package].concat();
+    let signature = signer.key().sign(entropy, SigContext::Apply, &message)?;
+    Ok([&signature.to_bytes()[..], package].concat())
+}
+
+/// The package in an application, if `key` signed it for `domain`.
+fn check_application<'a, S: CipherSuite>(
+    key: &sig::VerifyingKey<S>,
+    domain: DomainId,
+    application: &'a [u8],
+) -> Result<&'a [u8], KvError> {
+    let (signature, package) = application
+        .split_first_chunk::<{ sig::SIGNATURE_LEN }>()
+        .ok_or(KvError::Corrupt)?;
+    let signature = sig::Signature::from_bytes(signature)?;
+    let message = [&domain.to_bytes()[..], package].concat();
+    key.verify(SigContext::Apply, &message, &signature)
+        .map_err(|_| KvError::Unauthorized)?;
+    Ok(package)
 }
 
 impl<S: CipherSuite> Membership<S> {
@@ -226,7 +255,9 @@ where
     }
 
     /// Adds a device as a member, by its key and what it sent to apply, and
-    /// tells the group every key this client holds. Safe to repeat.
+    /// tells the group every key this client holds. Safe to repeat. The
+    /// application must be signed with `key` ([`sign_application`]), so a
+    /// device cannot join as a principal whose key it does not hold.
     pub async fn add_member(
         &mut self,
         admin: &Signer<S>,
@@ -235,10 +266,12 @@ where
         application: &[u8],
     ) -> Result<AuthorId, KvError> {
         let id = id_of(&key);
+        let domain = self.control().domain().ok_or(KvError::Missing)?;
+        let package = check_application(&key, domain, application)?;
         if self.control().principal(&id).is_none() {
             self.add_principal(admin, key, role).await?;
         }
-        self.change_group(admin, Change::Add(application)).await?;
+        self.change_group(admin, Change::Add(id, package)).await?;
         for _ in 0..ATTEMPTS {
             let all = self.local.keys.labels();
             if self.send_keys(admin, &all, None).await? {
@@ -256,6 +289,11 @@ where
             self.revoke(admin, id).await?;
         }
         self.change_group(admin, Change::Remove(id)).await?;
+        // A new slot, without a share for its device if it was a holder
+        // (D-246).
+        if self.control().recovery().is_some_and(|r| r.slot.is_some()) {
+            Box::pin(self.renew_recovery(admin)).await?;
+        }
         self.rotate_epochs(admin, 0).await
     }
 

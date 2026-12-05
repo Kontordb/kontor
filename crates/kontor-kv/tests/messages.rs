@@ -20,6 +20,7 @@ use kontor_caps::{
     PeerIdentity, SegmentPos, Share as _,
 };
 use kontor_client::audit::{Event, What, Who};
+use kontor_client::group::sign_application;
 use kontor_client::keytree::Custody;
 use kontor_client::{Client, Op, Opening, Signer, Value};
 use kontor_crypto::{HolderKey, Pass, V1Chacha, kem, sig};
@@ -1176,7 +1177,9 @@ impl Device {
     /// Opens a client that applies to join the domain's group.
     async fn apply(&mut self, w: &World) -> (Remotely, Vec<u8>) {
         let e = self.entropy();
-        let (m, application) = MlsMember::apply(DOMAIN, self.signer.id(), e).unwrap();
+        let (m, package) = MlsMember::apply(DOMAIN, self.signer.id(), e).unwrap();
+        let mut e = self.entropy();
+        let application = sign_application(&self.signer, DOMAIN, &package, &mut e).unwrap();
         let remote = Remote::connect(w.wire.share()).await.unwrap();
         let (home, e) = (vec![self.home.store()], self.entropy());
         let mut o = Opening::guest(remote, home, e, self.custody.share())
@@ -1463,6 +1466,7 @@ fn lost_keys_are_recovered() {
         let body = Body::Restore {
             key: Box::new(id),
             approvals: vec![one],
+            replaces: Vec::new(),
         };
         let (now, key) = (node.time().await.unwrap(), sig_key(3));
         let entry = g.control().sign(body, now, &key, &mut e).unwrap();
@@ -1474,7 +1478,7 @@ fn lost_keys_are_recovered() {
             let g = Box::pin(d.guest(&w)).await;
             let me = MlsMember::found(DOMAIN, d.signer.id(), d.entropy()).unwrap();
             let some = approvals.get(..enough).unwrap();
-            let r = Box::pin(g.recover(&d.signer, &secret, some, Box::new(me))).await;
+            let r = Box::pin(g.recover(&d.signer, &secret, some, &[], Box::new(me))).await;
             if enough == 1 {
                 assert_eq!(r.err(), Some(KvError::Unauthorized));
                 continue;
@@ -1493,7 +1497,7 @@ fn lost_keys_are_recovered() {
         let mut other = Device::new(5);
         let g = Box::pin(other.guest(&w)).await;
         let me = MlsMember::found(DOMAIN, other.signer.id(), other.entropy()).unwrap();
-        let r = Box::pin(g.recover(&other.signer, &secret, &approvals, Box::new(me))).await;
+        let r = Box::pin(g.recover(&other.signer, &secret, &approvals, &[], Box::new(me))).await;
         assert!(r.is_err());
     });
 }
@@ -1521,6 +1525,10 @@ fn recovery_plans_change_slowly() {
         let two = approve(&mut a, 2);
         let r = a.set_recovery(&w.dave, next(), two).await;
         assert_eq!(r, Err(KvError::Unauthorized));
+        // What it takes to recover is not enough to change the plan (D-128).
+        let two = approve(&mut a, 2);
+        let r = a.set_recovery(&w.alice, next(), two).await;
+        assert_eq!(r, Err(KvError::Unauthorized));
 
         let current = |a: &Remotely| {
             let r = a.control().recovery().unwrap();
@@ -1530,8 +1538,8 @@ fn recovery_plans_change_slowly() {
             )
         };
         for cancel in [true, false] {
-            let two = approve(&mut a, 2);
-            a.set_recovery(&w.alice, next(), two).await.unwrap();
+            let three = approve(&mut a, 3);
+            a.set_recovery(&w.alice, next(), three).await.unwrap();
             a.renew_recovery(&w.alice).await.unwrap();
             assert_eq!(current(&a), (true, false));
             // An admin cannot hurry it, nor pretend that time has passed.
@@ -1592,7 +1600,7 @@ fn recovery_rules_nest() {
                 approvals.push(g.approve_recovery(k, &id, &public).await.unwrap());
             }
             let me = MlsMember::found(DOMAIN, d.signer.id(), d.entropy()).unwrap();
-            let r = Box::pin(g.recover(&d.signer, &secret, &approvals, Box::new(me))).await;
+            let r = Box::pin(g.recover(&d.signer, &secret, &approvals, &[], Box::new(me))).await;
             assert_eq!(r.is_ok(), works, "{by:?}");
         }
     });
