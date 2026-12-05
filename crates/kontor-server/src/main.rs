@@ -6,7 +6,7 @@
 //!               [--page-size <bytes>] [--passes]
 //! kontor-server --listen <address> --key <file> --data <directory>
 //!               --client <identity>... --witness <name>
-//!               --log <origin>=<key>...
+//!               --log <origin>=<key>... [--http <address>]
 //! ```
 //!
 //! Each `--data` directory of a node is a mirror; give two or more, on
@@ -20,7 +20,11 @@
 //! With `--witness`, it keeps an eye on storage nodes instead (D-125): run it
 //! where they have no power over it. `--log` names a log and the public key
 //! its clients sign with. A witness signs with the key it identifies itself
-//! with.
+//! with. With `--http`, it also takes C2SP `POST /add-checkpoint` requests
+//! over HTTP there (D-249), and prints that address and its C2SP verifier key
+//! after the others: `kontor` and other logs' clients can then use it. It
+//! speaks plain HTTP; put TLS in front of it if the logs it serves are not
+//! to be seen.
 //!
 //! The node holds no keys to the data. After a storage error it exits, and
 //! recovers when started again (crash-only, D-217).
@@ -63,6 +67,7 @@ struct Options {
     suite: String,
     page_size: PageSize,
     witness: Option<String>,
+    http: Option<SocketAddr>,
     logs: Vec<Verifier>,
     passes: bool,
 }
@@ -70,7 +75,7 @@ struct Options {
 fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let (mut listen, mut key, mut data) = (None, None, Vec::new());
     let mut clients = BTreeSet::new();
-    let (mut witness, mut logs) = (None, Vec::new());
+    let (mut witness, mut logs, mut http) = (None, Vec::new(), None);
     let (mut suite, mut page_size) = ("aes".to_owned(), PageSize::DEFAULT);
     let mut args = args.skip(1);
     let mut passes = false;
@@ -90,6 +95,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
                 clients.insert(PeerIdentity::from_bytes(key));
             }
             "--witness" => witness = Some(value),
+            "--http" => http = Some(value.parse().map_err(|_| bad())?),
             "--log" => {
                 let log = value
                     .split_once('=')
@@ -107,6 +113,9 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
     if data.is_empty() {
         return Err("--data is required".into());
     }
+    if http.is_some() && witness.is_none() {
+        return Err("only a witness serves HTTP".into());
+    }
     Ok(Options {
         listen: listen.ok_or("--listen is required")?,
         key: key.ok_or("--key is required")?,
@@ -115,6 +124,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
         suite,
         page_size,
         witness,
+        http,
         logs,
         passes,
     })
@@ -152,12 +162,18 @@ fn secret(path: &Path) -> Result<[u8; 32], String> {
     clippy::print_stdout,
     reason = "how a supervisor learns that it is ready, and where"
 )]
-fn listen(o: &Options, seed: &[u8; 32]) -> Result<TlsServer, String> {
+fn listen(o: &Options, seed: &[u8; 32], http: Option<&str>) -> Result<TlsServer, String> {
     let key = TransportKey::from_seed(seed).map_err(|e| e.to_string())?;
     let anyone = o.passes && o.witness.is_none();
     let clients = (!anyone).then(|| o.clients.clone());
     let server = TlsServer::listen(o.listen, &key, clients).map_err(|e| e.to_string())?;
-    println!("{} {}", hex(&key.identity().to_bytes()), server.address());
+    let mut ready = format!("{} {}", hex(&key.identity().to_bytes()), server.address());
+    if let (Some(at), Some(vkey)) = (o.http, http) {
+        let at = server.serve_http(at, "/add-checkpoint");
+        let at = at.map_err(|e| format!("--http: {e}"))?;
+        ready = format!("{ready} {at} {vkey}");
+    }
+    println!("{ready}");
     Ok(server)
 }
 
@@ -175,7 +191,7 @@ async fn node<S: CipherSuite>(o: Options) -> Result<(), String> {
     let (mut node, _) = Node::<S, _, _>::open(store, vec![SystemWallClock])
         .await
         .map_err(|e| format!("recovery: {e:?}"))?;
-    let server = listen(&o, &seed)?;
+    let server = listen(&o, &seed, None)?;
     while let Some(next) = server.next_within(QUIET) {
         let Some(request) = next else {
             // Receipts wait no longer than a minute, and then a little.
@@ -185,7 +201,7 @@ async fn node<S: CipherSuite>(o: Options) -> Result<(), String> {
             }
             continue;
         };
-        let device = Some(request.peer).filter(|p| o.clients.contains(p));
+        let device = request.peer.filter(|p| o.clients.contains(p));
         let answer = kontor_wire::serve::<S, _>(&mut node, device, &request.message).await;
         request.answer(answer);
         if node.poisoned() {
@@ -202,14 +218,19 @@ async fn witness(o: Options, name: String) -> Result<(), String> {
         return Err("a witness has one --data directory".into());
     };
     let heads = FileHeads::open(dir.clone()).map_err(|e| e.to_string())?;
+    let vkey = key.verifier().to_vkey();
     let mut witness = Witness::new(key, o.logs.clone(), heads);
-    let server = listen(&o, &seed)?;
+    let server = listen(&o, &seed, Some(&vkey))?;
     while let Some(request) = server.next() {
         let now = SystemWallClock.now().map_err(|_| "no clock")?;
         let seconds = now.to_millis().checked_div(1000).unwrap_or(0);
         let text = str::from_utf8(&request.message).unwrap_or("");
         let answer = witness.add_checkpoint(text, seconds).await;
-        request.answer(kontor_wire::encode_response(&answer));
+        if request.peer.is_some() {
+            request.answer(kontor_wire::encode_response(&answer));
+        } else {
+            request.answer_http(answer.status, answer.body.as_bytes());
+        }
     }
     Err("no longer listening".into())
 }

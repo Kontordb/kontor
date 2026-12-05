@@ -12,6 +12,7 @@ publish.workspace = true
 kontor-caps = { path = "../kontor-caps" }
 kontor-types = { path = "../kontor-types" }
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+webpki-roots = { version = "=1.0.12", default-features = false }
 zeroize = { version = "=1.9.2", default-features = false }
 
 [dev-dependencies]

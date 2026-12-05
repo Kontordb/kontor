@@ -195,3 +195,20 @@ fn a_witness_signs_one_history() {
     });
     assert_eq!(hex(&empty()).len(), 64);
 }
+
+/// Verifier keys read back as they were written, and only with their own ID.
+#[test]
+fn verifier_keys_round_trip() {
+    let w = NoteKey::witness("witness.example/w1", &[3; 32]).unwrap();
+    let vkey = w.verifier().to_vkey();
+    assert_eq!(Verifier::parse(&vkey).as_ref(), Some(w.verifier()));
+    let l = NoteKey::log("example.com/log", &[4; 32]).unwrap();
+    assert_eq!(
+        Verifier::parse(&l.verifier().to_vkey()).as_ref(),
+        Some(l.verifier())
+    );
+    let (name, rest) = vkey.split_once('+').unwrap();
+    let (_, key) = rest.split_once('+').unwrap();
+    assert_eq!(Verifier::parse(&format!("{name}+00000000+{key}")), None);
+    assert_eq!(Verifier::parse(&format!("other+{rest}")), None);
+}

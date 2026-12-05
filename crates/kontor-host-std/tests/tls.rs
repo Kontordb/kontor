@@ -36,7 +36,7 @@ fn server() -> TlsServer {
 fn serve(server: TlsServer) {
     std::thread::spawn(move || {
         while let Some(r) = server.next() {
-            assert_eq!(r.peer, key(2).identity());
+            assert_eq!(r.peer, Some(key(2).identity()));
             let answer = r.message.iter().rev().copied().collect();
             r.answer(answer);
         }

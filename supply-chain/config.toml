@@ -720,6 +720,11 @@ version = "0.2.130"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
+[[exemptions.webpki-roots]]
+version = "1.0.12"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Data only: Mozilla's root certificates as constants, with #![forbid(unsafe_code)] and one dependency, rustls-pki-types. Used only by the kontor program's HTTPS client for witnesses that others run (D-249). Cosignatures are checked separately, so a wrong root lets a connection be intercepted, which shows which log asks and can deny service, but cannot forge a witness. Published by the rustls team (ctz, djc)."
+
 [[exemptions.windows-link]]
 version = "0.2.1"
 criteria = "no-ambient-authority"

@@ -33,6 +33,8 @@ allow = [
     "ISC",
     # unicode-ident, a build-time dependency of proc-macro crates.
     "Unicode-3.0",
+    # webpki-roots: Mozilla's root certificates, as data (D-249).
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
 

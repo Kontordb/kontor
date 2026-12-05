@@ -19,6 +19,7 @@ const COSIGNATURE: u8 = 4;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Verifier {
     name: String,
+    kind: u8,
     id: [u8; 4],
     key: VerifyingKey,
 }
@@ -37,9 +38,35 @@ impl Verifier {
         let [a, b, c, d, ..] = full;
         Some(Self {
             name: name.to_string(),
+            kind,
             id: [a, b, c, d],
             key,
         })
+    }
+
+    /// A key written as a C2SP verifier key: its name, its key ID in hex and
+    /// its type and key in base64, joined by `+`. Witnesses publish theirs so.
+    pub fn parse(vkey: &str) -> Option<Self> {
+        let (name, rest) = vkey.split_once('+')?;
+        let (id, key) = rest.split_once('+')?;
+        let bytes = base64::decode(key)?;
+        let (&kind, key) = bytes.split_first()?;
+        if kind != LOG && kind != COSIGNATURE {
+            return None;
+        }
+        let key = VerifyingKey::from_bytes(key.try_into().ok()?).ok()?;
+        let v = Self::new(name, kind, key)?;
+        (v.hex_id() == id).then_some(v)
+    }
+
+    /// The key as a C2SP verifier key.
+    pub fn to_vkey(&self) -> String {
+        let key = base64::encode(&[&[self.kind][..], self.key.as_bytes()].concat());
+        format!("{}+{}+{key}", self.name, self.hex_id())
+    }
+
+    fn hex_id(&self) -> String {
+        self.id.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// The key with which log `origin` signs.

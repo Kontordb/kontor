@@ -3,7 +3,8 @@
 //! ```text
 //! kontor key     --dir <directory> --log <name>
 //! kontor init    --dir <directory> --node <identity>@<address>
-//!                (--witness <name>=<identity>@<address> | --no-witness)
+//!                (--witness <name>=<identity>@<address>
+//!                 | --witness <verifier key>@<URL> | --no-witness)
 //! kontor sql     --dir <directory> [<statement>]
 //! kontor forget  --dir <directory> <kind> <data subject>
 //! kontor tend    --dir <directory>
@@ -30,7 +31,9 @@
 //! `remove` takes the members as `add` named them, and keeps new data from them.
 //!
 //! The witness shows whether the node hides anything (D-125). To do without one
-//! has to be asked for.
+//! has to be asked for. Any witness that speaks the C2SP protocol over HTTP or
+//! HTTPS will do, if it knows the log (D-249): give its verifier key, as it
+//! publishes it, and its URL.
 
 #![cfg(unix)]
 
@@ -43,7 +46,7 @@ use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use kontor_caps::{Entropy as _, PeerIdentity, SecretStore as _};
+use kontor_caps::{Entropy as _, IoError, PeerIdentity, SecretStore as _};
 use kontor_client::database::{Answer, Database};
 use kontor_client::group::sign_application;
 use kontor_client::keytree::Custody;
@@ -52,7 +55,7 @@ use kontor_crypto::sig::VerifyingKey;
 use kontor_crypto::{HolderKey, V1Aes, kem};
 use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{
-    FileBlockStore, FileSecrets, OsEntropy, SystemWallClock, TlsDialer, TransportKey,
+    FileBlockStore, FileSecrets, HttpWitness, OsEntropy, SystemWallClock, TlsDialer, TransportKey,
 };
 use kontor_ir::{Statement, Value};
 use kontor_log::KvError;
@@ -65,6 +68,7 @@ use kontor_server::{hex, key_bytes};
 use kontor_types::{DomainId, PageSize};
 use kontor_wire::{Dialed, Kept, Remote, RemoteWitness};
 use kontor_witness::note::{NoteKey, Verifier};
+use kontor_witness::{Cosigner, Response};
 use zeroize::Zeroizing;
 
 type S = V1Aes;
@@ -79,6 +83,33 @@ const BEHIND: usize = 1000;
 const DAY: u64 = 86_400_000;
 
 type Failure = Box<dyn core::error::Error>;
+
+/// Where a witness is.
+enum Reach {
+    /// A Kontor witness, over a Kontor link.
+    Link(Peer),
+    /// Any C2SP witness, at this URL (D-249).
+    Http(String),
+}
+
+/// A witness to ask.
+enum Asked {
+    Link(Box<RemoteWitness<Dialed<TlsDialer>>>),
+    Http(HttpWitness),
+}
+
+impl Cosigner for Asked {
+    async fn add_checkpoint(&mut self, request: &str) -> Result<Response, IoError> {
+        match self {
+            Self::Link(w) => w.add_checkpoint(request).await,
+            Self::Http(w) => {
+                let (status, body) = w.post(request.as_bytes()).map_err(|_| IoError::Device)?;
+                let body = String::from_utf8(body).map_err(|_| IoError::Device)?;
+                Ok(Response { status, body })
+            }
+        }
+    }
+}
 
 /// A machine to reach.
 #[derive(Clone, Copy)]
@@ -138,7 +169,7 @@ struct Device {
     /// same one.
     second: Signer<S>,
     node: Option<Peer>,
-    witness: Option<(Verifier, Peer)>,
+    witness: Option<(Verifier, Reach)>,
 }
 
 #[expect(
@@ -194,10 +225,15 @@ impl Device {
         let name = set.get("log").ok_or("--log is required")?;
         let node = set.get("node").map(|n| Peer::read(n).ok_or("--node"));
         let witness = set.get("witness").map(|w| {
+            if w.contains("://") {
+                let (vkey, url) = w.split_once('@').ok_or("--witness")?;
+                let known = Verifier::parse(vkey).ok_or("--witness: not a verifier key")?;
+                return Ok::<_, &str>((known, Reach::Http(url.into())));
+            }
             let (name, peer) = w.split_once('=').ok_or("--witness")?;
             let peer = Peer::read(peer).ok_or("--witness")?;
             let known = Verifier::witness(name, &peer.identity.to_bytes());
-            Ok::<_, &str>((known.ok_or("--witness")?, peer))
+            Ok((known.ok_or("--witness")?, Reach::Link(peer)))
         });
         let witness = witness.transpose()?;
         if node.is_some() && witness.is_none() && !set.contains_key("no-witness") {
@@ -239,10 +275,17 @@ impl Device {
         Ok((node, vec![home], Custody::stored(Box::new(roots))?))
     }
 
+    fn ask(&self, at: &Reach) -> Result<Asked, Failure> {
+        Ok(match at {
+            Reach::Link(peer) => Asked::Link(Box::new(RemoteWitness(self.dial(*peer)?))),
+            Reach::Http(url) => Asked::Http(HttpWitness::new(url)?),
+        })
+    }
+
     /// Checks with the witness that the node hides nothing.
     async fn attest(&self, c: &mut Me) -> Result<(), Failure> {
         if let Some((known, at)) = &self.witness {
-            let mut w = RemoteWitness(self.dial(*at)?);
+            let mut w = self.ask(at)?;
             let r = Box::pin(c.attest(&mut w, known, &self.log)).await;
             r.map_err(distrust)?;
         }
@@ -255,7 +298,7 @@ impl Device {
     ) -> Result<(), Failure> {
         Box::pin(o.catch_up()).await?;
         if let Some((known, at)) = &self.witness {
-            let mut w = RemoteWitness(self.dial(*at)?);
+            let mut w = self.ask(at)?;
             let r = Box::pin(o.attest(&mut w, known, &self.log)).await;
             r.map_err(distrust)?;
         }

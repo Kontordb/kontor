@@ -63,13 +63,13 @@ const SPKI: [u8; 12] = [
     clippy::disallowed_types,
     reason = "this module implements the PeerLink capability (D-66)"
 )]
-type Tcp = std::net::TcpStream;
+pub(crate) type Tcp = std::net::TcpStream;
 
 #[expect(
     clippy::disallowed_types,
     reason = "this module implements the PeerLink capability (D-66)"
 )]
-type TcpListener = std::net::TcpListener;
+pub(crate) type TcpListener = std::net::TcpListener;
 
 /// The key this machine identifies itself with to its peers.
 pub struct TransportKey {
@@ -235,7 +235,7 @@ impl ClientCertVerifier for Known {
 
 /// A socket whose reads and writes end by a deadline while connecting, so a
 /// peer cannot hold a connection open by sending a byte at a time.
-struct Timed {
+pub(crate) struct Timed {
     tcp: Tcp,
     clock: SystemMonotonicClock,
     until: Option<MonoInstant>,
@@ -243,9 +243,14 @@ struct Timed {
 
 impl Timed {
     fn new(tcp: Tcp) -> io::Result<Self> {
+        Self::within(tcp, CONNECT)
+    }
+
+    /// A socket whose reads and writes end `wait` from now.
+    pub(crate) fn within(tcp: Tcp, wait: Duration) -> io::Result<Self> {
         tcp.set_nodelay(true)?;
         let clock = SystemMonotonicClock::new();
-        let wait = u64::try_from(CONNECT.as_nanos()).map_err(io::Error::other)?;
+        let wait = u64::try_from(wait.as_nanos()).map_err(io::Error::other)?;
         let until = clock.now().checked_add(MonoDuration::from_nanos(wait)).ok();
         Ok(Self { tcp, clock, until })
     }
@@ -404,17 +409,22 @@ impl PeerLink for TlsLink {
 
 /// A request from a client.
 pub struct Request {
-    /// Who sent it.
-    pub peer: PeerIdentity,
-    /// What it says.
+    /// Who sent it, or `None` if it came over HTTP.
+    pub peer: Option<PeerIdentity>,
+    /// What it says: over HTTP, the body.
     pub message: Vec<u8>,
-    answer: SyncSender<Vec<u8>>,
+    pub(crate) answer: SyncSender<Vec<u8>>,
 }
 
 impl Request {
     /// Answers the request. The client may be gone by now.
     pub fn answer(self, answer: Vec<u8>) {
         let _ = self.answer.send(answer);
+    }
+
+    /// Answers a request that came over HTTP.
+    pub fn answer_http(self, status: u16, body: &[u8]) {
+        self.answer([&status.to_be_bytes()[..], body].concat());
     }
 }
 
@@ -423,6 +433,7 @@ impl Request {
 /// encryption, so a slow client holds up no one else.
 pub struct TlsServer {
     requests: Receiver<Request>,
+    to_node: SyncSender<Request>,
     address: SocketAddr,
 }
 
@@ -456,6 +467,7 @@ impl TlsServer {
         let address = listener.local_addr()?;
         let (to_node, requests) = sync_channel(0);
         let links = Arc::new(Mutex::new(Links::default()));
+        let mine = to_node.clone();
         std::thread::Builder::new().spawn(move || {
             for tcp in listener.incoming() {
                 let Ok(tcp) = tcp else {
@@ -475,12 +487,22 @@ impl TlsServer {
                 }
             }
         })?;
-        Ok(Self { requests, address })
+        Ok(Self {
+            requests,
+            to_node: mine,
+            address,
+        })
     }
 
     /// The address it listens on.
     pub const fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Also takes requests over HTTP, as `POST` to `path`, on `address`.
+    /// Returns where it listens for them.
+    pub fn serve_http(&self, address: impl ToSocketAddrs, path: &str) -> io::Result<SocketAddr> {
+        crate::http::listen(address, path, self.to_node.clone())
     }
 
     /// Waits for the next request. `None` means it no longer listens.
@@ -501,20 +523,20 @@ impl TlsServer {
 
 /// The connections open, in all and from each address.
 #[derive(Default)]
-struct Links {
+pub(crate) struct Links {
     all: usize,
     from: BTreeMap<IpAddr, usize>,
 }
 
 /// One of the connections a node may have.
-struct Slot {
+pub(crate) struct Slot {
     links: Arc<Mutex<Links>>,
     from: IpAddr,
 }
 
 impl Slot {
     /// A slot for a connection from `from`, unless there are too many.
-    fn take(links: &Arc<Mutex<Links>>, from: IpAddr) -> Option<Self> {
+    pub(crate) fn take(links: &Arc<Mutex<Links>>, from: IpAddr) -> Option<Self> {
         let mut l = links.lock().ok()?;
         let mine = l.from.get(&from).copied().unwrap_or(0);
         if l.all >= MAX_LINKS || mine >= MAX_LINKS_FROM {
@@ -561,7 +583,7 @@ fn attend(tcp: Tcp, config: Arc<ServerConfig>, to_node: &SyncSender<Request>) ->
         let message = read_message(&mut stream)?;
         let (answer, answered) = sync_channel(1);
         let request = Request {
-            peer,
+            peer: Some(peer),
             message,
             answer,
         };

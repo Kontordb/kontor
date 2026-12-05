@@ -38,6 +38,8 @@ struct Server {
     process: Child,
     identity: PeerIdentity,
     address: SocketAddr,
+    /// Where a witness takes HTTP, and its verifier key.
+    http: Option<(SocketAddr, String)>,
 }
 
 impl Drop for Server {
@@ -71,6 +73,14 @@ fn witness(dir: &Path, listen: &str, clients: &[PeerIdentity], logs: &[&str]) ->
     start(&dir.join("witness.key"), listen, clients, &more)
 }
 
+fn witness_over_http(dir: &Path, logs: &[&str]) -> Server {
+    let data = dir.join("heads");
+    let mut more = vec!["--witness", "witness.test", "--http", "127.0.0.1:0"];
+    more.extend(["--data", data.to_str().unwrap()]);
+    more.extend(logs.iter().flat_map(|l| ["--log", l]));
+    start(&dir.join("witness.key"), "127.0.0.1:0", &[], &more)
+}
+
 fn start(key: &Path, listen: &str, clients: &[PeerIdentity], more: &[&str]) -> Server {
     let mut process = Command::new(env!("CARGO_BIN_EXE_kontor-server"))
         .args(["--listen", listen])
@@ -85,11 +95,16 @@ fn start(key: &Path, listen: &str, clients: &[PeerIdentity], more: &[&str]) -> S
     BufReader::new(process.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    let (id, address) = line.trim().split_once(' ').unwrap();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let http = match words.as_slice() {
+        [_, _, at, vkey] => Some((at.parse().unwrap(), (*vkey).to_owned())),
+        _ => None,
+    };
     Server {
         process,
-        identity: read_identity(id),
-        address: address.parse().unwrap(),
+        identity: read_identity(words.first().unwrap()),
+        address: words.get(1).unwrap().parse().unwrap(),
+        http,
     }
 }
 
@@ -319,4 +334,38 @@ fn a_person_uses_the_programs() {
     kontor(&phone, &["tend"], "").unwrap();
     assert_eq!(kontor(&phone, &all, "").unwrap(), "id\tnote\n2\tc\n");
     drop((server, notary));
+}
+
+/// A witness can be reached over HTTP, as public ones are (D-249).
+#[test]
+fn a_witness_can_be_reached_over_http() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor-http");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let device = dir.join("device");
+    let (id, log) = new_device(&device);
+    let server = node(&dir, "127.0.0.1:0", &[id]);
+    let notary = witness_over_http(&dir, &[&log]);
+    let (address, vkey) = notary.http.clone().unwrap();
+    let w = format!("{vkey}@http://{address}/");
+    kontor(
+        &device,
+        &["init", "--node", &at(&server), "--witness", &w],
+        "",
+    )
+    .unwrap();
+    let sql = "CREATE KEYSPACE app;
+        CREATE TABLE app.t (id INT PRIMARY KEY);
+        INSERT INTO app.t (id) VALUES (1);";
+    kontor(&device, &["sql"], sql).unwrap();
+    // The witness keeps the head of the log.
+    assert_eq!(std::fs::read_dir(dir.join("heads")).unwrap().count(), 1);
+    let all = ["sql", "SELECT id FROM app.t"];
+    assert_eq!(kontor(&device, &all, "").unwrap(), "id\n1\n");
+
+    // Another key does not vouch for this log.
+    let other = NoteKey::witness("witness.test", &[9; 32]).unwrap();
+    let w = format!("{}@http://{address}/", other.verifier().to_vkey());
+    let said = kontor(&device, &[&all[..], &["--witness", &w]].concat(), "");
+    assert!(said.unwrap_err().contains("witness"));
 }
