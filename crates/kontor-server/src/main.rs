@@ -33,6 +33,7 @@ mod heads;
 
 use alloc::collections::BTreeSet;
 use core::net::SocketAddr;
+use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -160,6 +161,9 @@ fn listen(o: &Options, seed: &[u8; 32]) -> Result<TlsServer, String> {
     Ok(server)
 }
 
+/// How long a node waits for a request before it tends to its receipts.
+const QUIET: Duration = Duration::from_secs(10);
+
 async fn node<S: CipherSuite>(o: Options) -> Result<(), String> {
     let seed = secret(&o.key)?;
     let mut mirrors = Vec::new();
@@ -172,7 +176,15 @@ async fn node<S: CipherSuite>(o: Options) -> Result<(), String> {
         .await
         .map_err(|e| format!("recovery: {e:?}"))?;
     let server = listen(&o, &seed)?;
-    while let Some(request) = server.next() {
+    while let Some(next) = server.next_within(QUIET) {
+        let Some(request) = next else {
+            // Receipts wait no longer than a minute, and then a little.
+            let r = node.tend_receipts().await;
+            if r.is_err() || node.poisoned() {
+                return Err("storage failed".into());
+            }
+            continue;
+        };
         let device = Some(request.peer).filter(|p| o.clients.contains(p));
         let answer = kontor_wire::serve::<S, _>(&mut node, device, &request.message).await;
         request.answer(answer);

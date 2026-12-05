@@ -208,12 +208,12 @@ where
                 return if old.is_empty() {
                     Ok(())
                 } else {
-                    self.node.reclaim(&old).await
+                    self.reclaim(admin, old).await
                 };
             }
             // Others logged something first, perhaps keys that are missing
             // here.
-            self.node.reclaim(&pages).await?;
+            self.reclaim(admin, pages).await?;
         }
         Err(KvError::Conflict)
     }

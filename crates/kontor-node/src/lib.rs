@@ -12,7 +12,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, PeerIdentity, WallClock};
-use kontor_crypto::{CipherSuite, DigestBytes, Pass};
+use kontor_crypto::{CipherSuite, Pass};
 use kontor_page::manifest::{LogLink, SignedLogManifest};
 use kontor_types::{LogTime, PageSize, PartitionId};
 
@@ -21,7 +21,9 @@ use kontor_log::audit::{Audited, Reader, Receipts};
 use kontor_log::check::{PageSource, check_tx};
 use kontor_log::codec::Writer;
 use kontor_log::control::{Body, Entry as ControlEntry};
-use kontor_log::log::{Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, Rekeyed, Reply};
+use kontor_log::log::{
+    Acceptance, Appended, CommitFrame, NodeApi, Rebuilt, Reclaim, Rekeyed, Reply,
+};
 use kontor_log::state::{Commit, LogState};
 use kontor_log::store::{
     F_ACCEPT, F_COMMIT, F_CONTROL, F_RECEIPTS, F_RECERT, F_REWRITE, F_TOMBSTONE, F_VOID, Frame,
@@ -254,6 +256,19 @@ where
         Ok(Appended::Rekey(r))
     }
 
+    /// Logs receipts that have waited long enough, though nothing more was
+    /// served. To be called when the node has nothing else to do.
+    pub async fn tend_receipts(&mut self) -> Result<(), KvError> {
+        if self.receipts.served.is_empty() {
+            return Ok(());
+        }
+        let age = self.log_time().to_u64().saturating_sub(self.since.to_u64());
+        if age >= RECEIPT_AGE {
+            self.log_receipts().await?;
+        }
+        Ok(())
+    }
+
     /// Logs what was served since the last time. To be called before the
     /// node stops.
     pub async fn log_receipts(&mut self) -> Result<(), KvError> {
@@ -291,16 +306,13 @@ where
                 pages.extend(a.manifest().pages.iter().map(|(_, h)| *h));
             }
         }
+        // Those of rewrites waiting for their re-certification.
+        pages.extend(self.rewrites.pages());
         pages
     }
 
     fn replay_tombstone(&mut self, payload: &[u8]) -> Result<(), KvError> {
-        let len = <S::Digest as DigestBytes>::LEN;
-        if len == 0 || payload.len().checked_rem(len) != Some(0) {
-            return Err(KvError::Corrupt);
-        }
-        for c in payload.chunks(len) {
-            let h = S::Digest::from_slice(c).ok_or(KvError::Corrupt)?;
+        for h in Reclaim::<S>::decode(payload)?.dead {
             self.store.forget(&h);
         }
         Ok(())
@@ -554,17 +566,20 @@ where
         self.apply_recert(r).map(|a| self.reply(a))
     }
 
-    /// Reclaims pages nothing refers to any more (D-121).
-    async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {
+    /// Reclaims pages nothing refers to any more, as an admin asks (D-121).
+    /// The tombstone says who did.
+    async fn reclaim(&mut self, r: &Reclaim<S>) -> Result<(), KvError> {
         self.live()?;
+        let c = &self.state.control;
+        let domain = c.domain().ok_or(KvError::Missing)?;
+        let admins = c.admins();
+        let key = admins.iter().find(|(id, _)| *id == r.by);
+        r.verify(domain, key.ok_or(KvError::Unauthorized)?.1)?;
         let used = self.referenced();
-        if dead.iter().any(|h| used.contains(h)) {
+        if r.dead.is_empty() || r.dead.iter().any(|h| used.contains(h)) {
             return Err(KvError::Unauthorized);
         }
-        let mut frame = Vec::new();
-        for h in dead {
-            frame.extend_from_slice(h.as_ref());
-        }
+        let frame = r.encode()?;
         self.write_frame(F_TOMBSTONE, &frame).await?;
         self.replay_tombstone(&frame)
     }

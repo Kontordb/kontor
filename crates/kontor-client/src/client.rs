@@ -25,7 +25,7 @@ use crate::tree::{Pages, Tree, leaf_id};
 use kontor_log::KvError;
 use kontor_log::codec::Reader;
 use kontor_log::control::{Body, Control, Entry as ControlEntry, Mode, id_of};
-use kontor_log::log::{Appended, CommitFrame, NodeApi, Reply};
+use kontor_log::log::{Appended, CommitFrame, NodeApi, Reclaim, Reply};
 use kontor_log::state::{Checkpoint, Flag, LogState, Part};
 use kontor_log::store::{
     F_ACCEPT, F_CHECKPOINT, F_COMMIT, F_CONTROL, F_KEYTREE, F_RECEIPTS, F_RECERT, F_REWRITE,
@@ -457,6 +457,18 @@ where
         };
         let mine = clock.now().map_err(|_| KvError::Config)?.to_millis();
         Ok(t.min(LogTime::from_u64(mine.saturating_add(AHEAD))))
+    }
+
+    /// Has the node reclaim pages nothing refers to any more (D-121).
+    pub async fn reclaim(
+        &mut self,
+        admin: &Signer<S>,
+        dead: Vec<S::Digest>,
+    ) -> Result<(), KvError> {
+        let domain = self.local.log.control.domain().ok_or(KvError::Missing)?;
+        let e = &mut self.local.entropy;
+        let r = Reclaim::sign(domain, admin.id(), admin.key(), dead, e)?;
+        self.node.reclaim(&r).await
     }
 
     pub(crate) async fn sign_control(

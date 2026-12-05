@@ -169,11 +169,13 @@ pub enum SigContext {
     Floor,
     /// What a recovery holder approves (D-128).
     Recovery,
+    /// Pages an admin has a node reclaim (D-121).
+    Reclaim,
 }
 
 impl SigContext {
     /// Every context, for registry checks.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Txn,
         Self::Submit,
         Self::Grant,
@@ -185,6 +187,7 @@ impl SigContext {
         Self::Control,
         Self::Floor,
         Self::Recovery,
+        Self::Reclaim,
     ];
 
     /// The context's registered string.
@@ -201,6 +204,7 @@ impl SigContext {
             Self::Control => "control",
             Self::Floor => "floor",
             Self::Recovery => "recovery",
+            Self::Reclaim => "reclaim",
         }
     }
 }

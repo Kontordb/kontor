@@ -405,7 +405,7 @@ fn a_hostile_client_cannot_damage_the_log() {
         // Pages in use.
         let live = CommitFrame::<S>::decode(&of(F_COMMIT).payload).unwrap();
         let pages = live.signed.manifest().pages.clone();
-        assert!(r.reclaim(&pages).await.is_err());
+        assert!(c.reclaim(&w.alice, pages).await.is_err());
         // A correct tree without its pages.
         let mut a = c.rebuild(p, &w.alice).await.unwrap();
         let b = c.rebuild(p, &w.bob).await.unwrap();
@@ -1440,7 +1440,7 @@ fn lost_keys_are_recovered() {
         for h in &old {
             assert!(node.page(h).await.is_err());
         }
-        assert!(node.reclaim(&slot(&a)).await.is_err());
+        assert!(a.reclaim(&w.alice, slot(&a)).await.is_err());
         // These keys are only in the log.
         a.rotate_epoch(&w.alice, p).await.unwrap();
         put_for(&mut a, p, &w.alice, b"c", b"grace").await;

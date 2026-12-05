@@ -10,12 +10,12 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
-use core::net::SocketAddr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 use std::io::{self, Read, Write};
 use std::net::ToSocketAddrs;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 
 use kontor_caps::{Dialer, IoError, MonoDuration, MonoInstant, MonotonicClock as _};
 use kontor_caps::{PeerIdentity, PeerLink};
@@ -45,6 +45,10 @@ const IDLE: Duration = Duration::from_secs(600);
 
 /// Connections a node keeps at once, including those still connecting.
 const MAX_LINKS: usize = 1024;
+
+/// How many of them may come from one address, so that one machine cannot
+/// take them all.
+const MAX_LINKS_FROM: usize = 64;
 
 /// What precedes an Ed25519 key in PKCS #8 and in SubjectPublicKeyInfo
 /// (RFC 8410).
@@ -451,7 +455,7 @@ impl TlsServer {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         let (to_node, requests) = sync_channel(0);
-        let links = Arc::new(AtomicUsize::new(0));
+        let links = Arc::new(Mutex::new(Links::default()));
         std::thread::Builder::new().spawn(move || {
             for tcp in listener.incoming() {
                 let Ok(tcp) = tcp else {
@@ -459,7 +463,8 @@ impl TlsServer {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 };
-                let slot = Slot::take(&links);
+                let from = tcp.peer_addr().map(|a| a.ip());
+                let slot = from.ok().and_then(|from| Slot::take(&links, from));
                 let (config, to_node) = (Arc::clone(&config), to_node.clone());
                 if let Some(slot) = slot {
                     // No thread, no connection: it is closed.
@@ -482,21 +487,60 @@ impl TlsServer {
     pub fn next(&self) -> Option<Request> {
         self.requests.recv().ok()
     }
+
+    /// Waits for the next request, but no longer than `quiet`: then
+    /// `Some(None)`. `None` means it no longer listens.
+    pub fn next_within(&self, quiet: Duration) -> Option<Option<Request>> {
+        match self.requests.recv_timeout(quiet) {
+            Ok(r) => Some(Some(r)),
+            Err(RecvTimeoutError::Timeout) => Some(None),
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+}
+
+/// The connections open, in all and from each address.
+#[derive(Default)]
+struct Links {
+    all: usize,
+    from: BTreeMap<IpAddr, usize>,
 }
 
 /// One of the connections a node may have.
-struct Slot(Arc<AtomicUsize>);
+struct Slot {
+    links: Arc<Mutex<Links>>,
+    from: IpAddr,
+}
 
 impl Slot {
-    fn take(links: &Arc<AtomicUsize>) -> Option<Self> {
-        let slot = Self(Arc::clone(links));
-        (links.fetch_add(1, Ordering::Relaxed) < MAX_LINKS).then_some(slot)
+    /// A slot for a connection from `from`, unless there are too many.
+    fn take(links: &Arc<Mutex<Links>>, from: IpAddr) -> Option<Self> {
+        let mut l = links.lock().ok()?;
+        let mine = l.from.get(&from).copied().unwrap_or(0);
+        if l.all >= MAX_LINKS || mine >= MAX_LINKS_FROM {
+            return None;
+        }
+        l.all = l.all.checked_add(1)?;
+        l.from.insert(from, mine.checked_add(1)?);
+        Some(Self {
+            links: Arc::clone(links),
+            from,
+        })
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let Ok(mut l) = self.links.lock() else { return };
+        l.all = l.all.saturating_sub(1);
+        match l.from.get(&self.from).copied() {
+            Some(n) if n > 1 => {
+                l.from.insert(self.from, n.saturating_sub(1));
+            }
+            _ => {
+                l.from.remove(&self.from);
+            }
+        }
     }
 }
 
@@ -524,5 +568,28 @@ fn attend(tcp: Tcp, config: Arc<ServerConfig>, to_node: &SyncSender<Request>) ->
         to_node.send(request).map_err(io::Error::other)?;
         let answer = answered.recv().map_err(io::Error::other)?;
         write_message(&mut stream, &answer)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Red-team claim 4 (D-243): connections from one machine filled every
+    /// slot. Now one address gets no more than its share.
+    #[test]
+    fn one_address_cannot_take_every_slot() {
+        let links = Arc::new(Mutex::new(Links::default()));
+        let a = IpAddr::from([10, 0, 0, 1]);
+        let b = IpAddr::from([10, 0, 0, 2]);
+        let mine: Vec<Slot> = (0..MAX_LINKS_FROM)
+            .map_while(|_| Slot::take(&links, a))
+            .collect();
+        assert_eq!(mine.len(), MAX_LINKS_FROM);
+        assert!(Slot::take(&links, a).is_none());
+        let theirs = Slot::take(&links, b);
+        assert!(theirs.is_some());
+        drop(mine);
+        assert!(Slot::take(&links, a).is_some());
     }
 }

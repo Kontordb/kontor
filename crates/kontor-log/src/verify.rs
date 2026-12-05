@@ -108,6 +108,13 @@ impl<S: CipherSuite> Default for Rewrites<S> {
 }
 
 impl<S: CipherSuite> Rewrites<S> {
+    /// The pages of the staged rewrites.
+    pub fn pages(&self) -> impl Iterator<Item = S::Digest> + '_ {
+        self.staged
+            .iter()
+            .flat_map(|r| r.commit.manifest.manifest().pages.iter().copied())
+    }
+
     /// None yet.
     pub const fn new() -> Self {
         Self { staged: Vec::new() }

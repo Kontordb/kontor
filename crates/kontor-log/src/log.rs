@@ -5,12 +5,13 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-use kontor_crypto::CipherSuite;
+use kontor_caps::Entropy;
+use kontor_crypto::{CipherSuite, DigestBytes, SigContext, sig};
 use kontor_page::log::VerifiedStatement;
 use kontor_page::manifest::{
     AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, SignedLogManifest,
 };
-use kontor_types::{AuthorId, LogTime, PageNo, PageSize, PartitionId};
+use kontor_types::{AuthorId, DomainId, LogTime, PageNo, PageSize, PartitionId};
 
 use crate::KvError;
 use crate::check::PageSource;
@@ -62,8 +63,8 @@ pub trait NodeApi<S: CipherSuite>: PageSource<S> {
     /// Switches a partition to its stored rewrites.
     fn recertify(&mut self, frame: &[u8]) -> impl Future<Output = Result<Reply<S>, KvError>>;
 
-    /// Reclaims pages nothing refers to any more (D-121).
-    fn reclaim(&mut self, dead: &[S::Digest]) -> impl Future<Output = Result<(), KvError>>;
+    /// Reclaims pages nothing refers to any more, as an admin asks (D-121).
+    fn reclaim(&mut self, r: &Reclaim<S>) -> impl Future<Output = Result<(), KvError>>;
 
     /// The first log frame at or after `from`.
     fn frame(&mut self, from: u64) -> impl Future<Output = Result<Option<Frame>, KvError>>;
@@ -100,6 +101,79 @@ pub enum Appended<S: CipherSuite> {
     Accept(Acceptance<S>),
     /// A re-keyed partition.
     Rekey(Rekeyed<S>),
+}
+
+/// An admin's request that the node reclaim pages (D-121).
+pub struct Reclaim<S: CipherSuite> {
+    /// The admin.
+    pub by: AuthorId,
+    /// The admin's signature over [`Reclaim::message`].
+    pub signature: sig::Signature<S>,
+    /// The pages.
+    pub dead: Vec<S::Digest>,
+}
+
+impl<S: CipherSuite> Reclaim<S> {
+    /// An admin's request to reclaim `dead` in `domain`.
+    pub fn sign<E: Entropy>(
+        domain: DomainId,
+        by: AuthorId,
+        key: &sig::SigningKey<S>,
+        dead: Vec<S::Digest>,
+        entropy: &mut E,
+    ) -> Result<Self, KvError> {
+        let signature = key.sign(entropy, SigContext::Reclaim, &Self::message(domain, &dead))?;
+        Ok(Self {
+            by,
+            signature,
+            dead,
+        })
+    }
+
+    /// What the admin signs.
+    pub fn message(domain: DomainId, dead: &[S::Digest]) -> Vec<u8> {
+        let mut m = domain.to_bytes().to_vec();
+        for h in dead {
+            m.extend_from_slice(h.as_ref());
+        }
+        m
+    }
+
+    /// Checks the signature against `key`, the admin's key in `domain`.
+    pub fn verify(&self, domain: DomainId, key: &sig::VerifyingKey<S>) -> Result<(), KvError> {
+        let m = Self::message(domain, &self.dead);
+        Ok(key.verify(SigContext::Reclaim, &m, &self.signature)?)
+    }
+
+    /// The bytes of a tombstone frame, which say who reclaimed what.
+    pub fn encode(&self) -> Result<Vec<u8>, KvError> {
+        let mut w = Writer::new();
+        w.put(&self.by.to_bytes()).put(&self.signature.to_bytes());
+        w.len32(self.dead.len())?;
+        for h in &self.dead {
+            w.put(h.as_ref());
+        }
+        Ok(w.finish())
+    }
+
+    /// Reads what [`Reclaim::encode`] wrote.
+    pub fn decode(bytes: &[u8]) -> Result<Self, KvError> {
+        let mut r = Reader::new(bytes);
+        let by = AuthorId::from_bytes(r.array()?);
+        let signature = sig::Signature::from_bytes(&r.array()?)?;
+        let n = r.len32()?;
+        let len = <S::Digest as DigestBytes>::LEN;
+        let mut dead = Vec::new();
+        for _ in 0..n {
+            dead.push(S::Digest::from_slice(r.take(len)?).ok_or(KvError::Corrupt)?);
+        }
+        r.finish()?;
+        Ok(Self {
+            by,
+            signature,
+            dead,
+        })
+    }
 }
 
 /// A rebuild the node accepted, and the two members who made it.

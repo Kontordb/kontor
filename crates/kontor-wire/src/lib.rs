@@ -22,11 +22,11 @@ use kontor_types::{LogTime, PageNo, PageSize, PartitionId};
 use kontor_witness::{Cosigner, Response};
 
 use kontor_log::KvError;
-use kontor_log::audit::Audited;
+use kontor_log::audit::{self, Audited};
 use kontor_log::check::PageSource;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::Entry as ControlEntry;
-use kontor_log::log::{NodeApi, Rebuilt, Reply, padded, trimmed};
+use kontor_log::log::{NodeApi, Rebuilt, Reclaim, Reply, padded, trimmed};
 use kontor_log::store::{F_RECEIPTS, Frame};
 
 mod copy;
@@ -47,6 +47,9 @@ const FRAME: u8 = 10;
 /// Log frames are sent until they have this many bytes, so that reading a log
 /// does not take a round trip for each.
 const FRAMES: usize = 1 << 20;
+
+/// How many bytes of full pages one request may carry.
+const PADDED: usize = 256 << 20;
 
 /// Errors a client acts on, by code from 1. Any other arrives as `Corrupt`.
 const ERRORS: [KvError; 14] = [
@@ -252,9 +255,17 @@ fn result(mut answer: Vec<u8>) -> Result<Vec<u8>, KvError> {
 
 fn read_list<T>(
     r: &mut Reader<'_>,
-    mut item: impl FnMut(&mut Reader<'_>) -> Result<T, KvError>,
+    item: impl FnMut(&mut Reader<'_>) -> Result<T, KvError>,
 ) -> Result<Vec<T>, KvError> {
     let n = r.len32()?;
+    read_n(r, n, item)
+}
+
+fn read_n<T>(
+    r: &mut Reader<'_>,
+    n: usize,
+    mut item: impl FnMut(&mut Reader<'_>) -> Result<T, KvError>,
+) -> Result<Vec<T>, KvError> {
     let mut out = Vec::new();
     for _ in 0..n {
         out.push(item(r)?);
@@ -349,12 +360,9 @@ impl<S: CipherSuite, T: Transport> NodeApi<S> for Remote<S, T> {
         self.append(w).await
     }
 
-    async fn reclaim(&mut self, dead: &[S::Digest]) -> Result<(), KvError> {
+    async fn reclaim(&mut self, r: &Reclaim<S>) -> Result<(), KvError> {
         let mut w = request(RECLAIM);
-        w.len32(dead.len())?;
-        for h in dead {
-            w.put(h.as_ref());
-        }
+        w.put(&r.encode()?);
         self.tell(w).await
     }
 
@@ -431,7 +439,21 @@ where
     let (request, pass) = split_pass(request)?;
     let reader = node.admit(device, pass.as_ref())?;
     let mut r = Reader::new(request);
+    // A pass is for reading (D-229).
+    let reads = matches!(request.first(), Some(&(HELLO | PAGE | TIME | FRAME)));
+    if matches!(reader, audit::Reader::Pass(_)) && !reads {
+        return Err(KvError::Unauthorized);
+    }
     let size = node.page_size();
+    // Pages come trimmed, and grow to full pages here: no more than a
+    // message's worth in all, counted before any grows.
+    let mut room = PADDED;
+    let mut pages = |r: &mut Reader<'_>| {
+        let n = r.len32()?;
+        let bytes = n.checked_mul(size.to_usize()?).ok_or(KvError::TooLarge)?;
+        room = room.checked_sub(bytes).ok_or(KvError::TooLarge)?;
+        Ok::<_, KvError>(n)
+    };
     let digest = |r: &mut Reader<'_>| {
         S::Digest::from_slice(r.take(<S::Digest as DigestBytes>::LEN)?).ok_or(KvError::Corrupt)
     };
@@ -458,7 +480,8 @@ where
         }
         ORDER => {
             let manifest = SignedLogManifest::decode(r.bytes32()?)?;
-            let pages = read_list(&mut r, |r| padded(r.bytes32()?, size))?;
+            let n = pages(&mut r)?;
+            let pages = read_n(&mut r, n, |r| padded(r.bytes32()?, size))?;
             r.finish()?;
             Box::pin(node.order(manifest, pages)).await?;
         }
@@ -472,7 +495,8 @@ where
                 })
             };
             let (mut a, b) = (rebuilt()?, rebuilt()?);
-            a.pages = read_list(&mut r, |r| {
+            let n = pages(&mut r)?;
+            a.pages = read_n(&mut r, n, |r| {
                 let n = PageNo::from_be_bytes(r.array()?);
                 let page = padded(r.bytes32()?, size)?;
                 let h = page_hash::<S>(&page);
@@ -482,7 +506,8 @@ where
             Box::pin(node.accept(p, a, b)).await?;
         }
         PUT_REWRITES => {
-            let pages = read_list(&mut r, |r| padded(r.bytes32()?, size))?;
+            let n = pages(&mut r)?;
+            let pages = read_n(&mut r, n, |r| padded(r.bytes32()?, size))?;
             let frames = read_list(&mut r, |r| Ok(r.bytes32()?.to_vec()))?;
             r.finish()?;
             let pages: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
@@ -492,9 +517,7 @@ where
             Box::pin(node.recertify(r.rest())).await?;
         }
         RECLAIM => {
-            let dead = read_list(&mut r, digest)?;
-            r.finish()?;
-            Box::pin(node.reclaim(&dead)).await?;
+            Box::pin(node.reclaim(&Reclaim::decode(r.rest())?)).await?;
         }
         FRAME => {
             let mut from = u64::from_be_bytes(r.array()?);

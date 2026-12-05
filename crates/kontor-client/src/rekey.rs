@@ -282,8 +282,8 @@ where
 
         // Reclaim the old pages (D-121) and destroy the old keys.
         let dead: Vec<S::Digest> = old_pages.difference(&new_pages).copied().collect();
-        if !dead.is_empty() {
-            self.node.reclaim(&dead).await?;
+        if let (false, Some(admin)) = (dead.is_empty(), admins.first()) {
+            self.reclaim(admin, dead).await?;
         }
         self.clean_keys().await?;
         match admins.first() {
