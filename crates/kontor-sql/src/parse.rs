@@ -1275,6 +1275,13 @@ impl Parser {
                     return self.parens(|p| Ok(Expr::Exists(Box::new(p.query()?))));
                 }
                 (_, Token::Symbol("(")) => return self.call(),
+                (
+                    "current_date" | "current_time" | "current_timestamp" | "localtimestamp"
+                    | "now",
+                    _,
+                ) => {
+                    return Err(self.error("no clock: pass the time as a parameter"));
+                }
                 _ => return self.column(),
             },
             Token::Quoted(_) => return self.column(),
@@ -1489,30 +1496,195 @@ impl Parser {
     /// A function or an aggregate.
     fn call(&mut self) -> Result<Expr, SqlError> {
         let unknown = self.error("a known function");
-        let name = self.name()?;
+        // `left` and `right` are reserved, but are functions too.
+        let name = match self.peek() {
+            Token::Word(w) if w == "left" || w == "right" => {
+                let w = w.clone();
+                self.skip();
+                w
+            }
+            _ => self.name()?,
+        };
         self.expect("(")?;
         if let Some(fold) = fold_named(&name) {
             return self.aggregate(fold);
         }
-        let (op, args) = match name.as_str() {
-            "lower" => (Op::Lower, 1..=1),
-            "upper" => (Op::Upper, 1..=1),
-            "length" => (Op::Length, 1..=1),
-            "abs" => (Op::Abs, 1..=1),
-            "coalesce" => (Op::Coalesce, 1..=usize::MAX),
-            "current_principal" => (Op::Principal, 0..=0),
-            _ => return Err(unknown),
-        };
+        if let Some(e) = self.special(&name)? {
+            return Ok(e);
+        }
+        let op = function_named(&name).ok_or(unknown)?;
         let mut given = Vec::new();
         if !self.symbol(")") {
             given = self.list(|p| p.expr(0))?;
             self.expect(")")?;
         }
-        if !args.contains(&given.len()) {
+        let (least, most) = op.arity();
+        if !(least..=most).contains(&given.len()) {
             return Err(self.error("another number of arguments"));
         }
         Ok(Expr::Call(op, given))
     }
+
+    /// The functions with SQL's own syntax, after their opening parenthesis.
+    fn special(&mut self, name: &str) -> Result<Option<Expr>, SqlError> {
+        let call = |op, args| Ok(Some(Expr::Call(op, args)));
+        match name {
+            "extract" => {
+                let field = self.field()?;
+                self.need("from")?;
+                let x = self.expr(0)?;
+                self.expect(")")?;
+                call(Op::Extract, vec![field, x])
+            }
+            "position" => {
+                let sub = self.expr(5)?;
+                self.need("in")?;
+                let s = self.expr(0)?;
+                self.expect(")")?;
+                call(Op::Position, vec![s, sub])
+            }
+            "substring" => {
+                let s = self.expr(0)?;
+                let mut args = vec![s];
+                if self.symbol(",") {
+                    args.extend(self.list(|p| p.expr(0))?);
+                } else {
+                    let from = if self.word("from") {
+                        self.expr(0)?
+                    } else {
+                        Expr::Value(Value::Int(1))
+                    };
+                    args.push(from);
+                    if self.word("for") {
+                        args.push(self.expr(0)?);
+                    }
+                }
+                self.expect(")")?;
+                if !(2..=3).contains(&args.len()) {
+                    return Err(self.error("another number of arguments"));
+                }
+                call(Op::Substring, args)
+            }
+            "trim" => {
+                let op = if self.word("leading") {
+                    Op::Ltrim
+                } else if self.word("trailing") {
+                    Op::Rtrim
+                } else {
+                    let _ = self.word("both");
+                    Op::Btrim
+                };
+                // TRIM([where] [chars] FROM s), or TRIM(s).
+                let first = if self.is("from") {
+                    None
+                } else {
+                    Some(self.expr(0)?)
+                };
+                let args = if self.word("from") {
+                    let s = self.expr(0)?;
+                    let mut args = vec![s];
+                    args.extend(first);
+                    args
+                } else {
+                    let mut args: Vec<Expr> = first.into_iter().collect();
+                    if self.symbol(",") {
+                        args.push(self.expr(0)?);
+                    }
+                    args
+                };
+                self.expect(")")?;
+                if args.is_empty() {
+                    return Err(self.error("text to trim"));
+                }
+                call(op, args)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A field name for `extract`: a word, or text.
+    fn field(&mut self) -> Result<Expr, SqlError> {
+        let e = self.error("a field such as year");
+        let field = match self.peek() {
+            Token::Word(w) | Token::Text(w) | Token::Quoted(w) => w.to_ascii_lowercase(),
+            _ => return Err(e),
+        };
+        self.skip();
+        Ok(Expr::Value(Value::Text(field)))
+    }
+}
+
+/// The function that a name stands for.
+fn function_named(name: &str) -> Option<Op> {
+    Some(match name {
+        "lower" => Op::Lower,
+        "upper" => Op::Upper,
+        "length" | "char_length" | "character_length" => Op::Length,
+        "abs" => Op::Abs,
+        "coalesce" => Op::Coalesce,
+        "current_principal" => Op::Principal,
+        "strpos" => Op::Position,
+        "btrim" => Op::Btrim,
+        "ltrim" => Op::Ltrim,
+        "rtrim" => Op::Rtrim,
+        "replace" => Op::Replace,
+        "left" => Op::Left,
+        "right" => Op::Right,
+        "lpad" => Op::Lpad,
+        "rpad" => Op::Rpad,
+        "repeat" => Op::Repeat,
+        "reverse" => Op::Reverse,
+        "concat" => Op::ConcatArgs,
+        "concat_ws" => Op::ConcatWs,
+        "split_part" => Op::SplitPart,
+        "starts_with" => Op::StartsWith,
+        "octet_length" => Op::OctetLength,
+        "chr" => Op::Chr,
+        "ascii" => Op::Ascii,
+        "initcap" => Op::Initcap,
+        "round" => Op::Round,
+        "trunc" => Op::Trunc,
+        "ceil" | "ceiling" => Op::Ceil,
+        "floor" => Op::Floor,
+        "sign" => Op::Sign,
+        "div" => Op::IntDiv,
+        "mod" => Op::Rem,
+        "power" | "pow" => Op::Power,
+        "sqrt" => Op::Sqrt,
+        "cbrt" => Op::Cbrt,
+        "exp" => Op::Exp,
+        "ln" => Op::Ln,
+        "log" | "log10" => Op::Log,
+        "pi" => Op::Pi,
+        "degrees" => Op::Degrees,
+        "radians" => Op::Radians,
+        "sin" => Op::Sin,
+        "cos" => Op::Cos,
+        "tan" => Op::Tan,
+        "asin" => Op::Asin,
+        "acos" => Op::Acos,
+        "atan" => Op::Atan,
+        "atan2" => Op::Atan2,
+        "nullif" => Op::NullIf,
+        "greatest" => Op::Greatest,
+        "least" => Op::Least,
+        "date_part" => Op::DatePart,
+        "date_trunc" => Op::DateTrunc,
+        "make_date" => Op::MakeDate,
+        "make_time" => Op::MakeTime,
+        "make_timestamp" => Op::MakeTimestamp,
+        "array_length" => Op::ArrayLength,
+        "cardinality" => Op::Cardinality,
+        "array_append" => Op::ArrayAppend,
+        "array_prepend" => Op::ArrayPrepend,
+        "array_cat" => Op::ArrayCat,
+        "array_position" => Op::ArrayPosition,
+        "array_remove" => Op::ArrayRemove,
+        "array_to_string" => Op::ArrayToString,
+        "encode" => Op::Encode,
+        "decode" => Op::Decode,
+        _ => return None,
+    })
 }
 
 /// The fold that an aggregate or window function's name stands for.

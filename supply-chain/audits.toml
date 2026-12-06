@@ -235,6 +235,13 @@ start = "2019-05-02"
 end = "2027-12-05"
 notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
 
+[[trusted.libm]]
+criteria = "safe-to-deploy"
+user-id = 55123 # rust-lang-owner
+start = "2024-10-26"
+end = "2027-12-06"
+notes = "Trusted for safe-to-deploy because organizations whose audits we import trust this publisher. Not a review by Kontor."
+
 [[trusted.memchr]]
 criteria = "safe-to-deploy"
 user-id = 189 # Andrew Gallant (BurntSushi)

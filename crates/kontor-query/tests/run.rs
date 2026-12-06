@@ -883,3 +883,94 @@ fn aggregates_and_windows() {
         QueryError::Range
     );
 }
+
+/// Expected values from PostgreSQL 17, but for power(2.0, 0.5) and
+/// log(2, 8), which PostgreSQL computes in decimals (1.4142135623730950 and
+/// 3.0000000000000000), and exp(1), whose last digit differs from glibc's.
+#[test]
+fn scalar_functions() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE f",
+        "CREATE TABLE f.one (id INT PRIMARY KEY)",
+        "INSERT INTO f.one (id) VALUES (1)",
+    ]);
+    assert_eq!(
+        db.show(
+            "SELECT extract(year FROM TIMESTAMP '2024-02-29 13:45:30.25'), extract(second FROM TIMESTAMP '2024-02-29 13:45:30.25'), extract(epoch FROM TIMESTAMP '2024-02-29 13:45:30.25'), extract(week FROM DATE '2021-01-03'), extract(isoyear FROM DATE '2021-01-03'), extract(century FROM DATE '2000-12-31'), extract(millennium FROM DATE '2001-01-01') FROM f.one"
+        ),
+        ["2024|30.250000|1709214330.250000|53|2020|20|3"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT extract(epoch FROM INTERVAL '1 year 2 mons 3 days 04:05:06.5'), extract(month FROM INTERVAL '14 mons'), extract(minute FROM TIME '10:11:12'), date_part('dow', DATE '2024-03-03'), extract(milliseconds FROM TIME '10:11:12.345') FROM f.one"
+        ),
+        ["37015506.500000|2|11|0|12345.000"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT date_trunc('quarter', TIMESTAMP '2024-08-15 10:00'), date_trunc('week', TIMESTAMP '2024-08-15 10:00'), date_trunc('hour', INTERVAL '1 day 03:04:05'), date_trunc('year', INTERVAL '2 years 5 mons 3 days'), date_trunc('century', TIMESTAMP '2000-06-01'), date_trunc('decade', TIMESTAMP '1999-06-01') FROM f.one"
+        ),
+        ["2024-07-01 00:00:00|2024-08-12 00:00:00|1 day 03:00:00|2 years|1901-01-01 00:00:00|1990-01-01 00:00:00"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT make_date(2024, 2, 29), make_time(13, 45, 30.5), make_timestamp(2024, 1, 2, 3, 4, 5.25) FROM f.one"
+        ),
+        ["2024-02-29|13:45:30.5|2024-01-02 03:04:05.25"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT encode(CAST('\\x00ff10' AS BYTEA), 'hex'), encode(CAST('hello world!' AS BYTEA), 'base64'), decode('aGk=', 'base64'), decode('00ff', 'hex') FROM f.one"
+        ),
+        ["00ff10|aGVsbG8gd29ybGQh|\\x6869|\\x00ff"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT array_length(ARRAY[1,2,3], 1), array_length(CAST(ARRAY[] AS INT[]), 1), array_append(ARRAY[1,2], 3), array_prepend(0, ARRAY[1,2]), array_cat(ARRAY[1], ARRAY[2,NULL]), array_position(ARRAY['a','b',NULL], 'b'), array_position(ARRAY['a',NULL], NULL), array_remove(ARRAY[1,2,1,NULL], 1), array_to_string(ARRAY[1,NULL,3], ',', '*'), array_to_string(ARRAY[1,NULL,3], ',') FROM f.one"
+        ),
+        ["3|NULL|{1,2,3}|{0,1,2}|{1,2,NULL}|2|2|{2,NULL}|1,*,3|1,3"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT power(2, 10), power(2.0, 0.5), sqrt(2), cbrt(27), exp(1), ln(10), log(100), log(2, 8), pi(), degrees(pi()), radians(180), atan2(1, -1), round(CAST(2.5 AS DOUBLE PRECISION)), round(-2.5), round(1234.5678, -2), trunc(-1234.5678, 1), ceil(-1.5), floor(-1.5), sign(-2.5), div(7.5, 2) FROM f.one"
+        ),
+        ["1024|1.4142135623730951|1.4142135623730951|3|2.7182818284590455|2.302585092994046|2|3|3.141592653589793|180|3.141592653589793|2.356194490192345|2|-3|1200|-1234.5|-1|-2|-1|3"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT lpad('ab', 5, 'xy'), rpad('abcdef', 3), split_part('a,b,c', ',', -1), split_part('a,b,c', ',', 5), chr(9731), ascii('é'), initcap('hello wORLD foo-bar'), left('abcde', -2), right('abcde', -2), substring('hello' FROM 2 FOR 3), substring('hello' FROM -1 FOR 3), position('lo' IN 'hello'), trim(BOTH 'xy' FROM 'xyhixyx'), concat_ws('-', 'a', NULL, 2), concat('a', NULL, 1.50), nullif(1, 1), greatest(1, NULL, 3), least('b', 'a') FROM f.one"
+        ),
+        ["xyxab|abc|c||☃|233|Hello World Foo-Bar|abc|cde|ell|h|4|hi|a-2|a1.50|NULL|3|a"]
+    );
+    for (sql, error) in [
+        ("SELECT sqrt(-1) FROM f.one", QueryError::Range),
+        ("SELECT ln(0) FROM f.one", QueryError::Range),
+        ("SELECT exp(1000) FROM f.one", QueryError::Range),
+        ("SELECT power(0, -1) FROM f.one", QueryError::Range),
+        (
+            "SELECT split_part('a', ',', 0) FROM f.one",
+            QueryError::Range,
+        ),
+        ("SELECT chr(0) FROM f.one", QueryError::Range),
+        (
+            "SELECT repeat('ab', 100000000) FROM f.one",
+            QueryError::Range,
+        ),
+        ("SELECT decode('abc', 'hex') FROM f.one", QueryError::Format),
+        (
+            "SELECT extract(fortnight FROM DATE '2024-01-01') FROM f.one",
+            QueryError::Format,
+        ),
+        (
+            "SELECT make_date(2023, 2, 29) FROM f.one",
+            QueryError::Range,
+        ),
+        ("SELECT upper(1) FROM f.one", QueryError::Type),
+        (
+            "SELECT array_append(ARRAY[1], 'a') FROM f.one",
+            QueryError::Type,
+        ),
+    ] {
+        assert_eq!(db.fails(sql), error, "{sql}");
+    }
+}

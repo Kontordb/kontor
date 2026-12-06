@@ -445,8 +445,13 @@ fn call(op: Op, args: &[Expr], env: &Env<'_>) -> Result<Value, QueryError> {
             }
             return Ok(Value::Array(args));
         }
-        _ if args.contains(&Value::Null) => return Ok(Value::Null),
         _ => {}
+    }
+    if let Some(v) = crate::func::with_nulls(op, &args) {
+        return v;
+    }
+    if args.contains(&Value::Null) {
+        return Ok(Value::Null);
     }
     let int = |n: Option<i64>| n.map(Value::Int).ok_or(QueryError::Range);
     let len = |n: usize| int(i64::try_from(n).ok());
@@ -520,7 +525,7 @@ fn call(op: Op, args: &[Expr], env: &Env<'_>) -> Result<Value, QueryError> {
             let p = pattern_of(&fold(pattern), escape)?;
             Ok(Value::Bool(like(&fold(a), &p)))
         }
-        _ => Err(QueryError::Type),
+        _ => crate::func::call(op, &args),
     }
 }
 

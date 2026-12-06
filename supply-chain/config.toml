@@ -435,6 +435,11 @@ version = "0.8.9"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
+[[exemptions.libm]]
+version = "0.2.16"
+criteria = "no-ambient-authority"
+notes = "Not reviewed. The Rust port of musl's libm: exp, ln, pow and the other functions of floats that core lacks, for SQL's math functions. Linked into the engine, through kontor-ir. ambient-scan.sh finds the build script reading Cargo's environment, statics that cache which CPU features were detected, and inline assembly for some instructions on aarch64 and x86; nothing that reaches files, sockets or the clock. Published by rust-lang-owner."
+
 [[exemptions.log]]
 version = "0.4.35"
 criteria = ["safe-to-deploy", "no-ambient-authority"]

@@ -99,5 +99,19 @@ op   = h<"="> / h<"<>"> / h<"<"> / h<"<="> / h<">"> / h<">="> / h<"+"> / h<"-">
      / h<"lower"> / h<"upper">
      / h<"length"> / h<"abs"> / h<"coalesce"> / h<"case">
      / h<"current-principal"> / h<"plus"> / h<"make-array"> / h<"element">
+     / h<"substring"> / h<"position"> / h<"btrim"> / h<"ltrim"> / h<"rtrim">
+     / h<"replace"> / h<"left"> / h<"right"> / h<"lpad"> / h<"rpad">
+     / h<"repeat"> / h<"reverse"> / h<"concat-args"> / h<"concat-ws">
+     / h<"split-part"> / h<"starts-with"> / h<"octet-length"> / h<"chr">
+     / h<"ascii"> / h<"initcap"> / h<"round"> / h<"trunc"> / h<"ceil">
+     / h<"floor"> / h<"sign"> / h<"div"> / h<"power"> / h<"sqrt"> / h<"cbrt">
+     / h<"exp"> / h<"ln"> / h<"log"> / h<"pi"> / h<"degrees"> / h<"radians">
+     / h<"sin"> / h<"cos"> / h<"tan"> / h<"asin"> / h<"acos"> / h<"atan">
+     / h<"atan2"> / h<"nullif"> / h<"greatest"> / h<"least"> / h<"extract">
+     / h<"date-part"> / h<"date-trunc"> / h<"make-date"> / h<"make-time">
+     / h<"make-timestamp"> / h<"array-length"> / h<"cardinality">
+     / h<"array-append"> / h<"array-prepend"> / h<"array-cat">
+     / h<"array-position"> / h<"array-remove"> / h<"array-to-string">
+     / h<"encode"> / h<"decode">
 
 h<text> = #6.39(text)

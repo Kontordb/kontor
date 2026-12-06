@@ -232,6 +232,178 @@ named! {
         MakeArray = "make-array",
         /// An array's element, counted from 1, or null outside it.
         Element = "element",
+        /// Characters from a place, counted from 1, and how many: all without the third argument.
+        Substring = "substring",
+        /// Where the second text first occurs in the first, from 1, or 0.
+        Position = "position",
+        /// Text without the characters of the second argument (a space by default) at either end.
+        Btrim = "btrim",
+        /// The same, at the start.
+        Ltrim = "ltrim",
+        /// The same, at the end.
+        Rtrim = "rtrim",
+        /// Text with every occurrence of the second replaced by the third.
+        Replace = "replace",
+        /// The first n characters, or all but the last -n.
+        Left = "left",
+        /// The last n characters, or all but the first -n.
+        Right = "right",
+        /// Text made n characters long: cut, or filled at the start with the third (a space by default).
+        Lpad = "lpad",
+        /// The same, filled at the end.
+        Rpad = "rpad",
+        /// Text repeated n times.
+        Repeat = "repeat",
+        /// Text backwards.
+        Reverse = "reverse",
+        /// The texts of the values that are not null, joined.
+        ConcatArgs = "concat-args",
+        /// The same, with the first value between them.
+        ConcatWs = "concat-ws",
+        /// The nth field of text split at the second, from 1; from the end when negative.
+        SplitPart = "split-part",
+        /// Whether text starts with the second.
+        StartsWith = "starts-with",
+        /// Bytes in text's UTF-8 form, or in bytes.
+        OctetLength = "octet-length",
+        /// The character with this code.
+        Chr = "chr",
+        /// The code of the first character, or 0.
+        Ascii = "ascii",
+        /// Text with the first letter of each word in upper case and the rest in lower case, for ASCII.
+        Initcap = "initcap",
+        /// A number rounded, to a number of places after the point: halves away from zero, or to even for floats.
+        Round = "round",
+        /// A number cut towards zero, to a number of places.
+        Trunc = "trunc",
+        /// The least whole number not less.
+        Ceil = "ceil",
+        /// The greatest whole number not greater.
+        Floor = "floor",
+        /// -1, 0 or 1.
+        Sign = "sign",
+        /// The whole quotient, towards zero.
+        IntDiv = "div",
+        /// A number to a power, as a float.
+        Power = "power",
+        /// The square root, as a float.
+        Sqrt = "sqrt",
+        /// The cube root, as a float.
+        Cbrt = "cbrt",
+        /// e to a power, as a float.
+        Exp = "exp",
+        /// The natural logarithm, as a float.
+        Ln = "ln",
+        /// The logarithm to base 10, or to the first argument's base, as a float.
+        Log = "log",
+        /// π.
+        Pi = "pi",
+        /// Radians in degrees.
+        Degrees = "degrees",
+        /// Degrees in radians.
+        Radians = "radians",
+        /// The sine.
+        Sin = "sin",
+        /// The cosine.
+        Cos = "cos",
+        /// The tangent.
+        Tan = "tan",
+        /// The arcsine.
+        Asin = "asin",
+        /// The arccosine.
+        Acos = "acos",
+        /// The arctangent.
+        Atan = "atan",
+        /// The arctangent of y / x, in the right quadrant.
+        Atan2 = "atan2",
+        /// Null if the two are equal, or else the first.
+        NullIf = "nullif",
+        /// The greatest of the values that are not null.
+        Greatest = "greatest",
+        /// The least of the values that are not null.
+        Least = "least",
+        /// A field, named by the first argument, of a date, time or interval, as a decimal.
+        Extract = "extract",
+        /// The same, as a float.
+        DatePart = "date-part",
+        /// A time cut down to the start of a field named by the first argument.
+        DateTrunc = "date-trunc",
+        /// The date of a year, month and day.
+        MakeDate = "make-date",
+        /// The time of an hour, minute and second.
+        MakeTime = "make-time",
+        /// The timestamp of a year, month, day, hour, minute and second.
+        MakeTimestamp = "make-timestamp",
+        /// The number of elements in a dimension, which must be 1, or null when empty.
+        ArrayLength = "array-length",
+        /// The number of elements.
+        Cardinality = "cardinality",
+        /// An array with a value added at the end.
+        ArrayAppend = "array-append",
+        /// An array with a value added at the start: the value comes first.
+        ArrayPrepend = "array-prepend",
+        /// Two arrays joined.
+        ArrayCat = "array-cat",
+        /// Where a value first is in an array, from 1, or null.
+        ArrayPosition = "array-position",
+        /// An array without the elements equal to a value.
+        ArrayRemove = "array-remove",
+        /// The elements' texts with the second argument between them; nulls are left out, or shown as the third.
+        ArrayToString = "array-to-string",
+        /// Bytes as text, in `hex` or `base64`.
+        Encode = "encode",
+        /// Text in `hex` or `base64` as bytes.
+        Decode = "decode",
+    }
+}
+
+impl Op {
+    /// How many arguments it takes, least and most.
+    pub const fn arity(self) -> (usize, usize) {
+        const ANY: usize = usize::MAX;
+        match self {
+            Self::Principal | Self::Pi => (0, 0),
+            Self::Not
+            | Self::IsNull
+            | Self::Lower
+            | Self::Upper
+            | Self::Length
+            | Self::Abs
+            | Self::Plus
+            | Self::Reverse
+            | Self::OctetLength
+            | Self::Chr
+            | Self::Ascii
+            | Self::Initcap
+            | Self::Ceil
+            | Self::Floor
+            | Self::Sign
+            | Self::Sqrt
+            | Self::Cbrt
+            | Self::Exp
+            | Self::Ln
+            | Self::Degrees
+            | Self::Radians
+            | Self::Sin
+            | Self::Cos
+            | Self::Tan
+            | Self::Asin
+            | Self::Acos
+            | Self::Atan
+            | Self::Cardinality => (1, 1),
+            Self::Sub | Self::Round | Self::Trunc | Self::Log => (1, 2),
+            Self::Btrim | Self::Ltrim | Self::Rtrim => (1, 2),
+            Self::Like | Self::ILike | Self::Substring | Self::Lpad | Self::Rpad => (2, 3),
+            Self::ArrayToString => (2, 3),
+            Self::Replace | Self::SplitPart | Self::MakeDate | Self::MakeTime => (3, 3),
+            Self::MakeTimestamp => (6, 6),
+            Self::And | Self::Or | Self::MakeArray => (0, ANY),
+            Self::Coalesce | Self::Greatest | Self::Least => (1, ANY),
+            Self::In | Self::Case => (1, ANY),
+            Self::ConcatArgs => (1, ANY),
+            Self::ConcatWs => (2, ANY),
+            _ => (2, 2),
+        }
     }
 }
 

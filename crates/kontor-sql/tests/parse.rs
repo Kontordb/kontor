@@ -2,6 +2,13 @@
 
 const GOOD: &[(&str, &str)] = &[
     (
+        "SELECT extract(YEAR FROM d), substring(s FROM 2 FOR 3), substring(s, 2), position('a' IN s), \
+         trim(LEADING 'x' FROM s), trim(s), left(s, 2), right(s, 1) FROM a.b",
+        "(select (scan a.b b) (project (column1 (extract \"year\" d)) (column2 (substring s 2 3)) \
+         (column3 (substring s 2)) (column4 (position s \"a\")) (column5 (ltrim s \"x\")) (column6 (btrim s)) \
+         (column7 (left s 2)) (column8 (right s 1))))",
+    ),
+    (
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT i FROM n",
         "(select (recursive n (i) all (select (values () ()) (project (column1 1))) (select (work n n) (filter (< i 5)) (project (column1 (+ i 1)))) n) (project (i i)))",
     ),
@@ -154,6 +161,9 @@ fn refuses_the_rest() {
         ("SELECT sum(count(*)) FROM a.b", 11),
         ("SELECT * FROM a.b GROUP BY x", 28),
         ("SELECT median(x) FROM a.b", 7),
+        ("SELECT current_date FROM a.b", 7),
+        ("SELECT round() FROM a.b", 15),
+        ("SELECT extract(1 FROM d) FROM a.b", 15),
         ("SELECT rank() FROM a.b", 14),
         ("SELECT x FROM a.b WHERE rank() OVER () > 1", 36),
         (

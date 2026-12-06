@@ -17,6 +17,7 @@ use kontor_ir::{IrError, Value};
 mod catalog;
 mod eval;
 mod fold;
+mod func;
 mod plan;
 mod row;
 

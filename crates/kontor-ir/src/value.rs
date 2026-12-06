@@ -296,6 +296,51 @@ impl Decimal {
         Some((i64::try_from(whole).ok()?, rest))
     }
 
+    /// Rounded half away from zero, or cut towards zero, to `places` digits
+    /// after the point, or to tens, hundreds and so on when it is negative.
+    pub fn round_to(self, places: i32, cut: bool) -> Option<Self> {
+        let by = |m: i128, div: i128| {
+            if cut {
+                m.checked_div(div)
+            } else {
+                round_div(m, div)
+            }
+        };
+        if places >= 0 {
+            let p = u8::try_from(places.min(i32::from(PRECISION))).ok()?;
+            if p >= self.scale {
+                return self.rescale(p);
+            }
+            let m = by(self.m, ten(u32::from(self.scale.checked_sub(p)?))?)?;
+            return Self::new(m, p);
+        }
+        let k = places.unsigned_abs();
+        // Beyond 38 digits, every number rounds to zero.
+        let Some(div) = u32::from(self.scale).checked_add(k).and_then(ten) else {
+            return Self::new(0, 0);
+        };
+        let q = by(self.m, div)?;
+        if q == 0 {
+            return Self::new(0, 0);
+        }
+        Self::new(q.checked_mul(ten(k)?)?, 0)
+    }
+
+    /// The least whole number not less than it, or with `up` false the
+    /// greatest not greater.
+    pub fn whole(self, up: bool) -> Option<Self> {
+        let t = self.round_to(0, true)?;
+        let o = self.cmp_value(t);
+        let step = if up && o.is_gt() {
+            1
+        } else if !up && o.is_lt() {
+            -1
+        } else {
+            0
+        };
+        Self::new(t.m.checked_add(step)?, 0)
+    }
+
     /// The nearest whole number, half away from zero.
     pub fn round(self) -> Option<i64> {
         i64::try_from(self.rescale(0)?.m).ok()
@@ -485,30 +530,9 @@ pub fn trunc(x: f64) -> f64 {
     }
 }
 
-/// The square root, to within a unit in the last place.
+/// The square root, correctly rounded.
 pub fn sqrt(x: f64) -> f64 {
-    if x.is_nan() || x < 0.0 {
-        return f64::NAN;
-    }
-    if x == 0.0 || x.is_infinite() {
-        return x;
-    }
-    // Start near it, by halving the exponent, then use Newton's method.
-    let half = (x.to_bits() >> 1).saturating_add(0x1ff8_0000_0000_0000);
-    let mut y = f64::from_bits(half);
-    for _ in 0..2000 {
-        let next = 0.5 * (y + x / y);
-        if next == y {
-            break;
-        }
-        y = next;
-    }
-    // Of it and its neighbours, the one whose square is nearest.
-    let bits = y.to_bits();
-    let near = [bits.saturating_sub(1), bits, bits.saturating_add(1)].map(f64::from_bits);
-    let off = |c: f64| (c * c - x).abs();
-    near.into_iter()
-        .fold(y, |best, c| if off(c) < off(best) { c } else { best })
+    libm::sqrt(x)
 }
 
 /// The nearest whole number, halves to even.

@@ -7,6 +7,14 @@ Decision IDs (`D-n`) refer to the specification,
 
 ### Added
 
+- Scalar functions of text, numbers, dates and times, arrays and bytes:
+  `substring`, `position`, `trim`, `replace`, `left`, `right`, `lpad`,
+  `split_part`, `concat`, `round`, `trunc`, `ceil`, `floor`, `power`, `sqrt`,
+  `exp`, `ln`, `log`, the trigonometric functions, `nullif`, `greatest`,
+  `least`, `extract`, `date_part`, `date_trunc`, `make_date`, the array
+  functions, `encode`, `decode` and others, with the syntax SQL gives some of
+  them. The differential tests cover them against PostgreSQL. Math of floats
+  uses `libm`, a port of musl's C library.
 - `kontor --help` and `kontor-server --help` (or `-h`) print how to use them.
   A mistake in the options now points there.
 - `kontor import` loads rows into a table, from CSV (as PostgreSQL's

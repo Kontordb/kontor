@@ -167,7 +167,14 @@ days 04:05:06`, arrays as `{1,2,NULL}`.
 - Dates before the year 1 or after 9999, `infinity`, and `TIME WITH TIME
   ZONE` are not supported.
 - Floats have no negative zero: `-0.0` is `0`.
-- Variances and standard deviations are `DOUBLE PRECISION` even of decimals.
+- Variances and standard deviations are `DOUBLE PRECISION` even of decimals,
+  as are `power`, `sqrt`, `exp`, `ln` and `log` of decimals. The last digit of
+  a float function's result can differ from PostgreSQL's, which comes from
+  the C library.
+- Types come from values, not from the query: `greatest(d, i)` of a null
+  decimal `d` and an integer `i` is an integer, where PostgreSQL's is a
+  decimal. `sign` of an integer and `div` follow PostgreSQL's types, a float
+  and a decimal.
 - Null sorts first when ascending, as the least value.
 - Text sorts and compares by its bytes, as in PostgreSQL's `C` collation.
 
@@ -204,22 +211,82 @@ never null itself, and two nulls are not distinct. `x IS TRUE` is
 `IS NULL`.
 
 **NULL.** Null means unknown, as in standard SQL. An operator or function with
-a null argument gives null, except the `IS` forms, `AND`, `OR`, `IN`, `coalesce` and
-`CASE`. `FALSE AND NULL` is false and `TRUE OR NULL` is true. `x IN (...)` is
+a null argument gives null, except the `IS` forms, `AND`, `OR`, `IN`, `CASE`,
+and the functions `coalesce`, `nullif`, `greatest`, `least`, `concat`,
+`concat_ws` (but for a null separator) and the array functions that say
+otherwise below. `FALSE AND NULL` is false and `TRUE OR NULL` is true. `x IN (...)` is
 null when no value matches but one of them is null, so `NOT IN` over a list
 with a null is never true. `WHERE`, `ON`, `HAVING` and `CASE WHEN` keep a row
 only when the condition is true, not when it is null.
 
 ## Functions
 
+Functions take the arguments PostgreSQL's do and give what PostgreSQL's give,
+except where this section says otherwise. Places in text count characters,
+from 1.
+
+**Text.**
+
 | Function | Result |
 |---|---|
 | `lower(text)`, `upper(text)` | The text in lower or upper case. Only ASCII letters change. |
-| `length(text)` | Number of characters. |
-| `length(bytes)` | Number of bytes. |
-| `abs(number)` | The value without its sign. |
+| `initcap(text)` | Each word's first letter in upper case and the rest in lower case, for ASCII letters. |
+| `length(text)` (or `char_length`) | Number of characters. |
+| `length(bytes)`, `octet_length(text or bytes)` | Number of bytes. |
+| `substring(s FROM start FOR n)`, `substring(s, start, n)` | `n` characters from `start`; to the end without `n`. Of bytes too. |
+| `position(sub IN s)`, `strpos(s, sub)` | Where `sub` first starts in `s`, or 0. |
+| `trim([LEADING \| TRAILING \| BOTH] [chars] FROM s)`, `btrim`, `ltrim`, `rtrim` | `s` without the characters of `chars` (a space by default) at its ends. |
+| `replace(s, from, to)` | `s` with each `from` replaced by `to`. |
+| `left(s, n)`, `right(s, n)` | The first or last `n` characters; all but the last or first `-n` when `n` is negative. |
+| `lpad(s, n [, fill])`, `rpad` | `s` filled at the start or end with `fill` (a space) to `n` characters, or cut to them. |
+| `repeat(s, n)`, `reverse(s)` | `s` repeated, or backwards. |
+| `split_part(s, delimiter, n)` | The `n`th field, or the `-n`th from the end. |
+| `starts_with(s, prefix)` | Whether `s` starts with `prefix`. |
+| `concat(a, ...)`, `concat_ws(separator, a, ...)` | The texts of the arguments that are not null, joined. |
+| `chr(n)`, `ascii(s)` | The character with code `n`; the code of the first character. |
+| `encode(bytes, 'hex' \| 'base64')`, `decode(text, format)` | Bytes as text, and back. |
+
+**Numbers.** `round`, `trunc`, `ceil`, `floor`, `sign`, `abs` and `div` keep
+decimals decimal. The others work in `DOUBLE PRECISION`.
+
+| Function | Result |
+|---|---|
+| `abs(x)`, `sign(x)` | The value without its sign; -1, 0 or 1. |
+| `round(x [, places])`, `trunc(x [, places])` | Rounded half away from zero (to even for floats), or cut, to `places` digits after the point; negative `places` round to tens, hundreds and so on. |
+| `ceil(x)` (or `ceiling`), `floor(x)` | The nearest whole number up or down. |
+| `div(a, b)`, `mod(a, b)` | The quotient towards zero, and the remainder. |
+| `power(a, b)`, `sqrt(x)`, `cbrt(x)`, `exp(x)`, `ln(x)`, `log(x)`, `log(base, x)` | As in mathematics; `log(x)` is to base 10. Out of their domain, or overflowing, they are errors. |
+| `pi()`, `degrees(x)`, `radians(x)`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)` | Trigonometry in radians. |
+
+**Choices.**
+
+| Function | Result |
+|---|---|
 | `coalesce(a, b, ...)` | The first argument that is not null. |
+| `nullif(a, b)` | Null if `a = b`, else `a`. |
+| `greatest(a, ...)`, `least(a, ...)` | The greatest or least argument that is not null. |
 | `current_principal()` | The identity that runs the statement, as bytes. |
+
+**Dates and times.** Kontor has no clock: `now()`, `current_date` and the
+like are refused, so that a statement gives the same answer wherever it
+runs. Pass the time as a parameter.
+
+| Function | Result |
+|---|---|
+| `extract(field FROM x)` | A field of a date, time, timestamp or interval, as a decimal: `millennium`, `century`, `decade`, `year`, `isoyear`, `quarter`, `month`, `week`, `day`, `dow`, `isodow`, `doy`, `hour`, `minute`, `second`, `milliseconds`, `microseconds`, `epoch`. |
+| `date_part('field', x)` | The same, as a float. |
+| `date_trunc('field', x)` | A timestamp or interval cut down to the start of the field. Of a date, a `TIMESTAMP WITH TIME ZONE`. |
+| `make_date(y, m, d)`, `make_time(h, m, s)`, `make_timestamp(y, mo, d, h, mi, s)` | The date, time or timestamp of these parts. |
+
+**Arrays.** Arrays have one dimension.
+
+| Function | Result |
+|---|---|
+| `array_length(a, 1)`, `cardinality(a)` | Number of elements; `array_length` is null for an empty array. |
+| `array_append(a, x)`, `array_prepend(x, a)`, `array_cat(a, b)` | The array with more elements. A null array counts as empty. |
+| `array_position(a, x)` | Where `x` first is, from 1, or null. It finds a null. |
+| `array_remove(a, x)` | The array without elements equal to `x`. |
+| `array_to_string(a, separator [, null_text])` | The elements' texts joined; nulls left out, or shown as `null_text`. |
 
 | Aggregate | Result |
 |---|---|
@@ -621,8 +688,8 @@ Each of these is refused by the parser or the planner:
 - `LATERAL`; `SEARCH` and `CYCLE` clauses of recursive queries; named
   windows and frame `EXCLUDE`; ordered-set aggregates such as
   `percentile_cont`.
-- Functions other than those listed, such as `substring`, `trim`, `replace` and
-  `now()`.
+- Functions other than those listed, such as `overlay`, `format`, `to_char`,
+  `age`, `generate_series` and `now()`.
 - The `JSON` type.
 - JSON, graph (SQL/PGQ), time-series and vector queries
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).

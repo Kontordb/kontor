@@ -959,22 +959,8 @@ impl Planner<'_> {
                     Expr::Value(Value::Bytes(p.principal.to_vec()))
                 }
                 Ir::Call(op, args) => {
-                    let right = match op {
-                        Op::And | Op::Or => true,
-                        Op::In | Op::Coalesce | Op::Case => !args.is_empty(),
-                        Op::MakeArray => true,
-                        Op::Principal => false,
-                        Op::Not
-                        | Op::IsNull
-                        | Op::Lower
-                        | Op::Upper
-                        | Op::Length
-                        | Op::Abs
-                        | Op::Plus => args.len() == 1,
-                        Op::Sub => matches!(args.len(), 1 | 2),
-                        Op::Like | Op::ILike => matches!(args.len(), 2 | 3),
-                        _ => args.len() == 2,
-                    };
+                    let (least, most) = op.arity();
+                    let right = (least..=most).contains(&args.len());
                     if !right {
                         return Err(QueryError::Type);
                     }

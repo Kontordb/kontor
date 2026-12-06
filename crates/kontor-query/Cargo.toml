@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 kontor-ir = { path = "../kontor-ir" }
 kontor-types = { path = "../kontor-types" }
+libm = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 kontor-sql = { path = "../kontor-sql" }

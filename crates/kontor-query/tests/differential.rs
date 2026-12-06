@@ -191,6 +191,7 @@ struct Source {
     decimals: Vec<&'static str>,
     floats: Vec<&'static str>,
     bools: Vec<&'static str>,
+    dates: Vec<&'static str>,
 }
 
 fn t1(alias: &'static str) -> Source {
@@ -201,6 +202,7 @@ fn t1(alias: &'static str) -> Source {
         decimals: vec!["d"],
         floats: vec!["f"],
         bools: vec!["g"],
+        dates: vec!["dt"],
     }
 }
 
@@ -212,6 +214,7 @@ fn t2(alias: &'static str) -> Source {
         decimals: vec!["d"],
         floats: Vec::new(),
         bools: Vec::new(),
+        dates: Vec::new(),
     }
 }
 
@@ -258,7 +261,49 @@ impl Gen<'_> {
                 self.int(d)
             ),
             7 => format!("length({})", self.text(d)),
+            8 if !self.fit.sqlite => self.int_function(d),
             _ => format!("(- {})", self.int(d)),
+        }
+    }
+
+    /// Functions of integers that SQLite lacks or has otherwise.
+    fn int_function(&mut self, d: u32) -> String {
+        match self.rng.below(10) {
+            0 => format!("position({} IN {})", self.text(d), self.text(d)),
+            1 => format!("sign({})", self.int(d)),
+            2 => format!("div({}, {})", self.int(d), self.rng.pick(&["2", "-3", "5"])),
+            3 => {
+                let f = *self.rng.pick(&["greatest", "least"]);
+                format!("{f}({}, {}, {})", self.int(d), self.int(d), self.int(d))
+            }
+            4 => format!("nullif({}, {})", self.int(d), self.int(d)),
+            5 => format!("ascii({})", self.text(d)),
+            6 => format!("octet_length({})", self.text(d)),
+            7 => format!("strpos({}, {})", self.text(d), self.text(d)),
+            8 => {
+                let field = *self
+                    .rng
+                    .pick(&["day", "month", "dow", "doy", "week", "isodow", "year"]);
+                format!("CAST(extract({field} FROM {}) AS INT)", self.date(d))
+            }
+            _ => format!("cardinality(ARRAY[{}, {}])", self.int(d), self.int(d)),
+        }
+    }
+
+    /// A date: a column, a literal, or one moved by days.
+    fn date(&mut self, depth: u32) -> String {
+        let leaf = match self.col(|s| &s.dates) {
+            Some(c) if self.rng.chance(75) => c,
+            _ => format!(
+                "DATE '{}'",
+                self.rng
+                    .pick(&["2024-02-29", "2023-12-31", "2024-01-01", "2021-01-03"])
+            ),
+        };
+        if depth == 0 || self.rng.chance(50) {
+            leaf
+        } else {
+            format!("({leaf} + {})", self.int(0))
         }
     }
 
@@ -271,7 +316,18 @@ impl Gen<'_> {
             };
         }
         let d = depth - 1;
-        match self.rng.below(5) {
+        // SQLite's replace of an empty pattern is not null when the
+        // replacement is.
+        let n = if self.fit.sqlite { 6 } else { 9 };
+        match self.rng.below(n) {
+            5 => format!("nullif({}, {})", self.text(d), self.text(d)),
+            6 => format!(
+                "replace({}, {}, {})",
+                self.text(d),
+                self.text(0),
+                self.text(0)
+            ),
+            7 | 8 => self.text_function(d),
             0 => format!("({} || {})", self.text(d), self.text(d)),
             1 => format!("lower({})", self.text(d)),
             2 => format!("upper({})", self.text(d)),
@@ -280,6 +336,75 @@ impl Gen<'_> {
                 "CASE WHEN {} THEN {} ELSE {} END",
                 self.boolean(d),
                 self.text(d),
+                self.text(d)
+            ),
+        }
+    }
+
+    /// Functions of text that SQLite lacks or has otherwise.
+    fn text_function(&mut self, d: u32) -> String {
+        let n = self.rng.int(-2, 4);
+        match self.rng.below(14) {
+            0 => format!(
+                "substring({} FROM {} FOR {})",
+                self.text(d),
+                self.int(0),
+                self.rng.int(0, 4)
+            ),
+            1 => format!("substring({}, {})", self.text(d), self.int(0)),
+            2 => {
+                let how = *self.rng.pick(&["", "LEADING ", "TRAILING ", "BOTH "]);
+                format!("trim({how}{} FROM {})", self.text(0), self.text(d))
+            }
+            3 => format!(
+                "{}({}, {n})",
+                self.rng.pick(&["left", "right"]),
+                self.text(d)
+            ),
+            4 => format!(
+                "{}({}, {}, {})",
+                self.rng.pick(&["lpad", "rpad"]),
+                self.text(d),
+                self.rng.int(0, 6),
+                self.text(0)
+            ),
+            5 => format!("repeat({}, {})", self.text(d), self.rng.int(-1, 3)),
+            6 => format!("reverse({})", self.text(d)),
+            7 => format!(
+                "concat({}, {}, {})",
+                self.text(d),
+                self.int(d),
+                self.decimal(d)
+            ),
+            8 => format!(
+                "concat_ws({}, {}, {})",
+                self.text(0),
+                self.text(d),
+                self.int(d)
+            ),
+            9 => format!(
+                "split_part({}, {}, {})",
+                self.text(d),
+                self.text(0),
+                self.rng.pick(&["1", "2", "-1"])
+            ),
+            10 => format!("initcap({})", self.text(d)),
+            11 => format!(
+                "array_to_string(ARRAY[{}, {}], {}, {})",
+                self.text(d),
+                self.text(d),
+                self.text(0),
+                self.text(0)
+            ),
+            12 => format!(
+                "CAST(date_trunc({}, CAST({} AS TIMESTAMP)) AS TEXT)",
+                self.rng
+                    .pick(&["'month'", "'week'", "'quarter'", "'year'", "'decade'"]),
+                self.date(d)
+            ),
+            _ => format!(
+                "{}({})",
+                self.rng.pick(&["upper", "lower", "btrim"]),
                 self.text(d)
             ),
         }
@@ -294,16 +419,34 @@ impl Gen<'_> {
             };
         }
         let d = depth - 1;
-        match self.rng.below(6) {
+        match self.rng.below(10) {
             0 => format!("({} + {})", self.decimal(d), self.decimal(d)),
             1 => format!("({} - {})", self.decimal(d), self.int(d)),
-            2 => format!("({} * {})", self.decimal(d), self.decimal(d)),
+            // Kontor's decimals have 38 digits, so a product of two
+            // quotients does not fit.
+            2 => format!("({} * {})", self.decimal(d), self.decimal(0)),
             3 => format!(
                 "({} / {})",
                 self.decimal(d),
                 self.rng.pick(&["4", "3", "0.5", "7.00"])
             ),
             4 => format!("abs({})", self.decimal(d)),
+            6 if !self.fit.sqlite => {
+                let f = *self.rng.pick(&["round", "trunc"]);
+                format!("{f}({}, {})", self.decimal(d), self.rng.int(-2, 3))
+            }
+            7 if !self.fit.sqlite => {
+                let f = *self.rng.pick(&["ceil", "floor", "round", "trunc", "sign"]);
+                format!("{f}({})", self.decimal(d))
+            }
+            8 if !self.fit.sqlite => format!("extract(epoch FROM {})", self.date(d)),
+            // PostgreSQL types the result from the arguments' types, Kontor
+            // from their values, which differ when the decimal is null.
+            9 if !self.fit.sqlite => format!(
+                "greatest({}, CAST({} AS DECIMAL))",
+                self.decimal(d),
+                self.int(d)
+            ),
             _ => format!("coalesce({}, {})", self.decimal(d), self.decimal(d)),
         }
     }
@@ -317,10 +460,28 @@ impl Gen<'_> {
             };
         }
         let d = depth - 1;
-        match self.rng.below(4) {
+        match self.rng.below(6) {
             0 => format!("({} + {})", self.float(d), self.float(d)),
             1 => format!("({} * {})", self.float(d), self.float(d)),
             2 => format!("({} - {})", self.float(d), self.int(d)),
+            3 if !self.fit.sqlite => {
+                let f = *self.rng.pick(&[
+                    "exp", "sqrt", "ln", "sin", "cos", "atan", "cbrt", "round", "ceil", "floor",
+                    "degrees",
+                ]);
+                // Keep to the functions' domains.
+                let x = match f {
+                    "sqrt" | "ln" => format!("(abs({}) + 0.5)", self.float(d)),
+                    "exp" => format!("({} / 1000)", self.float(d)),
+                    _ => self.float(d),
+                };
+                format!("{f}({x})")
+            }
+            4 if !self.fit.sqlite => format!(
+                "power(abs({}) + 1, {})",
+                self.float(d),
+                self.rng.pick(&["0.5", "2", "-1", "3"])
+            ),
             _ => format!("abs({})", self.float(d)),
         }
     }
@@ -819,6 +980,41 @@ fn agree(a: &Answer, b: &Answer) -> bool {
     }
 }
 
+/// Whether a query keeps one of equal values.
+fn merges(sql: &str) -> bool {
+    ["DISTINCT", "UNION", "INTERSECT", "EXCEPT", "GROUP BY"]
+        .iter()
+        .any(|w| sql.contains(w))
+}
+
+/// The rows with trailing zeros after points removed, sorted again.
+fn unscaled(a: &Answer) -> Answer {
+    match a {
+        Answer::Rows(rows) => {
+            let mut rows: Vec<Vec<String>> = rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|v| {
+                            let decimal = v.contains('.')
+                                && v.bytes()
+                                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-');
+                            if decimal {
+                                v.trim_end_matches('0').trim_end_matches('.').to_owned()
+                            } else {
+                                v.clone()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            rows.sort();
+            Answer::Rows(rows)
+        }
+        Answer::Failed(e) => Answer::Failed(e.clone()),
+    }
+}
+
 fn same(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -883,6 +1079,9 @@ fn compare(
                 run.lenient.push(format!("#{i} {sql}\n  {other}: {e}"));
             }
             _ if agree(&mine, &theirs) => {}
+            // Of equal decimals, such as 0.00 and 0.0000, DISTINCT and its
+            // kin keep any one: compare those without their scales.
+            _ if merges(&sql) && agree(&unscaled(&mine), &unscaled(&theirs)) => {}
             _ => run.failures.push(format!(
                 "#{i} {sql}\n  kontor: {mine:?}\n  {other}: {theirs:?}"
             )),
