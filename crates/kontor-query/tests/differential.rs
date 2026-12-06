@@ -1,6 +1,8 @@
 //! Differential tests: generated queries over generated rows, run by Kontor
 //! and by PostgreSQL or SQLite, whose answers must agree wherever both
-//! engines define them (spec doc 17, W2 and P-58).
+//! engines define them (spec doc 17, W2 and P-58). Against PostgreSQL, every
+//! fifth statement is an `INSERT`, `UPDATE` or `DELETE` with `RETURNING`,
+//! which each engine undoes after it answers.
 //!
 //! The other engines run as programs, never linked in. Set
 //! `KONTOR_DIFF_PG` to a `psql` connection string for a database created with
@@ -32,7 +34,7 @@ use kontor_query::{Catalog, Place, Plan, QueryError, Row, read_row, write_row};
 use kontor_types::{DomainId, PartitionId};
 
 /// Rows in memory, as in `run.rs`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Db {
     catalog: Catalog,
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -67,16 +69,25 @@ impl Db {
             return plan.rows(&loaded);
         };
         let t = self.catalog.table(table)?;
-        for c in plan.changes(&loaded)? {
+        let changes = plan.changes(&loaded)?;
+        for c in &changes {
             if let Some(old) = &c.old {
                 self.rows.remove(&write_row(t, old).0);
             }
+        }
+        for c in &changes {
             if let Some(new) = &c.new {
                 let (k, v) = write_row(t, new);
-                self.rows.insert(k, v);
+                // A key that a row has already, as PostgreSQL refuses it.
+                if self.rows.insert(k, v).is_some() {
+                    return Err(QueryError::Conflict);
+                }
             }
         }
-        Ok(Vec::new())
+        if !plan.returns() {
+            return Ok(Vec::new());
+        }
+        changes.iter().map(|c| plan.returned(c, &loaded)).collect()
     }
 }
 
@@ -212,6 +223,18 @@ fn t2(alias: &'static str) -> Source {
         ints: vec!["id", "a"],
         texts: vec!["c"],
         decimals: vec!["d"],
+        floats: Vec::new(),
+        bools: Vec::new(),
+        dates: Vec::new(),
+    }
+}
+
+fn t3(alias: &'static str) -> Source {
+    Source {
+        alias,
+        ints: vec!["k", "a"],
+        texts: vec!["c"],
+        decimals: Vec::new(),
         floats: Vec::new(),
         bools: Vec::new(),
         dates: Vec::new(),
@@ -613,6 +636,66 @@ impl Gen<'_> {
         }
     }
 
+    /// An `INSERT`, `UPDATE` or `DELETE` that returns what it wrote, as
+    /// text, as [`wrapped`] has it.
+    fn change(&mut self) -> String {
+        self.scope.clear();
+        let s = match self.rng.below(4) {
+            0 => {
+                self.scope.push(t1("t1"));
+                let mut set = vec![format!("a = {}", self.int(2))];
+                if self.rng.chance(50) {
+                    set.push(format!("c = {}", self.text(2)));
+                }
+                if self.rng.chance(30) {
+                    set.push(format!("d = {}", self.decimal(1)));
+                }
+                if self.rng.chance(15) {
+                    set.push(format!("id = {}", self.int(1)));
+                }
+                format!(
+                    "UPDATE s.t1 SET {} WHERE {}",
+                    set.join(", "),
+                    self.boolean(2)
+                )
+            }
+            1 => {
+                self.scope.push(t1("t1"));
+                format!("DELETE FROM s.t1 WHERE {}", self.boolean(2))
+            }
+            2 => {
+                self.scope.push(t1("x"));
+                let row = [
+                    format!("x.id + {}", self.rng.pick(&["100", "0", "3"])),
+                    self.int(2),
+                    self.text(1),
+                    self.decimal(1),
+                ];
+                let q = format!(
+                    "INSERT INTO s.t2 (id, a, c, d) SELECT {} FROM s.t1 x WHERE {}",
+                    row.join(", "),
+                    self.boolean(2)
+                );
+                self.scope.clear();
+                self.scope.push(t2("t2"));
+                q
+            }
+            _ => {
+                let k = self.rng.int(10, 15);
+                let (a, c) = (self.int(1), self.text(1));
+                self.scope.push(t3("t3"));
+                format!("INSERT INTO s.t3 VALUES ({k}, {a}, {c})")
+            }
+        };
+        let n = usize::try_from(self.rng.int(1, 3)).unwrap();
+        let items: Vec<String> = self
+            .items(n)
+            .iter()
+            .map(|e| format!("CAST({e} AS TEXT)"))
+            .collect();
+        format!("{s} RETURNING 'r', {}", items.join(", "))
+    }
+
     fn items(&mut self, n: usize) -> Vec<String> {
         (0..n).map(|_| self.any(2)).collect()
     }
@@ -927,6 +1010,24 @@ fn postgres(conn: &str, sql: &str) -> Answer {
     }
 }
 
+/// What a statement that changes rows answers, in a transaction that is
+/// then rolled back.
+fn postgres_undone(conn: &str, sql: &str) -> Answer {
+    let out = Command::new("psql")
+        .args([conn, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"])
+        .args(["-P", "null=NULL", "-F", "\u{1f}", "-R", "\u{1e}"])
+        .args(["-c", "BEGIN", "-c", sql, "-c", "ROLLBACK"])
+        .output()
+        .unwrap();
+    if out.status.success() {
+        let mut rows = parse_output(&String::from_utf8_lossy(&out.stdout));
+        rows.sort();
+        Answer::Rows(rows)
+    } else {
+        Answer::Failed(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
 fn sqlite(file: &str, sql: &str) -> Answer {
     let out = Command::new("sqlite3")
         .args([":memory:", "-batch", "-nullvalue", "NULL"])
@@ -1038,6 +1139,7 @@ fn compare(
     other: &'static str,
     sqlite_fit: bool,
     oracle: &dyn Fn(&str) -> Answer,
+    changes: Option<&dyn Fn(&str) -> Answer>,
     setup: &dyn Fn(&[String]),
 ) {
     let first: u64 = std::env::var("KONTOR_DIFF_SEED")
@@ -1069,10 +1171,21 @@ fn compare(
             scope: Vec::new(),
             fit: Fit { sqlite: sqlite_fit },
         };
-        let (q, n) = g.query();
-        let sql = wrapped(&q, n);
-        let mine = kontor(&mut db, &sql);
-        let theirs = oracle(&sql);
+        // Every fifth statement changes rows, which both engines undo.
+        let (sql, mine, theirs) = match changes {
+            Some(changes) if i % 5 == 4 => {
+                let sql = g.change();
+                let mine = kontor(&mut db.clone(), &sql);
+                (sql.clone(), mine, changes(&sql))
+            }
+            _ => {
+                let (q, n) = g.query();
+                let sql = wrapped(&q, n);
+                let mine = kontor(&mut db, &sql);
+                let theirs = oracle(&sql);
+                (sql, mine, theirs)
+            }
+        };
         run.checked += 1;
         match (&mine, &theirs) {
             (Answer::Rows(_), Answer::Failed(e)) => {
@@ -1144,7 +1257,14 @@ fn against_postgresql() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    compare("postgresql", false, &|sql| postgres(&conn, sql), &setup);
+    let changes = |sql: &str| postgres_undone(&conn, sql);
+    compare(
+        "postgresql",
+        false,
+        &|sql| postgres(&conn, sql),
+        Some(&changes),
+        &setup,
+    );
 }
 
 #[test]
@@ -1180,7 +1300,7 @@ fn against_sqlite() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    compare("sqlite", true, &|sql| sqlite(&file, sql), &setup);
+    compare("sqlite", true, &|sql| sqlite(&file, sql), None, &setup);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1195,14 +1315,18 @@ fn generated_statements_run() {
         db.run(&s).unwrap();
     }
     let mut ran = 0;
-    for _ in 0..300 {
+    for i in 0..300 {
         let mut g = Gen {
             rng: &mut rng,
             scope: Vec::new(),
             fit: Fit { sqlite: false },
         };
-        let (q, n) = g.query();
-        let sql = wrapped(&q, n);
+        let sql = if i % 5 == 4 {
+            g.change()
+        } else {
+            let (q, n) = g.query();
+            wrapped(&q, n)
+        };
         assert!(kontor_sql::parse(&sql).is_ok(), "{sql}");
         if matches!(kontor(&mut db, &sql), Answer::Rows(_)) {
             ran += 1;
