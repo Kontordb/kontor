@@ -9,9 +9,9 @@ use core::mem;
 
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
-    Action, Aggregate, Bound, Column, Enforced, Expr, Fold, Frame, Index, Ir as _, Join, Named,
-    Node, Op, Order, Policy, Query, Recursive, Schema, Statement, Step, Table, Type, Unit, Value,
-    Window,
+    Action, Aggregate, Alter, Bound, Column, Conflict, Enforced, Expr, Fold, Frame, Index, Ir as _,
+    Join, Named, Node, Op, Order, Policy, Query, Recursive, RefAction, Reference, Schema,
+    Statement, Step, Table, Type, Unit, Value, View, Window,
 };
 
 use crate::SqlError;
@@ -32,7 +32,9 @@ const RESERVED: &[&str] = &[
     "case",
     "cast",
     "check",
+    "constraint",
     "cross",
+    "default",
     "delete",
     "desc",
     "distinct",
@@ -42,6 +44,7 @@ const RESERVED: &[&str] = &[
     "exists",
     "false",
     "fetch",
+    "foreign",
     "from",
     "full",
     "group",
@@ -66,6 +69,8 @@ const RESERVED: &[&str] = &[
     "order",
     "outer",
     "primary",
+    "references",
+    "returning",
     "right",
     "select",
     "set",
@@ -73,6 +78,7 @@ const RESERVED: &[&str] = &[
     "then",
     "true",
     "union",
+    "unique",
     "update",
     "using",
     "values",
@@ -274,35 +280,77 @@ impl Parser {
         {
             return self.query().map(Statement::Select);
         }
-        if self.word("insert") {
-            self.need("into")?;
-            let table = self.table()?;
-            let columns = self.names()?;
-            return Ok(Statement::Insert(table, columns, self.query()?));
-        }
-        if self.word("update") {
-            let table = self.table()?;
-            self.need("set")?;
-            let set = self.list(|p| {
-                let name = p.name()?;
-                p.expect("=")?;
-                Ok((name, p.row_expr()?))
-            })?;
-            return Ok(Statement::Update(table, set, self.filter()?));
-        }
-        if self.word("delete") {
-            self.need("from")?;
-            let table = self.table()?;
-            return Ok(Statement::Delete(table, self.filter()?));
+        if self.is("insert") || self.is("update") || self.is("delete") {
+            let s = self.change()?;
+            if !self.word("returning") {
+                return Ok(s);
+            }
+            let items = if self.symbol("*") {
+                Vec::new()
+            } else {
+                let mut n = 0u32;
+                self.list(|p| {
+                    n = n.saturating_add(1);
+                    let e = p.row_expr()?;
+                    let name = p.alias()?.unwrap_or_else(|| match &e {
+                        Expr::Column(c) => last(c).to_owned(),
+                        _ => format!("column{n}"),
+                    });
+                    Ok((name, e))
+                })?
+            };
+            return Ok(Statement::Returning(Box::new(s), items));
         }
         if self.word("drop") {
+            return self.drop();
+        }
+        if self.word("alter") {
             self.need("table")?;
-            return self.table().map(Statement::DropTable);
+            let table = self.table()?;
+            return Ok(Statement::AlterTable(table, self.alter()?));
         }
         if !self.word("create") {
             return Err(self.error("a statement"));
         }
+        let unique = self.word("unique");
+        if unique && !self.is("index") {
+            return Err(self.error("index"));
+        }
+        if self.word("index") {
+            let quietly = self.if_not_exists()?;
+            let name = self.name()?;
+            self.need("on")?;
+            let table = self.table()?;
+            let columns = self.names()?;
+            let s = Statement::CreateIndex(Index {
+                name,
+                table,
+                columns,
+                unique,
+            });
+            return Ok(quiet(quietly, s));
+        }
+        if self.word("view") {
+            let quietly = self.if_not_exists()?;
+            let table = self.table()?;
+            let columns = if matches!(self.peek(), Token::Symbol("(")) {
+                self.names()?
+            } else {
+                Vec::new()
+            };
+            self.need("as")?;
+            let query = self.query()?;
+            return Ok(quiet(
+                quietly,
+                Statement::CreateView(View {
+                    table,
+                    columns,
+                    query,
+                }),
+            ));
+        }
         if self.word("keyspace") {
+            let quietly = self.if_not_exists()?;
             let name = self.name()?;
             // Only the defaults, so far.
             if self.word("mode") {
@@ -311,10 +359,12 @@ impl Parser {
             if self.word("retention") {
                 self.need("forever")?;
             }
-            return Ok(Statement::CreateKeyspace(name));
+            return Ok(quiet(quietly, Statement::CreateKeyspace(name)));
         }
         if self.word("table") {
-            return self.schema().map(Statement::CreateTable);
+            let quietly = self.if_not_exists()?;
+            let s = self.schema().map(Statement::CreateTable)?;
+            return Ok(quiet(quietly, s));
         }
         if self.word("partition") {
             self.need("of")?;
@@ -336,18 +386,181 @@ impl Parser {
         if self.word("policy") {
             return self.policy().map(Statement::CreatePolicy);
         }
-        if self.word("index") {
-            let name = self.name()?;
-            self.need("on")?;
+        Err(self.error("keyspace, table, view, partition, policy or index"))
+    }
+
+    /// `INSERT`, `UPDATE` or `DELETE`, before any `RETURNING`.
+    fn change(&mut self) -> Result<Statement, SqlError> {
+        if self.word("insert") {
+            self.need("into")?;
             let table = self.table()?;
-            let columns = self.names()?;
-            return Ok(Statement::CreateIndex(Index {
-                name,
-                table,
-                columns,
-            }));
+            let query_next = |p: &Self| matches!(p.ahead(1), Token::Word(w) if w == "select" || w == "values" || w == "with");
+            let columns = if matches!(self.peek(), Token::Symbol("(")) && !query_next(self) {
+                self.names()?
+            } else {
+                Vec::new()
+            };
+            let rows = if self.word("default") {
+                self.need("values")?;
+                if !columns.is_empty() {
+                    return Err(self.error("no columns with default values"));
+                }
+                Query(vec![Step::Values(Vec::new(), vec![Vec::new()])])
+            } else {
+                self.query()?
+            };
+            let conflict = if self.word("on") {
+                self.need("conflict")?;
+                Some(self.conflict()?)
+            } else {
+                None
+            };
+            return Ok(Statement::Insert(table, columns, rows, conflict));
         }
-        Err(self.error("keyspace, table, partition, policy or index"))
+        if self.word("update") {
+            let table = self.table()?;
+            self.need("set")?;
+            let set = self.set()?;
+            return Ok(Statement::Update(table, set, self.filter()?));
+        }
+        self.need("delete")?;
+        self.need("from")?;
+        let table = self.table()?;
+        Ok(Statement::Delete(table, self.filter()?))
+    }
+
+    /// The assignments of `SET`.
+    fn set(&mut self) -> Result<Vec<Named>, SqlError> {
+        self.list(|p| {
+            let name = p.name()?;
+            p.expect("=")?;
+            Ok((name, p.row_expr()?))
+        })
+    }
+
+    /// What follows `ON CONFLICT`.
+    fn conflict(&mut self) -> Result<Conflict, SqlError> {
+        let target = if matches!(self.peek(), Token::Symbol("(")) {
+            self.names()?
+        } else {
+            Vec::new()
+        };
+        self.need("do")?;
+        let update = if self.word("nothing") {
+            None
+        } else {
+            self.need("update")?;
+            self.need("set")?;
+            let set = self.set()?;
+            Some((set, self.filter()?))
+        };
+        if update.is_some() && target.is_empty() {
+            return Err(self.error("the conflicting columns, in parentheses"));
+        }
+        Ok(Conflict { target, update })
+    }
+
+    /// `IF NOT EXISTS`, or nothing.
+    fn if_not_exists(&mut self) -> Result<bool, SqlError> {
+        if self.word("if") {
+            self.need("not")?;
+            self.need("exists")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// What follows `DROP`.
+    fn drop(&mut self) -> Result<Statement, SqlError> {
+        let what = self.error("table, view, keyspace, index or policy");
+        let Token::Word(kind) = self.peek().clone() else {
+            return Err(what);
+        };
+        self.skip();
+        let quietly = if self.word("if") {
+            self.need("exists")?;
+            true
+        } else {
+            false
+        };
+        let s = match kind.as_str() {
+            "table" => Statement::DropTable(self.table()?),
+            "view" => Statement::DropView(self.table()?),
+            "keyspace" => Statement::DropKeyspace(self.name()?),
+            "index" => Statement::DropIndex(self.table()?),
+            "policy" => {
+                let name = self.name()?;
+                self.need("on")?;
+                Statement::DropPolicy(name, self.table()?)
+            }
+            _ => return Err(what),
+        };
+        // Only RESTRICT, which is the default.
+        self.word("restrict");
+        Ok(quiet(quietly, s))
+    }
+
+    /// What follows `ALTER TABLE name`.
+    fn alter(&mut self) -> Result<Alter, SqlError> {
+        if self.word("add") {
+            self.word("column");
+            let mut s = Schema {
+                table: Table {
+                    keyspace: String::new(),
+                    name: String::new(),
+                },
+                columns: Vec::new(),
+                key: Vec::new(),
+                checks: Vec::new(),
+                sealed: Vec::new(),
+                subject: None,
+                subject_kind: None,
+                retention: None,
+                unique: Vec::new(),
+                references: Vec::new(),
+            };
+            let at = self.error("a column without constraints other than NOT NULL and DEFAULT");
+            self.part(&mut s)?;
+            return match (
+                s.columns.pop(),
+                s.key.is_empty()
+                    && s.checks.is_empty()
+                    && s.unique.is_empty()
+                    && s.references.is_empty(),
+            ) {
+                (Some(c), true) if s.columns.is_empty() => Ok(Alter::AddColumn(c)),
+                _ => Err(at),
+            };
+        }
+        if self.word("drop") {
+            self.word("column");
+            let name = self.name()?;
+            self.word("restrict");
+            return Ok(Alter::DropColumn(name));
+        }
+        if self.word("rename") {
+            if self.word("to") {
+                return Ok(Alter::RenameTo(self.name()?));
+            }
+            self.word("column");
+            let from = self.name()?;
+            self.need("to")?;
+            return Ok(Alter::RenameColumn(from, self.name()?));
+        }
+        self.need("alter")?;
+        self.word("column");
+        let name = self.name()?;
+        if self.word("set") {
+            self.need("default")?;
+            return Ok(Alter::SetDefault(name, Some(self.row_expr()?)));
+        }
+        self.need("drop")?;
+        if self.word("default") {
+            return Ok(Alter::SetDefault(name, None));
+        }
+        self.need("not")?;
+        self.need("null")?;
+        Ok(Alter::DropNotNull(name))
     }
 
     /// An optional `WHERE`.
@@ -409,6 +622,8 @@ impl Parser {
             subject: None,
             subject_kind: None,
             retention: None,
+            unique: Vec::new(),
+            references: Vec::new(),
         };
         self.parens(|p| p.list(|p| p.part(&mut s)))?;
         if s.key.is_empty() {
@@ -451,6 +666,10 @@ impl Parser {
 
     /// A column or a constraint.
     fn part(&mut self, s: &mut Schema) -> Result<(), SqlError> {
+        // Constraints' names are not kept.
+        if self.word("constraint") {
+            self.name()?;
+        }
         if self.word("check") {
             s.checks.push(self.parens(Self::row_expr)?);
             return Ok(());
@@ -460,24 +679,99 @@ impl Parser {
             let key = self.names()?;
             return self.key(s, key);
         }
+        if self.word("unique") {
+            s.unique.push(self.names()?);
+            return Ok(());
+        }
+        if self.word("foreign") {
+            self.need("key")?;
+            let columns = self.names()?;
+            self.need("references")?;
+            let r = self.reference(columns)?;
+            s.references.push(r);
+            return Ok(());
+        }
         let name = self.name()?;
         let ty = self.ty()?;
         let mut nullable = true;
+        let mut default = None;
         loop {
-            if self.word("not") {
+            if self.word("constraint") {
+                self.name()?;
+            } else if self.word("not") {
                 self.need("null")?;
                 nullable = false;
+            } else if self.word("null") {
+            } else if self.word("default") {
+                if default.is_some() {
+                    return Err(self.error("one default"));
+                }
+                default = Some(self.expr(5)?);
             } else if self.word("primary") {
                 self.need("key")?;
                 self.key(s, vec![name.clone()])?;
+            } else if self.word("unique") {
+                s.unique.push(vec![name.clone()]);
+            } else if self.word("references") {
+                let r = self.reference(vec![name.clone()])?;
+                s.references.push(r);
             } else if self.word("check") {
                 s.checks.push(self.parens(Self::row_expr)?);
             } else {
                 break;
             }
         }
-        s.columns.push(Column { name, ty, nullable });
+        s.columns.push(Column {
+            name,
+            ty,
+            nullable,
+            default,
+        });
         Ok(())
+    }
+
+    /// What follows `REFERENCES`.
+    fn reference(&mut self, columns: Vec<String>) -> Result<Reference, SqlError> {
+        let table = self.table()?;
+        let to = if matches!(self.peek(), Token::Symbol("(")) {
+            self.names()?
+        } else {
+            Vec::new()
+        };
+        let mut r = Reference {
+            columns,
+            table,
+            to,
+            on_delete: RefAction::NoAction,
+            on_update: RefAction::NoAction,
+        };
+        while self.is("on")
+            && matches!(self.ahead(1), Token::Word(w) if w == "delete" || w == "update")
+        {
+            self.skip();
+            let delete = self.word("delete");
+            if !delete {
+                self.need("update")?;
+            }
+            let action = if self.word("cascade") {
+                RefAction::Cascade
+            } else if self.word("set") {
+                self.need("null")?;
+                RefAction::SetNull
+            } else if self.word("restrict") {
+                RefAction::NoAction
+            } else {
+                self.need("no")?;
+                self.need("action")?;
+                RefAction::NoAction
+            };
+            if delete {
+                r.on_delete = action;
+            } else {
+                r.on_update = action;
+            }
+        }
+        Ok(r)
     }
 
     /// A number in parentheses, within limits.
@@ -1685,6 +1979,15 @@ fn function_named(name: &str) -> Option<Op> {
         "decode" => Op::Decode,
         _ => return None,
     })
+}
+
+/// `s`, or with `IF [NOT] EXISTS` what does nothing when it need not.
+fn quiet(quietly: bool, s: Statement) -> Statement {
+    if quietly {
+        Statement::Quietly(Box::new(s))
+    } else {
+        s
+    }
 }
 
 /// The fold that an aggregate or window function's name stands for.

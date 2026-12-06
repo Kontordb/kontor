@@ -629,7 +629,8 @@ impl Device {
             Statement::Select(_)
             | Statement::Insert(..)
             | Statement::Update(..)
-            | Statement::Delete(..) => print(&Box::pin(db.run(&self.me, &s, &[])).await?),
+            | Statement::Delete(..)
+            | Statement::Returning(..) => print(&Box::pin(db.run(&self.me, &s, &[])).await?),
             _ => Ok(Box::pin(db.define(&self.me, [&self.me, &self.second], &s)).await?),
         }
     }

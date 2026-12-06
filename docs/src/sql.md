@@ -501,15 +501,41 @@ FROM shop.orders o JOIN shop.customers c ON o.customer = c.id;
 
 ## INSERT, UPDATE and DELETE
 
-`INSERT` needs a column list. The rows come from `VALUES` or a query. Columns
-that are not listed are null; there are no defaults. A row whose primary key
-exists already is refused.
+The rows of `INSERT` come from `VALUES` or a query. Without a column list,
+they give every column in order. Columns that are not listed get their
+default, or null. `DEFAULT VALUES` inserts one row of defaults. A row whose
+primary key, or unique columns, another row has already is refused.
 
 ```sql
 INSERT INTO shop.customers (id, name, region, active)
 VALUES (uuid '6f1c2a4e-8b3d-4c5e-9a7f-0123456789ab', 'Ann', 'eu', TRUE);
 INSERT INTO shop.orders (id, customer, amount)
 SELECT 100, id, 25 FROM shop.customers WHERE name = 'Ann';
+```
+
+`ON CONFLICT` says what to do with such a row instead:
+
+```sql
+INSERT INTO shop.stock (sku, count) VALUES ('a1', 5)
+ON CONFLICT (sku) DO UPDATE SET count = stock.count + excluded.count;
+INSERT INTO shop.tags (name) VALUES ('new') ON CONFLICT DO NOTHING;
+```
+
+`DO NOTHING` leaves the row there as it is, and may name no columns: then
+any conflict counts. `DO UPDATE SET ... [WHERE condition]` names the primary
+key or a unique constraint's columns, and changes the row there; `excluded`
+is the row that was not inserted. Rows are inserted one after the other, so
+a later row can conflict with an earlier one, but `DO UPDATE` cannot change
+one row twice in a statement. A conflict on other columns than those named
+is still an error.
+
+`INSERT`, `UPDATE` and `DELETE` can end in `RETURNING` and a list like
+`SELECT`'s, or `*`, to get back each row they wrote: as it is after, or for
+`DELETE`, as it was.
+
+```sql
+INSERT INTO shop.orders (id, customer, amount) VALUES (101, uuid '...', 30)
+RETURNING id, amount * 2 AS doubled;
 ```
 
 `UPDATE` sets columns from expressions over the row as it was. `DELETE`
@@ -520,8 +546,9 @@ UPDATE shop.orders SET amount = amount + 5, note = 'adjusted' WHERE id = 100;
 DELETE FROM shop.orders WHERE amount < 10;
 ```
 
-Every new or changed row is checked: `NOT NULL`, the column types, `CHECK`
-constraints and policies. If one row fails, the statement changes nothing.
+Every new or changed row is checked: `NOT NULL`, the column types, `CHECK`,
+`UNIQUE` and foreign key constraints, and policies. If one row fails, the
+statement changes nothing.
 
 ## Transactions
 
@@ -577,10 +604,33 @@ CREATE TABLE shop.orders (
 );
 ```
 
-A column is a name and a type, followed by any of `NOT NULL`, `PRIMARY KEY`
-and `CHECK (condition)`. A table constraint is `PRIMARY KEY (a, b, ...)` or
-`CHECK (condition)`. Every table needs exactly one primary key; its columns
-are `NOT NULL`. A check fails only when its condition is false; null passes.
+A column is a name and a type, followed by any of `NOT NULL`, `NULL`,
+`DEFAULT expression`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES table [(column)]`
+and `CHECK (condition)`. A table constraint is `PRIMARY KEY (a, b, ...)`,
+`UNIQUE (a, b, ...)`, `FOREIGN KEY (a, ...) REFERENCES table [(x, ...)]` or
+`CHECK (condition)`, after an optional `CONSTRAINT name`, whose name is not
+kept. Every table needs exactly one primary key; its columns are `NOT NULL`.
+A check fails only when its condition is false; null passes.
+
+**Defaults** are expressions without columns or subqueries; they may call
+`current_principal()`. An insert works them out for each row.
+
+**Unique constraints** allow any number of rows with a null in their columns,
+as in PostgreSQL. Each is an index, named `table_column_..._key`. In a sealed
+table, a unique constraint must include the sealed columns: rows in other
+partitions are out of the transaction's reach
+([D-117](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+
+**Foreign keys** refer to the other table's primary key, or to the columns of
+one of its unique constraints. A row whose referring columns are all set must
+have a row to refer to. `ON DELETE` and `ON UPDATE` say what happens to the
+rows that refer to a row that is deleted or whose key changes: `NO ACTION`
+(the default) or `RESTRICT` refuses it, `CASCADE` deletes them or changes
+them with it, and `SET NULL` sets their referring columns to null. Both
+tables must be unsealed and in one keyspace, so that one transaction holds
+both. Clients enforce foreign keys, as they do checks
+([04](https://github.com/Kontordb/spec/blob/master/docs/04-transactions-consistency-and-sync.md)):
+a writer that cheats can break them within what it may write.
 
 After the parentheses come options, in any order:
 
@@ -628,7 +678,10 @@ CREATE INDEX by_customer ON shop.orders (customer, id);
 
 An index lets a query load fewer rows when it compares indexed columns with
 values using `=`, `<`, `<=`, `>` or `>=`. Rows that exist already are indexed
-when it is created. Index names are unique per table.
+when it is created. Index names are unique per keyspace.
+
+`CREATE UNIQUE INDEX` also keeps two rows from having the same values there,
+but for nulls; it fails, and is not made, if rows there have them already.
 
 ### CREATE PARTITION
 
@@ -672,14 +725,54 @@ it. `DELEGATED` means a delegate evaluates it. Version 0.1.0 has no delegates,
 so clients apply `DELEGATED` policies exactly like advisory ones. To keep rows
 from someone, seal them into a partition that person has no keys for.
 
-### DROP TABLE
+### CREATE VIEW
+
+```sql
+CREATE VIEW shop.big_orders (id, amount) AS
+  SELECT id, amount FROM shop.orders WHERE amount > 100;
+```
+
+A view is a query with a name, which queries can read as a table. It reads
+its tables with the policies of whoever queries it. It cannot be written to.
+
+### ALTER TABLE
+
+```sql
+ALTER TABLE shop.orders ADD COLUMN placed DATE DEFAULT DATE '2024-01-01';
+ALTER TABLE shop.orders DROP COLUMN note;
+ALTER TABLE shop.orders RENAME COLUMN amount TO total;
+ALTER TABLE shop.orders RENAME TO purchases;
+ALTER TABLE shop.orders ALTER COLUMN placed SET DEFAULT DATE '2025-01-01';
+ALTER TABLE shop.orders ALTER COLUMN placed DROP DEFAULT;
+ALTER TABLE shop.orders ALTER COLUMN placed DROP NOT NULL;
+```
+
+A column that is added has its default in the rows there are, without
+rewriting them; with `NOT NULL`, it needs a default that is one value for
+everyone. A column that is dropped keeps its place in stored rows, as null
+from then on. Nothing that is used can be dropped or renamed: a column in
+the key, a sealing, an index or a foreign key, or one that a check, policy or
+view names, and a table that a view names. Such statements are refused; drop
+what uses it first.
+
+### DROP
 
 ```sql
 DROP TABLE shop.sessions;
+DROP VIEW shop.big_orders;
+DROP INDEX shop.by_customer;
+DROP POLICY own ON shop.orders;
+DROP KEYSPACE shop;
 ```
 
-Removes a table from the schema; its rows can no longer be queried. It is the
-only `DROP`.
+`DROP TABLE` removes a table from the schema; its rows can no longer be
+queried. A table that another's foreign key refers to, or that a view reads,
+stays. A keyspace must be empty to go. Only `RESTRICT` is supported, and is
+the default.
+
+`IF NOT EXISTS` after `CREATE KEYSPACE`, `CREATE TABLE`, `CREATE INDEX` and
+`CREATE VIEW`, and `IF EXISTS` after `DROP`, make a statement do nothing when
+what it would create is there, or what it would remove is not.
 
 ## Not supported yet
 
@@ -695,13 +788,14 @@ Each of these is refused by the parser or the planner:
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
 - `SIMILAR TO`, regular expressions; `SELECT ... FOR UPDATE`;
   `FETCH ... WITH TIES`.
-- `INSERT` without a column list, `DEFAULT VALUES`, `ON CONFLICT`, `RETURNING`,
+- `DEFAULT` among an insert's values, `ON CONFLICT ON CONSTRAINT`,
   `UPDATE ... FROM`, `DELETE ... USING`, `TRUNCATE`.
-- Column constraints `DEFAULT`, `UNIQUE`, `REFERENCES`, `FOREIGN KEY`, an
-  explicit `NULL`, and named constraints (`CONSTRAINT name`).
-- `ALTER` of any kind; `DROP KEYSPACE`, `DROP INDEX`, `DROP POLICY`; `IF EXISTS`
-  and `IF NOT EXISTS`; `CREATE VIEW`; `CREATE UNIQUE INDEX`; `GRANT` and
-  `REVOKE`.
+- Foreign keys across partitions, `ON DELETE SET DEFAULT`, deferred
+  constraints, and constraints added by `ALTER TABLE` (use `CREATE UNIQUE
+  INDEX` instead of `ADD UNIQUE`).
+- `ALTER COLUMN ... TYPE` and `SET NOT NULL`; `CASCADE` on `DROP`;
+  `CREATE OR REPLACE VIEW`, writing to views, and materialized views;
+  `GRANT` and `REVOKE`.
 - `MODE MERGEABLE`, `ACCESS OBLIVIOUS`, a keyspace retention other than
   `FOREVER`, `RETENTION` on a table without `NONCRITICAL`, and resealing a
   table (`SEAL ... BY`).

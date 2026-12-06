@@ -249,31 +249,40 @@ pub fn key<'a>(t: &TableInfo, values: impl IntoIterator<Item = &'a Value>) -> Ve
     out
 }
 
-/// A row as it is stored: key and value.
+/// A row as it is stored: key and value. The value has the columns that
+/// are not in the key, in the order they were added; a dropped column's
+/// place keeps a null.
 pub fn write_row(t: &TableInfo, row: &[Value]) -> (Vec<u8>, Vec<u8>) {
     let mut value = Vec::new();
-    for (i, v) in row.iter().enumerate() {
-        if !t.key.contains(&i) {
-            write(&mut value, v);
-        }
+    for slot in &t.slots {
+        let v = slot.and_then(|i| row.get(i)).unwrap_or(&Value::Null);
+        write(&mut value, v);
     }
     (key(t, t.key.iter().filter_map(|i| row.get(*i))), value)
 }
 
-/// Reads a row back.
+/// Reads a row back. A row written before columns were added ends early:
+/// those columns have the values they were added with.
 pub fn read_row(t: &TableInfo, key: &[u8], value: &[u8]) -> Result<Row, QueryError> {
     let mut k = key
         .strip_prefix(&t.id.to_be_bytes())
         .ok_or(QueryError::Corrupt)?;
     let mut v = value;
-    let mut row: Row = t.schema.columns.iter().map(|_| Value::Null).collect();
+    let mut row: Row = t.missing.clone();
+    if row.len() != t.schema.columns.len() {
+        return Err(QueryError::Corrupt);
+    }
     for i in &t.key {
         let cell = row.get_mut(*i).ok_or(QueryError::Corrupt)?;
         *cell = read(&mut k).ok_or(QueryError::Corrupt)?;
     }
-    for (i, cell) in row.iter_mut().enumerate() {
-        if !t.key.contains(&i) {
-            *cell = read(&mut v).ok_or(QueryError::Corrupt)?;
+    for slot in &t.slots {
+        if v.is_empty() {
+            break;
+        }
+        let value = read(&mut v).ok_or(QueryError::Corrupt)?;
+        if let Some(i) = slot {
+            *row.get_mut(*i).ok_or(QueryError::Corrupt)? = value;
         }
     }
     if k.is_empty() && v.is_empty() {
@@ -283,31 +292,61 @@ pub fn read_row(t: &TableInfo, key: &[u8], value: &[u8]) -> Result<Row, QueryErr
     }
 }
 
-/// The entry for a row in an index: the indexed values and then the primary
-/// key, so that rows with the same values have entries of their own.
-pub fn index_entry(t: &TableInfo, ix: &IndexInfo, row: &[Value]) -> Vec<u8> {
+/// The entry for a row in an index: its key and value. The key has the
+/// indexed values and then the primary key, so that rows with the same
+/// values have entries of their own. In a unique index, where none of the
+/// values is null, the key has only the values, so that a second row with
+/// them collides with the first, and the value has the row's key.
+pub fn index_entry(t: &TableInfo, ix: &IndexInfo, row: &[Value]) -> (Vec<u8>, Vec<u8>) {
     let mut out = ix.id.to_be_bytes().to_vec();
-    for i in ix.columns.iter().chain(&t.key) {
-        if let Some(v) = row.get(*i) {
-            write(&mut out, v);
-        }
+    let values = ix.columns.iter().filter_map(|i| row.get(*i));
+    let whole = ix.unique && values.clone().all(|v| *v != Value::Null);
+    for v in values {
+        write(&mut out, v);
     }
-    out
+    let pk = t.key.iter().filter_map(|i| row.get(*i));
+    if whole {
+        return (out, key(t, pk));
+    }
+    for v in pk {
+        write(&mut out, v);
+    }
+    (out, Vec::new())
 }
 
 /// Where the row is that an index entry is for.
-pub fn index_target(t: &TableInfo, ix: &IndexInfo, entry: &[u8]) -> Result<Vec<u8>, QueryError> {
+pub fn index_target(
+    t: &TableInfo,
+    ix: &IndexInfo,
+    entry: &[u8],
+    value: &[u8],
+) -> Result<Vec<u8>, QueryError> {
     let mut r = entry
         .strip_prefix(&ix.id.to_be_bytes())
         .ok_or(QueryError::Corrupt)?;
+    let mut null = false;
     for _ in &ix.columns {
-        read(&mut r).ok_or(QueryError::Corrupt)?;
+        null |= read(&mut r).ok_or(QueryError::Corrupt)? == Value::Null;
+    }
+    if ix.unique && !null {
+        // The row's key is the value.
+        let mut k = value
+            .strip_prefix(&t.id.to_be_bytes())
+            .ok_or(QueryError::Corrupt)?;
+        for _ in &t.key {
+            read(&mut k).ok_or(QueryError::Corrupt)?;
+        }
+        return if r.is_empty() && k.is_empty() {
+            Ok(value.to_vec())
+        } else {
+            Err(QueryError::Corrupt)
+        };
     }
     let mut values = Vec::new();
     for _ in &t.key {
         values.push(read(&mut r).ok_or(QueryError::Corrupt)?);
     }
-    if r.is_empty() {
+    if r.is_empty() && value.is_empty() {
         Ok(key(t, &values))
     } else {
         Err(QueryError::Corrupt)

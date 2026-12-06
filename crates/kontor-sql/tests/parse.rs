@@ -1,5 +1,7 @@
 //! What SQL means, in the query representation's text form.
 
+use kontor_ir::Statement;
+
 const GOOD: &[(&str, &str)] = &[
     (
         "SELECT extract(YEAR FROM d), substring(s FROM 2 FOR 3), substring(s, 2), position('a' IN s), \
@@ -130,6 +132,52 @@ const GOOD: &[(&str, &str)] = &[
         "CREATE POLICY own ON b.orders FOR SELECT USING (owner = current_principal()) ADVISORY",
         "(create-policy own b.orders select (= owner (current-principal)) advisory)",
     ),
+    (
+        "INSERT INTO a.b VALUES (1, 2) ON CONFLICT (x) DO UPDATE SET y = excluded.y WHERE b.y < 3 RETURNING x, y + 1 AS z",
+        "(returning (insert a.b () (select (values (column1 column2) (1 2))) (on-conflict (x) (update ((y excluded.y)) (< b.y 3)))) ((x x) (z (+ y 1))))",
+    ),
+    (
+        "INSERT INTO a.b DEFAULT VALUES ON CONFLICT DO NOTHING",
+        "(insert a.b () (select (values () ())) (on-conflict () nothing))",
+    ),
+    (
+        "DELETE FROM a.b WHERE x = 1 RETURNING *",
+        "(returning (delete a.b (= x 1)) ())",
+    ),
+    (
+        "CREATE TABLE IF NOT EXISTS a.b (x INT PRIMARY KEY, y TEXT NOT NULL DEFAULT 'n' UNIQUE, z INT REFERENCES a.c ON DELETE CASCADE, CONSTRAINT two UNIQUE (y, z), FOREIGN KEY (y) REFERENCES a.d (k) ON UPDATE SET NULL)",
+        "(quietly (create-table a.b ((x int) (y text (default \"n\")) (z int nullable)) (key x) (check) (sealed) (subject) (unique y) (unique y z) (references (z) a.c () cascade no-action) (references (y) a.d (k) no-action set-null)))",
+    ),
+    (
+        "CREATE UNIQUE INDEX IF NOT EXISTS i ON a.b (y)",
+        "(quietly (create-index i a.b (y) unique))",
+    ),
+    (
+        "CREATE VIEW a.v (p, q) AS SELECT x, y FROM a.b",
+        "(create-view a.v (p q) (select (scan a.b b) (project (x x) (y y))))",
+    ),
+    (
+        "DROP POLICY IF EXISTS own ON a.b",
+        "(quietly (drop-policy own a.b))",
+    ),
+    ("DROP INDEX a.i", "(drop-index a.i)"),
+    ("DROP KEYSPACE IF EXISTS a", "(quietly (drop-keyspace a))"),
+    (
+        "ALTER TABLE a.b ADD COLUMN w DATE DEFAULT DATE '2024-01-01'",
+        "(alter-table a.b (add-column (w date nullable (default (date \"2024-01-01\")))))",
+    ),
+    (
+        "ALTER TABLE a.b ALTER COLUMN w DROP DEFAULT",
+        "(alter-table a.b (set-default w))",
+    ),
+    (
+        "ALTER TABLE a.b RENAME COLUMN w TO ww",
+        "(alter-table a.b (rename-column w ww))",
+    ),
+    (
+        "ALTER TABLE a.b ALTER y DROP NOT NULL",
+        "(alter-table a.b (drop-not-null y))",
+    ),
 ];
 
 #[test]
@@ -137,6 +185,10 @@ fn means_what_it_should() {
     for (sql, want) in GOOD {
         let got = kontor_sql::parse(sql).map(|s| s.to_string());
         assert_eq!(got.as_deref(), Ok(*want), "{sql}");
+        // The text and binary forms read back as the same statement.
+        let s = kontor_sql::parse(sql).unwrap();
+        assert_eq!(Statement::parse(&s.to_string()).as_ref(), Ok(&s), "{sql}");
+        assert_eq!(Statement::decode(&s.encode()).as_ref(), Ok(&s), "{sql}");
     }
 }
 
@@ -161,6 +213,14 @@ fn refuses_the_rest() {
         ("SELECT sum(count(*)) FROM a.b", 11),
         ("SELECT * FROM a.b GROUP BY x", 28),
         ("SELECT median(x) FROM a.b", 7),
+        ("ALTER TABLE a.b DROP NOT NULL", 21),
+        ("ALTER TABLE a.b ADD COLUMN c INT UNIQUE", 27),
+        ("INSERT INTO a.b (x) DEFAULT VALUES", 34),
+        (
+            "INSERT INTO a.b VALUES (1) ON CONFLICT DO UPDATE SET x = 1",
+            58,
+        ),
+        ("CREATE UNIQUE TABLE a.b (x INT PRIMARY KEY)", 14),
         ("SELECT current_date FROM a.b", 7),
         ("SELECT round() FROM a.b", 15),
         ("SELECT extract(1 FROM d) FROM a.b", 15),

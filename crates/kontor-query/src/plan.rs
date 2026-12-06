@@ -69,15 +69,42 @@ struct Write {
     columns: Vec<(String, kontor_ir::Type, bool)>,
     checks: Vec<Expr>,
     allowed: Option<Expr>,
+    /// What each changed row gives back, of the row after or for a delete
+    /// before.
+    returning: Option<Vec<Expr>>,
+    /// What an insert does with a row that is there.
+    conflict: Option<Resolve>,
 }
 
 #[derive(Debug)]
 enum Kind {
-    /// Where each value goes.
-    Insert(Vec<usize>),
+    /// Where each value goes, and the defaults of the other columns.
+    Insert(Vec<usize>, Vec<(usize, Expr)>),
     /// Which columns get which values.
     Update(Vec<(usize, Expr)>),
     Delete,
+}
+
+/// Which rows an insert's row can conflict with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// Rows with its primary key or the values of any unique index.
+    Any,
+    /// Rows with its primary key.
+    Key,
+    /// Rows with its values in this unique index.
+    Index(u32),
+}
+
+/// `ON CONFLICT`.
+#[derive(Debug)]
+struct Resolve {
+    target: Target,
+    /// The changes and when to make them, over the row that is there and
+    /// then the new one; none to do nothing.
+    update: Option<(Vec<(usize, Expr)>, Expr)>,
+    /// Which rows that are there the policies let it update.
+    allowed: Option<Expr>,
 }
 
 impl Plan {
@@ -103,50 +130,29 @@ impl Plan {
                 let names = out.columns.iter().map(|c| last(c).to_owned()).collect();
                 (out.steps, names, None)
             }
-            Statement::Insert(table, columns, q) => {
-                let t = catalog.table(table)?;
-                let mut to = Vec::new();
-                for c in columns {
-                    let i = t.column(c)?;
-                    if to.contains(&i) {
-                        return Err(QueryError::Ambiguous(c.clone()));
+            Statement::Returning(s, items) => {
+                let (steps, mut w) = p.change(s)?;
+                let t = catalog.table(&w.table)?;
+                let names = columns(t, &t.schema.table.name);
+                let scope = Scope::new(&names, None);
+                let (names, exprs): (Vec<String>, Vec<Expr>) = if items.is_empty() {
+                    let all = t.schema.columns.iter().enumerate();
+                    all.map(|(i, c)| (c.name.clone(), Expr::Cell(0, i))).unzip()
+                } else {
+                    let mut out = (Vec::new(), Vec::new());
+                    for (name, e) in items {
+                        out.0.push(name.clone());
+                        out.1.push(p.expr(e, &scope)?);
                     }
-                    to.push(i);
-                }
-                let out = p.query(q, None)?;
-                if out.columns.len() != to.len() {
-                    return Err(QueryError::Shape);
-                }
-                let w = p.write(t, Kind::Insert(to), Action::Insert)?;
-                (out.steps, Vec::new(), Some(w))
+                    out
+                };
+                w.returning = Some(exprs);
+                (steps, names, Some(w))
             }
-            Statement::Update(table, set, filter) => {
-                let t = catalog.table(table)?;
-                let out = p.matching(t, filter, Action::Update)?;
-                let scope = Scope::new(&out.columns, None);
-                let mut to: Vec<(usize, Expr)> = Vec::new();
-                for (c, e) in set {
-                    let i = t.column(c)?;
-                    if to.iter().any(|(j, _)| *j == i) {
-                        return Err(QueryError::Ambiguous(c.clone()));
-                    }
-                    to.push((i, p.expr(e, &scope)?));
-                }
-                let w = p.write(t, Kind::Update(to), Action::Update)?;
-                (out.steps, Vec::new(), Some(w))
+            s => {
+                let (steps, w) = p.change(s)?;
+                (steps, Vec::new(), Some(w))
             }
-            Statement::Delete(table, filter) => {
-                let t = catalog.table(table)?;
-                let out = p.matching(t, filter, Action::Delete)?;
-                let w = p.write(t, Kind::Delete, Action::Delete)?;
-                (out.steps, Vec::new(), Some(w))
-            }
-            Statement::CreateKeyspace(_)
-            | Statement::CreateTable(_)
-            | Statement::DropTable(_)
-            | Statement::CreatePartition(..)
-            | Statement::CreatePolicy(_)
-            | Statement::CreateIndex(_) => return Err(QueryError::Shape),
         };
         let mut scans = p.scans;
         for s in &mut scans {
@@ -163,6 +169,73 @@ impl Plan {
     /// The table it writes to.
     pub fn table(&self) -> Option<&Table> {
         self.write.as_ref().map(|w| &w.table)
+    }
+
+    /// Whether a write gives rows back.
+    pub fn returns(&self) -> bool {
+        self.write.as_ref().is_some_and(|w| w.returning.is_some())
+    }
+
+    /// What a write gives back of a row it changed.
+    pub fn returned(&self, change: &Change, loaded: &[Vec<Row>]) -> Result<Row, QueryError> {
+        let w = self.write.as_ref().ok_or(QueryError::Shape)?;
+        let exprs = w.returning.as_ref().ok_or(QueryError::Shape)?;
+        let row = change.new.as_ref().or(change.old.as_ref());
+        let row = row.ok_or(QueryError::Corrupt)?;
+        let env = Env {
+            row,
+            outer: None,
+            loaded,
+        };
+        exprs.iter().map(|e| eval(e, &env)).collect()
+    }
+
+    /// Which rows an insert's rows may conflict with, if it says what to do
+    /// then. Without, a conflict is an error.
+    pub fn conflict(&self) -> Option<Target> {
+        let w = self.write.as_ref()?;
+        w.conflict.as_ref().map(|c| c.target)
+    }
+
+    /// What to do with a row that is there, `old`, when an insert brings
+    /// `new`: nothing, or a change of `old`.
+    pub fn resolve(
+        &self,
+        old: &Row,
+        new: &Row,
+        loaded: &[Vec<Row>],
+    ) -> Result<Option<Change>, QueryError> {
+        let w = self.write.as_ref().ok_or(QueryError::Shape)?;
+        let c = w.conflict.as_ref().ok_or(QueryError::Shape)?;
+        let Some((set, when)) = &c.update else {
+            return Ok(None);
+        };
+        let both: Row = old.iter().chain(new).cloned().collect();
+        const fn env<'a>(row: &'a [Value], loaded: &'a [Vec<Row>]) -> Env<'a> {
+            Env {
+                row,
+                outer: None,
+                loaded,
+            }
+        }
+        if !holds(when, &env(&both, loaded))? {
+            return Ok(None);
+        }
+        if let Some(a) = &c.allowed
+            && !holds(a, &env(old, loaded))?
+        {
+            return Err(QueryError::Forbidden);
+        }
+        let mut row = old.clone();
+        for (i, e) in set {
+            *row.get_mut(*i).ok_or(QueryError::Corrupt)? = eval(e, &env(&both, loaded))?;
+        }
+        w.fit(&mut row)?;
+        w.check(&env(&row, loaded))?;
+        Ok(Some(Change {
+            old: Some(old.clone()),
+            new: Some(row),
+        }))
     }
 
     /// The resulting rows, or for a write the rows it is about. `loaded` has the
@@ -188,8 +261,11 @@ impl Plan {
                     old: Some(row),
                     new: None,
                 },
-                Kind::Insert(to) => {
+                Kind::Insert(to, defaults) => {
                     let mut new: Row = w.columns.iter().map(|_| Value::Null).collect();
+                    for (i, e) in defaults {
+                        *new.get_mut(*i).ok_or(QueryError::Corrupt)? = eval(e, &env(&[], loaded))?;
+                    }
                     for (i, v) in to.iter().zip(row) {
                         *new.get_mut(*i).ok_or(QueryError::Corrupt)? = v;
                     }
@@ -398,6 +474,125 @@ impl Planner<'_> {
         out
     }
 
+    /// Plans an insert, update or delete.
+    fn change(&mut self, s: &Statement) -> Result<(Vec<Step>, Write), QueryError> {
+        let catalog = self.catalog;
+        Ok(match s {
+            Statement::Insert(table, columns, q, conflict) => {
+                let t = catalog.table(table)?;
+                let out = self.query(q, None)?;
+                let mut to = Vec::new();
+                for c in columns {
+                    let i = t.column(c)?;
+                    if to.contains(&i) {
+                        return Err(QueryError::Ambiguous(c.clone()));
+                    }
+                    to.push(i);
+                }
+                // Without columns, rows with values fill them all in order.
+                if columns.is_empty() && !out.columns.is_empty() {
+                    to = (0..t.schema.columns.len()).collect();
+                }
+                if out.columns.len() != to.len() {
+                    return Err(QueryError::Shape);
+                }
+                let scope = Scope::new(&[], None);
+                let mut defaults = Vec::new();
+                for (i, c) in t.schema.columns.iter().enumerate() {
+                    if let (Some(e), false) = (&c.default, to.contains(&i)) {
+                        defaults.push((i, self.expr(e, &scope)?));
+                    }
+                }
+                let mut w = self.write(t, Kind::Insert(to, defaults), Action::Insert)?;
+                if let Some(c) = conflict {
+                    w.conflict = Some(self.on_conflict(t, c)?);
+                }
+                (out.steps, w)
+            }
+            Statement::Update(table, set, filter) => {
+                let t = catalog.table(table)?;
+                let out = self.matching(t, filter, Action::Update)?;
+                let scope = Scope::new(&out.columns, None);
+                let to = self.assign(t, set, &scope)?;
+                let w = self.write(t, Kind::Update(to), Action::Update)?;
+                (out.steps, w)
+            }
+            Statement::Delete(table, filter) => {
+                let t = catalog.table(table)?;
+                let out = self.matching(t, filter, Action::Delete)?;
+                let w = self.write(t, Kind::Delete, Action::Delete)?;
+                (out.steps, w)
+            }
+            _ => return Err(QueryError::Shape),
+        })
+    }
+
+    /// The columns of `SET` and their values.
+    fn assign(
+        &mut self,
+        t: &TableInfo,
+        set: &[kontor_ir::Named],
+        scope: &Scope<'_>,
+    ) -> Result<Vec<(usize, Expr)>, QueryError> {
+        let mut to: Vec<(usize, Expr)> = Vec::new();
+        for (c, e) in set {
+            let i = t.column(c)?;
+            if to.iter().any(|(j, _)| *j == i) {
+                return Err(QueryError::Ambiguous(c.clone()));
+            }
+            to.push((i, self.expr(e, scope)?));
+        }
+        Ok(to)
+    }
+
+    /// Plans `ON CONFLICT`.
+    fn on_conflict(
+        &mut self,
+        t: &TableInfo,
+        c: &kontor_ir::Conflict,
+    ) -> Result<Resolve, QueryError> {
+        let target = if c.target.is_empty() {
+            Target::Any
+        } else {
+            let at: Vec<usize> = c
+                .target
+                .iter()
+                .map(|n| t.column(n))
+                .collect::<Result<_, _>>()?;
+            let same = |a: &[usize]| a.len() == at.len() && a.iter().all(|i| at.contains(i));
+            if same(&t.key) {
+                Target::Key
+            } else {
+                let ix = t.indexes.iter().find(|ix| ix.unique && same(&ix.columns));
+                let ix = ix.ok_or_else(|| QueryError::Unknown(c.target.join(", ")))?;
+                Target::Index(ix.id)
+            }
+        };
+        let Some((set, when)) = &c.update else {
+            return Ok(Resolve {
+                target,
+                update: None,
+                allowed: None,
+            });
+        };
+        let name = &t.schema.table.name;
+        let mut names = columns(t, name);
+        names.extend(columns(t, "excluded"));
+        let scope = Scope::new(&names, None);
+        let set = self.assign(t, set, &scope)?;
+        let when = self.expr(when, &scope)?;
+        let own = columns(t, name);
+        let allowed = match t.allowed(Action::Update) {
+            Some(e) => Some(self.expr(&e, &Scope::new(&own, None))?),
+            None => None,
+        };
+        Ok(Resolve {
+            target,
+            update: Some((set, when)),
+            allowed,
+        })
+    }
+
     /// How to write rows of `t`.
     fn write(&mut self, t: &TableInfo, kind: Kind, action: Action) -> Result<Write, QueryError> {
         let names = columns(t, &t.schema.table.name);
@@ -418,6 +613,8 @@ impl Planner<'_> {
                 Some(e) => Some(self.expr(&e, &scope)?),
                 None => None,
             },
+            returning: None,
+            conflict: None,
         })
     }
 
@@ -529,7 +726,23 @@ impl Planner<'_> {
 
     fn first(&mut self, s: &IrStep, outer: Option<&Scope<'_>>) -> Result<Planned, QueryError> {
         match s {
-            IrStep::Scan(t, name) => self.scan(t, name),
+            IrStep::Scan(t, name) => match self.catalog.view(t) {
+                // A view is its query, which sees no outer query.
+                Some(v) => {
+                    let q = self.query(&v.query, None)?;
+                    let names: Vec<&str> = if v.columns.is_empty() {
+                        q.columns.iter().map(|c| last(c)).collect()
+                    } else {
+                        v.columns.iter().map(String::as_str).collect()
+                    };
+                    Ok(Planned {
+                        columns: names.iter().map(|c| format!("{name}.{c}")).collect(),
+                        steps: vec![Step::From(q.steps)],
+                        open: Vec::new(),
+                    })
+                }
+                None => self.scan(t, name),
+            },
             IrStep::Values(names, rows) => {
                 if rows.iter().any(|r| r.len() != names.len()) {
                     return Err(QueryError::Shape);

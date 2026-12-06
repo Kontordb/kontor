@@ -7,6 +7,13 @@ Decision IDs (`D-n`) refer to the specification,
 
 ### Added
 
+- Constraints and schema changes: `DEFAULT`, `UNIQUE` and `REFERENCES`
+  (foreign keys with `NO ACTION`, `CASCADE` and `SET NULL`), `CREATE UNIQUE
+  INDEX`, `ON CONFLICT ... DO NOTHING | DO UPDATE`, `RETURNING`, `INSERT`
+  without a column list and `DEFAULT VALUES`, `CREATE VIEW`, `ALTER TABLE`
+  (adding, dropping and renaming columns, renaming tables, defaults and
+  `DROP NOT NULL`), `DROP VIEW`, `DROP INDEX`, `DROP POLICY`, `DROP
+  KEYSPACE`, and `IF [NOT] EXISTS`.
 - Scalar functions of text, numbers, dates and times, arrays and bytes:
   `substring`, `position`, `trim`, `replace`, `left`, `right`, `lpad`,
   `split_part`, `concat`, `round`, `trunc`, `ceil`, `floor`, `power`, `sqrt`,
@@ -58,6 +65,10 @@ Decision IDs (`D-n`) refer to the specification,
 
 ### Changed
 
+- Index names are unique in their keyspace, not only in their table, so
+  that `DROP INDEX keyspace.name` names one.
+- `RETURNING`, `DEFAULT`, `REFERENCES`, `UNIQUE`, `FOREIGN` and `CONSTRAINT`
+  are reserved words.
 - In a `LIKE` pattern a backslash makes the next character plain, as in
   PostgreSQL, so `'\%'` matches a percent sign.
 - The workflows use actions that run on Node.js 24: `actions/checkout@v7`,

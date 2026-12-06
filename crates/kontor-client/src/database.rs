@@ -12,12 +12,12 @@ use core::fmt;
 
 use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::{CipherSuite, CryptoError, Label, hash};
-use kontor_ir::{Ir as _, Statement, Table, Value};
+use kontor_ir::{Ir as _, RefAction, Statement, Table, Value};
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Mode, Schema};
 use kontor_log::log::NodeApi;
-use kontor_query::{Catalog, Change, Place, Plan, QueryError, Row, Scan, TableInfo};
+use kontor_query::{Catalog, Change, Place, Plan, QueryError, Row, Scan, TableInfo, Target};
 use kontor_query::{index_entry, index_target, key, read_row, write_row};
 use kontor_types::{DomainId, KeyspaceId, PartitionId};
 
@@ -161,7 +161,12 @@ fn digest<S: CipherSuite>(made: &[Made]) -> S::Digest {
 }
 
 /// An index entry: where, its key, and whose it is.
-type Entry = (Option<Place>, Vec<u8>, Option<Vec<u8>>);
+/// An index entry: where, its key and value, its subject, and whether it
+/// must not be there already.
+type Entry = (Option<Place>, (Vec<u8>, Vec<u8>), Option<Vec<u8>>, bool);
+
+/// Foreign keys act on rows that act on others at most this deep.
+const CASCADE: u32 = 32;
 
 /// Index entries written in one transaction when an index is made.
 const FILL: usize = 256;
@@ -321,6 +326,13 @@ where
             return Err(DbError::Transaction);
         }
         self.refresh().await?;
+        if !self.catalog.needed(s) {
+            return Ok(());
+        }
+        let s = match s {
+            Statement::Quietly(s) => s,
+            s => s,
+        };
         let domain = match s {
             Statement::CreateKeyspace(_) | Statement::CreatePartition(.., None) => Some(self.home),
             Statement::CreatePartition(.., Some(d)) => Some(DomainId::from_bytes(*d)),
@@ -353,8 +365,18 @@ where
         self.made.clear();
         out?;
         self.refresh().await?;
-        if let Statement::CreateIndex(index) = s {
-            self.fill(admin, index).await?;
+        if let Statement::CreateIndex(index) = s
+            && let Err(e) = self.fill(admin, index).await
+        {
+            // Rows there have the same values: the index cannot be unique.
+            if e == DbError::Duplicate {
+                let name = Table {
+                    keyspace: index.table.keyspace.clone(),
+                    name: index.name.clone(),
+                };
+                Box::pin(self.define(admin, rebuilders, &Statement::DropIndex(name))).await?;
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -583,12 +605,300 @@ where
                 changed: 0,
             });
         };
+        let table = table.clone();
         let changes = plan.changes(&loaded)?;
-        self.write(table, &changes).await?;
+        let written = if plan.conflict().is_some() {
+            Box::pin(self.upsert(plan, &table, changes, &loaded)).await?
+        } else {
+            self.write(&table, &changes).await?;
+            changes
+        };
+        Box::pin(self.foreign(&table, &written, CASCADE)).await?;
+        let rows = if plan.returns() {
+            let rows = written.iter().map(|c| plan.returned(c, &loaded));
+            rows.collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
         Ok(Answer {
-            changed: changes.len(),
-            ..Answer::default()
+            columns: plan.columns.clone(),
+            rows,
+            changed: written.len(),
         })
+    }
+
+    /// The value at `key` in the transaction, which is in `place` from now.
+    async fn get_in(&mut self, place: Place, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+        let (c, txn) = self.enter(place)?;
+        let mut there = BTreeMap::new();
+        match c.txn_get(txn, key).await? {
+            Some(Stored::Bytes(v)) => {
+                there.insert(key.to_vec(), v);
+            }
+            Some(Stored::Counter(_)) => return Err(KvError::Corrupt.into()),
+            None => {}
+        }
+        overlay(txn, key, None, &mut there);
+        Ok(there.remove(key))
+    }
+
+    /// The row of `table` at `key`, in the transaction.
+    async fn row_at(
+        &mut self,
+        table: &Table,
+        place: Place,
+        key: &[u8],
+    ) -> Result<Option<Row>, DbError> {
+        let Some(v) = self.get_in(place, key).await? else {
+            return Ok(None);
+        };
+        Ok(Some(read_row(self.catalog.table(table)?, key, &v)?))
+    }
+
+    /// The row with `values` in the unique index `id` of `table`, or with
+    /// `None` that primary key.
+    async fn row_with(
+        &mut self,
+        table: &Table,
+        place: Place,
+        via: Option<u32>,
+        values: &[Value],
+    ) -> Result<Option<Row>, DbError> {
+        let t = self.catalog.table(table)?;
+        let Some(id) = via else {
+            let k = key(t, values);
+            return self.row_at(table, place, &k).await;
+        };
+        let ix = t
+            .indexes
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or(KvError::Corrupt)?;
+        let mut row = vec![Value::Null; t.schema.columns.len()];
+        for (i, v) in ix.columns.iter().zip(values) {
+            *row.get_mut(*i).ok_or(KvError::Corrupt)? = v.clone();
+        }
+        let (entry, _) = index_entry(t, ix, &row);
+        let Some(target) = self.get_in(place, &entry).await? else {
+            return Ok(None);
+        };
+        let t = self.catalog.table(table)?;
+        let ix = t
+            .indexes
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or(KvError::Corrupt)?;
+        let k = index_target(t, ix, &entry, &target)?;
+        self.row_at(table, place, &k).await
+    }
+
+    /// Writes an insert's rows one by one, as `ON CONFLICT` says.
+    async fn upsert(
+        &mut self,
+        plan: &Plan,
+        table: &Table,
+        changes: Vec<Change>,
+        loaded: &[Vec<Row>],
+    ) -> Result<Vec<Change>, DbError> {
+        let target = plan.conflict().ok_or(KvError::Corrupt)?;
+        // The rows this statement wrote, which it cannot change again.
+        let mut touched = BTreeSet::new();
+        let mut out = Vec::new();
+        for c in changes {
+            let new = c.new.clone().ok_or(KvError::Corrupt)?;
+            let t = self.catalog.table(table)?;
+            let place = t.place(&new).ok_or(DbError::NoPlace)?;
+            let mut there = None;
+            if matches!(target, Target::Any | Target::Key) {
+                let k = write_row(t, &new).0;
+                there = self.row_at(table, place, &k).await?;
+            }
+            let t = self.catalog.table(table)?;
+            let unique: Vec<(u32, Vec<usize>)> = t
+                .indexes
+                .iter()
+                .filter(|ix| ix.unique && (target == Target::Any || target == Target::Index(ix.id)))
+                .map(|ix| (ix.id, ix.columns.clone()))
+                .collect();
+            for (id, columns) in unique {
+                if there.is_some() {
+                    break;
+                }
+                let values: Vec<Value> = columns
+                    .iter()
+                    .filter_map(|i| new.get(*i))
+                    .cloned()
+                    .collect();
+                if values.contains(&Value::Null) {
+                    continue;
+                }
+                there = self.row_with(table, place, Some(id), &values).await?;
+            }
+            let Some(old) = there else {
+                self.write(table, core::slice::from_ref(&c)).await?;
+                touched.insert(write_row(self.catalog.table(table)?, &new).0);
+                out.push(c);
+                continue;
+            };
+            let resolved = plan.resolve(&old, &new, loaded)?;
+            let t = self.catalog.table(table)?;
+            if touched.contains(&write_row(t, &old).0) {
+                // DO NOTHING passes over it; DO UPDATE cannot change it again.
+                if resolved.is_some() {
+                    return Err(QueryError::Conflict.into());
+                }
+                continue;
+            }
+            if let Some(change) = resolved {
+                self.write(table, core::slice::from_ref(&change)).await?;
+                let t = self.catalog.table(table)?;
+                let after = change.new.as_ref().ok_or(KvError::Corrupt)?;
+                touched.insert(write_row(t, after).0);
+                out.push(change);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The rows of `table` in `place` whose `columns` have `values`, in the
+    /// transaction.
+    async fn referring(
+        &mut self,
+        table: &Table,
+        place: Place,
+        columns: &[usize],
+        values: &[Value],
+    ) -> Result<Vec<Row>, DbError> {
+        let t = self.catalog.table(table)?;
+        let lo = key(t, []);
+        let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
+        let (c, txn) = self.enter(place)?;
+        let found = c.txn_scan(txn, &lo, Some(&hi)).await?;
+        let mut rows = BTreeMap::new();
+        for (k, v) in found {
+            let Stored::Bytes(v) = v else {
+                return Err(KvError::Corrupt.into());
+            };
+            rows.insert(k, v);
+        }
+        overlay(txn, &lo, Some(&hi), &mut rows);
+        let t = self.catalog.table(table)?;
+        let mut out = Vec::new();
+        for (k, v) in &rows {
+            let row = read_row(t, k, v)?;
+            let cells = columns.iter().filter_map(|i| row.get(*i));
+            if cells.eq(values.iter()) {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Checks foreign keys after `changes` to `table`, and does what they say
+    /// to the rows that refer to changed rows.
+    async fn foreign(
+        &mut self,
+        table: &Table,
+        changes: &[Change],
+        depth: u32,
+    ) -> Result<(), DbError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let depth = depth.checked_sub(1).ok_or(QueryError::Depth)?;
+        let pick = |row: &Row, at: &[usize]| -> Option<Vec<Value>> {
+            let v: Vec<Value> = at.iter().filter_map(|i| row.get(*i)).cloned().collect();
+            (v.len() == at.len() && !v.contains(&Value::Null)).then_some(v)
+        };
+        // As a child: each new value refers to a row.
+        let refs = self.catalog.table(table)?.references.clone();
+        for r in &refs {
+            for c in changes {
+                let Some(new) = &c.new else { continue };
+                let Some(values) = pick(new, &r.columns) else {
+                    continue;
+                };
+                if c.old.as_ref().and_then(|o| pick(o, &r.columns)).as_ref() == Some(&values) {
+                    continue;
+                }
+                let place = self
+                    .catalog
+                    .table(table)?
+                    .place(new)
+                    .ok_or(DbError::NoPlace)?;
+                if self
+                    .row_with(&r.table, place, r.via, &values)
+                    .await?
+                    .is_none()
+                {
+                    return Err(QueryError::Foreign(table.name.clone()).into());
+                }
+            }
+        }
+        // As a parent: rows that referred to an old value.
+        let children: Vec<(Table, kontor_query::RefInfo)> = self
+            .catalog
+            .tables()
+            .flat_map(|t| {
+                let refs = t.references.iter().filter(|r| r.table == *table);
+                refs.map(|r| (t.schema.table.clone(), r.clone()))
+            })
+            .collect();
+        for (child, r) in children {
+            for c in changes {
+                let Some(old) = &c.old else { continue };
+                let Some(values) = pick(old, &r.to) else {
+                    continue;
+                };
+                let now = c.new.as_ref().and_then(|n| pick(n, &r.to));
+                if now.as_ref() == Some(&values) {
+                    continue;
+                }
+                let place = self
+                    .catalog
+                    .table(table)?
+                    .place(old)
+                    .ok_or(DbError::NoPlace)?;
+                let rows = self.referring(&child, place, &r.columns, &values).await?;
+                if rows.is_empty() {
+                    continue;
+                }
+                let action = if c.new.is_some() {
+                    r.on_update
+                } else {
+                    r.on_delete
+                };
+                let set = match (action, &now) {
+                    (RefAction::NoAction, _) => {
+                        return Err(QueryError::Foreign(child.name.clone()).into());
+                    }
+                    (RefAction::Cascade, None) if c.new.is_none() => None,
+                    (RefAction::Cascade, Some(now)) => Some(now.clone()),
+                    // A key that became null: the rows refer to nothing.
+                    (RefAction::Cascade | RefAction::SetNull, _) => {
+                        Some(vec![Value::Null; r.columns.len()])
+                    }
+                };
+                let follow: Vec<Change> = rows
+                    .into_iter()
+                    .map(|row| Change {
+                        new: set.as_ref().map(|set| {
+                            let mut new = row.clone();
+                            for (i, v) in r.columns.iter().zip(set) {
+                                if let Some(cell) = new.get_mut(*i) {
+                                    *cell = v.clone();
+                                }
+                            }
+                            new
+                        }),
+                        old: Some(row),
+                    })
+                    .collect();
+                self.write(&child, &follow).await?;
+                Box::pin(self.foreign(&child, &follow, depth)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// The transaction, which is in `place` from now on.
@@ -681,24 +991,29 @@ where
         reads: bool,
     ) -> Result<Vec<Row>, DbError> {
         let hi = s.hi.as_deref().ok_or(KvError::Corrupt)?;
-        let entries: Vec<Vec<u8>> = if reads {
+        let bytes = |v: Stored| match v {
+            Stored::Bytes(v) => Ok(v),
+            Stored::Counter(_) => Err(KvError::Corrupt),
+        };
+        let entries: BTreeMap<Vec<u8>, Vec<u8>> = if reads {
             let c = self.client(p.domain)?;
             let found = c.scan(p.partition, &s.lo, Some(hi), None).await?;
-            found.into_iter().map(|(k, _)| k).collect()
+            let found = found.into_iter().map(|(k, v)| Ok((k, bytes(v)?)));
+            found.collect::<Result<_, KvError>>()?
         } else {
             let (c, txn) = self.enter(p)?;
             let found = c.txn_scan(txn, &s.lo, Some(hi)).await?;
-            let mut rows: BTreeMap<Vec<u8>, Vec<u8>> =
-                found.into_iter().map(|(k, _)| (k, Vec::new())).collect();
+            let found = found.into_iter().map(|(k, v)| Ok((k, bytes(v)?)));
+            let mut rows = found.collect::<Result<BTreeMap<_, _>, KvError>>()?;
             overlay(txn, &s.lo, Some(hi), &mut rows);
-            rows.into_keys().collect()
+            rows
         };
         let mut keys = BTreeSet::new();
         {
             let t = self.catalog.table(&s.table)?;
             let index = t.indexes.get(ix).ok_or(KvError::Corrupt)?;
-            for e in &entries {
-                keys.insert(index_target(t, index, e)?);
+            for (e, v) in &entries {
+                keys.insert(index_target(t, index, e, v)?);
             }
         }
         let mut out = Vec::new();
@@ -748,6 +1063,7 @@ where
             let t = self.catalog.table(&index.table)?;
             let rows = c.scan(p.partition, &lo, Some(&hi), None).await?;
             let mut ops = Vec::new();
+            let mut seen = BTreeSet::new();
             for (k, v) in rows {
                 let Stored::Bytes(v) = v else {
                     return Err(KvError::Corrupt.into());
@@ -762,9 +1078,14 @@ where
                         subject: Some(sealed.clone()),
                     });
                 }
+                let (key, value) = index_entry(t, ix, &row);
+                // Only a unique index's entries without nulls collide.
+                if !seen.insert(key.clone()) {
+                    return Err(DbError::Duplicate);
+                }
                 ops.push(Op::Put {
-                    key: index_entry(t, ix, &row),
-                    value: Vec::new(),
+                    key,
+                    value,
                     subject: sealed,
                 });
             }
@@ -829,14 +1150,18 @@ where
             let entries = |row: &Option<Row>| -> Vec<Entry> {
                 let Some(row) = row else { return Vec::new() };
                 let ix = t.indexes.iter();
-                ix.map(|ix| (t.place(row), index_entry(t, ix, row), subject(row)))
-                    .collect()
+                ix.map(|ix| {
+                    let (key, value) = index_entry(t, ix, row);
+                    let collides = !value.is_empty();
+                    (t.place(row), (key, value), subject(row), collides)
+                })
+                .collect()
             };
             let (old, new) = (entries(&c.old), entries(&c.new));
-            for (place, key, subject) in &old {
+            for (place, (key, value), subject, _) in &old {
                 if !new
                     .iter()
-                    .any(|(p, k, s)| p == place && k == key && s == subject)
+                    .any(|(p, (k, v), s, _)| p == place && k == key && v == value && s == subject)
                 {
                     let op = Op::Delete {
                         key: key.clone(),
@@ -845,17 +1170,16 @@ where
                     deletes.push((*place, op));
                 }
             }
-            for (place, key, subject) in new {
-                if !old
-                    .iter()
-                    .any(|(p, k, s)| *p == place && *k == key && *s == subject)
-                {
+            for (place, (key, value), subject, collides) in new {
+                if !old.iter().any(|(p, (k, v), s, _)| {
+                    *p == place && *k == key && *v == value && *s == subject
+                }) {
                     let op = Op::Put {
                         key: key.clone(),
-                        value: Vec::new(),
+                        value,
                         subject,
                     };
-                    puts.push((place, key, true, op));
+                    puts.push((place, key, !collides, op));
                 }
             }
         }

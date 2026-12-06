@@ -21,8 +21,8 @@ mod func;
 mod plan;
 mod row;
 
-pub use catalog::{Catalog, IndexInfo, Place, TableInfo};
-pub use plan::{Change, Plan, Scan};
+pub use catalog::{Catalog, IndexInfo, Place, RefInfo, TableInfo};
+pub use plan::{Change, Plan, Scan, Target};
 pub use row::{index_entry, index_target, key, read_row, write_row};
 
 /// A row's values.
@@ -58,6 +58,16 @@ pub enum QueryError {
     Corrupt,
     /// Text is not in the form a type needs.
     Format,
+    /// Something else needs this: a view, a foreign key or an index.
+    InUse(String),
+    /// A constraint would span partitions, which no transaction can check.
+    Partitioned(String),
+    /// A foreign key has no row to refer to, or a row that is referred to
+    /// would go: the constraint's table.
+    Foreign(String),
+    /// A conflict that `ON CONFLICT` cannot resolve: it would change a row
+    /// twice, or another constraint conflicts.
+    Conflict,
 }
 
 impl fmt::Display for QueryError {

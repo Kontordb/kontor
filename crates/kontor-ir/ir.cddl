@@ -2,8 +2,13 @@
 ; The encoding is core deterministic CBOR (RFC 8949 §4.2.1). Other forms are
 ; refused.
 
-statement = query / insert / update / delete / create-keyspace / create-table
-          / drop-table / create-partition / create-policy
+statement = query / insert / update / delete / returning / schema-statement
+          / [h<"quietly">, quiet-statement]   ; IF [NOT] EXISTS
+schema-statement = create-keyspace / create-table / create-partition
+          / create-policy / create-index / create-view / alter-table
+          / drop-table / drop-view / drop-keyspace / drop-index / drop-policy
+quiet-statement = create-keyspace / create-table / create-index / create-view
+          / drop-table / drop-view / drop-keyspace / drop-index / drop-policy
 
 name  = #6.39(tstr)                 ; an identifier
 table = name                        ; "keyspace.name"
@@ -21,16 +26,35 @@ int32 = -2147483648..2147483647
 int64 = -9223372036854775808..9223372036854775807
 count = 0..9223372036854775807
 
-insert           = [h<"insert">, table, [* name], query]
+; No columns and a query with columns: all of them, in order.
+insert           = [h<"insert">, table, [* name], query, ? on-conflict]
+on-conflict      = [h<"on-conflict">, [* name],
+                    h<"nothing"> / [h<"update">, [* named], expr]]
 update           = [h<"update">, table, [* named], expr]
 delete           = [h<"delete">, table, expr]
+returning        = [h<"returning">, insert / update / delete, [* named]] ; none: *
 create-keyspace  = [h<"create-keyspace">, name]
 drop-table       = [h<"drop-table">, table]
+drop-view        = [h<"drop-view">, table]
+drop-keyspace    = [h<"drop-keyspace">, name]
+drop-index       = [h<"drop-index">, table]          ; "keyspace.index"
+drop-policy      = [h<"drop-policy">, name, table]
 create-partition = [h<"create-partition">, table, [* value], ? bstr .size 16]
 create-table     = [h<"create-table">, table, [* column],
                     [h<"key">, * name], [h<"check">, * expr],
-                    [h<"sealed">, * name], [h<"subject">, ? name]]
-column           = [name, type, ? h<"nullable">]
+                    [h<"sealed">, * name], [h<"subject">, ? (name, ? name)],
+                    ? [h<"retention">, 1..4294967295],
+                    * [h<"unique">, + name], * reference]
+column           = [name, type, ? h<"nullable">, ? [h<"default">, expr]]
+reference        = [h<"references">, [+ name], table, [* name],
+                    ref-action, ref-action]          ; on delete, on update
+ref-action       = h<"no-action"> / h<"cascade"> / h<"set-null">
+create-index     = [h<"create-index">, name, table, [+ name], ? h<"unique">]
+create-view      = [h<"create-view">, table, [* name], query]
+alter-table      = [h<"alter-table">, table, alter]
+alter            = [h<"add-column">, column] / [h<"drop-column">, name]
+                 / [h<"rename-column">, name, name] / [h<"rename-to">, name]
+                 / [h<"set-default">, name, ? expr] / [h<"drop-not-null">, name]
 type             = h<"bool"> / h<"smallint"> / h<"int"> / h<"decimal"> / h<"float">
                  / h<"text"> / h<"bytes"> / h<"uuid"> / h<"date"> / h<"time">
                  / h<"timestamp"> / h<"timestamptz"> / h<"interval">

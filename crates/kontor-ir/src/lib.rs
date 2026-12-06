@@ -959,6 +959,78 @@ pub struct Column {
     pub ty: Type,
     /// Whether it can be null.
     pub nullable: bool,
+    /// Its value when an insert gives none: an expression without columns.
+    pub default: Option<Expr>,
+}
+
+named! {
+    /// What a foreign key does to the rows that refer to a row that is
+    /// deleted, or whose key changes.
+    RefAction {
+        /// Refuses the change, as `RESTRICT` does too.
+        NoAction = "no-action",
+        /// Deletes them, or changes their key with it.
+        Cascade = "cascade",
+        /// Sets their referring columns to null.
+        SetNull = "set-null",
+    }
+}
+
+/// A foreign key: columns whose values must be a row's key in another table,
+/// unless one of them is null.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Reference {
+    /// The columns that refer.
+    pub columns: Vec<String>,
+    /// The table they refer to.
+    pub table: Table,
+    /// Its columns: its primary key, or the columns of a unique constraint.
+    /// Empty for its primary key.
+    pub to: Vec<String>,
+    /// What deleting a row that is referred to does.
+    pub on_delete: RefAction,
+    /// What changing such a row's key does.
+    pub on_update: RefAction,
+}
+
+/// What an insert does with a row whose key, or unique columns, another row
+/// has already.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Conflict {
+    /// The columns of the primary key or a unique constraint that conflict;
+    /// empty for any of them.
+    pub target: Vec<String>,
+    /// Changes to the row that is there, where the condition holds; `None`
+    /// to do nothing. The new row is the table `excluded`.
+    pub update: Option<(Vec<Named>, Expr)>,
+}
+
+/// A view: a query with a table's name.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct View {
+    /// Its name.
+    pub table: Table,
+    /// Names for its columns, or none to use the query's.
+    pub columns: Vec<String>,
+    /// The query.
+    pub query: Query,
+}
+
+/// A change to a table.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Alter {
+    /// Adds a column. Rows there are get its default.
+    AddColumn(Column),
+    /// Removes a column that nothing else needs.
+    DropColumn(String),
+    /// Renames a column.
+    RenameColumn(String, String),
+    /// Renames the table, within its keyspace.
+    RenameTo(String),
+    /// Sets or removes a column's default.
+    SetDefault(String, Option<Expr>),
+    /// Lets a column be null.
+    DropNotNull(String),
 }
 
 /// A new table.
@@ -981,6 +1053,10 @@ pub struct Schema {
     pub subject_kind: Option<String>,
     /// Days that its history is kept, if not forever (D-82).
     pub retention: Option<u32>,
+    /// Lists of columns whose values no two rows share, but for nulls.
+    pub unique: Vec<Vec<String>>,
+    /// Foreign keys.
+    pub references: Vec<Reference>,
 }
 
 /// A rule about rows that keys do not enforce (D-79).
@@ -1007,6 +1083,8 @@ pub struct Index {
     pub table: Table,
     /// The columns, in the order the index sorts by.
     pub columns: Vec<String>,
+    /// Whether no two rows have the same values there, but for nulls.
+    pub unique: bool,
 }
 
 /// Something to run.
@@ -1014,8 +1092,10 @@ pub struct Index {
 pub enum Statement {
     /// Reads rows.
     Select(Query),
-    /// Adds rows: the columns, and a query for their values.
-    Insert(Table, Vec<String>, Query),
+    /// Adds rows: the columns, and a query for their values. No columns and
+    /// rows with values are all columns in order; rows without values are
+    /// rows of defaults.
+    Insert(Table, Vec<String>, Query, Option<Conflict>),
     /// Changes columns of the rows for which the last part is true.
     Update(Table, Vec<Named>, Expr),
     /// Removes the rows for which this is true.
@@ -1033,6 +1113,24 @@ pub enum Statement {
     CreatePolicy(Policy),
     /// Creates an index.
     CreateIndex(Index),
+    /// A change of rows, and what it gives back of each row it changed:
+    /// the row after, or for a delete before.
+    Returning(Box<Statement>, Vec<Named>),
+    /// Creates a view.
+    CreateView(View),
+    /// Removes a view.
+    DropView(Table),
+    /// Removes an empty keyspace.
+    DropKeyspace(String),
+    /// Removes an index: its keyspace and name.
+    DropIndex(Table),
+    /// Removes a policy from a table.
+    DropPolicy(String, Table),
+    /// Changes a table.
+    AlterTable(Table, Alter),
+    /// A schema statement that does nothing if what it would create is
+    /// there, or what it would remove is not: `IF [NOT] EXISTS`.
+    Quietly(Box<Statement>),
 }
 
 impl Statement {
@@ -1443,19 +1541,123 @@ impl Ir for Step {
 impl Ir for Column {
     fn node(&self) -> Node {
         let null = self.nullable.then(|| Node::name("nullable"));
-        list([self.name.node(), self.ty.node()].into_iter().chain(null))
+        let default = self.default.as_ref().map(|e| call("default", [e.node()]));
+        list(
+            [self.name.node(), self.ty.node()]
+                .into_iter()
+                .chain(null)
+                .chain(default),
+        )
     }
 
     fn read(n: &Node) -> Result<Self, IrError> {
-        let (name, ty, nullable) = match items(n)? {
-            [name, ty] => (name, ty, false),
-            [name, ty, Node::Name(s)] if s == "nullable" => (name, ty, true),
+        let [name, ty, rest @ ..] = items(n)? else {
+            return Err(IrError::Shape);
+        };
+        let (nullable, rest) = match rest {
+            [Node::Name(s), rest @ ..] if s == "nullable" => (true, rest),
+            rest => (false, rest),
+        };
+        let default = match rest {
+            [] => None,
+            [d] => match head(d)? {
+                ("default", [e]) => Some(Expr::read(e)?),
+                _ => return Err(IrError::Shape),
+            },
             _ => return Err(IrError::Shape),
         };
         Ok(Self {
             name: String::read(name)?,
             ty: Type::read(ty)?,
             nullable,
+            default,
+        })
+    }
+}
+
+impl Ir for Reference {
+    fn node(&self) -> Node {
+        call(
+            "references",
+            [
+                list(nodes(&self.columns)),
+                self.table.node(),
+                list(nodes(&self.to)),
+                Node::name(self.on_delete.name()),
+                Node::name(self.on_update.name()),
+            ],
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("references", [columns, table, to, on_delete, on_update]) = head(n)? else {
+            return Err(IrError::Shape);
+        };
+        Ok(Self {
+            columns: all(items(columns)?)?,
+            table: Table::read(table)?,
+            to: all(items(to)?)?,
+            on_delete: one_of(on_delete, RefAction::named)?,
+            on_update: one_of(on_update, RefAction::named)?,
+        })
+    }
+}
+
+impl Ir for Conflict {
+    fn node(&self) -> Node {
+        let target = list(nodes(&self.target));
+        match &self.update {
+            None => call("on-conflict", [target, Node::name("nothing")]),
+            Some((set, filter)) => call(
+                "on-conflict",
+                [target, call("update", [list(nodes(set)), filter.node()])],
+            ),
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("on-conflict", [target, action]) = head(n)? else {
+            return Err(IrError::Shape);
+        };
+        let update = match action {
+            Node::Name(s) if s == "nothing" => None,
+            _ => match head(action)? {
+                ("update", [set, filter]) => Some((all(items(set)?)?, Expr::read(filter)?)),
+                _ => return Err(IrError::Shape),
+            },
+        };
+        Ok(Self {
+            target: all(items(target)?)?,
+            update,
+        })
+    }
+}
+
+impl Ir for Alter {
+    fn node(&self) -> Node {
+        match self {
+            Self::AddColumn(c) => call("add-column", [c.node()]),
+            Self::DropColumn(c) => call("drop-column", [c.node()]),
+            Self::RenameColumn(a, b) => call("rename-column", [a.node(), b.node()]),
+            Self::RenameTo(t) => call("rename-to", [t.node()]),
+            Self::SetDefault(c, e) => call(
+                "set-default",
+                [c.node()].into_iter().chain(e.as_ref().map(Ir::node)),
+            ),
+            Self::DropNotNull(c) => call("drop-not-null", [c.node()]),
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        Ok(match head(n)? {
+            ("add-column", [c]) => Self::AddColumn(Column::read(c)?),
+            ("drop-column", [c]) => Self::DropColumn(String::read(c)?),
+            ("rename-column", [a, b]) => Self::RenameColumn(String::read(a)?, String::read(b)?),
+            ("rename-to", [t]) => Self::RenameTo(String::read(t)?),
+            ("set-default", [c]) => Self::SetDefault(String::read(c)?, None),
+            ("set-default", [c, e]) => Self::SetDefault(String::read(c)?, Some(Expr::read(e)?)),
+            ("drop-not-null", [c]) => Self::DropNotNull(String::read(c)?),
+            _ => return Err(IrError::Shape),
         })
     }
 }
@@ -1475,7 +1677,16 @@ impl Ir for Schema {
             ),
         ];
         let retention = retention.map(|n| call("retention", [n]));
-        call("create-table", parts.into_iter().chain(retention))
+        let unique = self.unique.iter().map(|u| call("unique", nodes(u)));
+        let references = self.references.iter().map(Ir::node);
+        call(
+            "create-table",
+            parts
+                .into_iter()
+                .chain(retention)
+                .chain(unique)
+                .chain(references),
+        )
     }
 
     fn read(n: &Node) -> Result<Self, IrError> {
@@ -1487,7 +1698,7 @@ impl Ir for Schema {
             (h, args) if h == name => Ok(args),
             _ => Err(IrError::Shape),
         };
-        Ok(Self {
+        let out = Self {
             table: Table::read(table)?,
             columns: all(items(columns)?)?,
             key: all(part("key", key)?)?,
@@ -1502,17 +1713,29 @@ impl Ir for Schema {
                 [_, k] => Some(String::read(k)?),
                 _ => return Err(IrError::Shape),
             },
-            retention: match rest {
-                [] => None,
-                [n] => match part("retention", n)? {
-                    [Node::Int(n)] if *n > 0 => {
-                        Some(u32::try_from(*n).map_err(|_| IrError::Shape)?)
-                    }
-                    _ => return Err(IrError::Shape),
-                },
-                _ => return Err(IrError::Shape),
+            retention: match rest.first().map(head).transpose()? {
+                Some(("retention", [Node::Int(n)])) if *n > 0 => {
+                    Some(u32::try_from(*n).map_err(|_| IrError::Shape)?)
+                }
+                Some(("retention", _)) => return Err(IrError::Shape),
+                _ => None,
             },
-        })
+            unique: rest
+                .iter()
+                .filter(|n| matches!(head(n), Ok(("unique", _))))
+                .map(|n| all(part("unique", n)?))
+                .collect::<Result<_, _>>()?,
+            references: rest
+                .iter()
+                .filter(|n| matches!(head(n), Ok(("references", _))))
+                .map(Reference::read)
+                .collect::<Result<_, _>>()?,
+        };
+        // The optional parts are in their order, and there are no others.
+        if out.node() != *n {
+            return Err(IrError::Shape);
+        }
+        Ok(out)
     }
 }
 
@@ -1546,8 +1769,10 @@ impl Ir for Statement {
     fn node(&self) -> Node {
         match self {
             Self::Select(q) => q.node(),
-            Self::Insert(t, columns, rows) => {
-                call("insert", [t.node(), list(nodes(columns)), rows.node()])
+            Self::Insert(t, columns, rows, conflict) => {
+                let conflict = conflict.as_ref().map(Conflict::node);
+                let parts = [t.node(), list(nodes(columns)), rows.node()];
+                call("insert", parts.into_iter().chain(conflict))
             }
             Self::Update(t, set, filter) => {
                 call("update", [t.node(), list(nodes(set)), filter.node()])
@@ -1562,19 +1787,38 @@ impl Ir for Statement {
                 call("create-partition", parts.into_iter().chain(domain))
             }
             Self::CreatePolicy(p) => p.node(),
-            Self::CreateIndex(i) => call(
-                "create-index",
-                [i.name.node(), i.table.node(), list(nodes(&i.columns))],
+            Self::CreateIndex(i) => {
+                let unique = i.unique.then(|| Node::name("unique"));
+                let parts = [i.name.node(), i.table.node(), list(nodes(&i.columns))];
+                call("create-index", parts.into_iter().chain(unique))
+            }
+            Self::Returning(s, items) => call("returning", [s.node(), list(nodes(items))]),
+            Self::CreateView(v) => call(
+                "create-view",
+                [v.table.node(), list(nodes(&v.columns)), v.query.node()],
             ),
+            Self::DropView(t) => call("drop-view", [t.node()]),
+            Self::DropKeyspace(name) => call("drop-keyspace", [name.node()]),
+            Self::DropIndex(t) => call("drop-index", [t.node()]),
+            Self::DropPolicy(name, t) => call("drop-policy", [name.node(), t.node()]),
+            Self::AlterTable(t, a) => call("alter-table", [t.node(), a.node()]),
+            Self::Quietly(s) => call("quietly", [s.node()]),
         }
     }
 
     fn read(n: &Node) -> Result<Self, IrError> {
         Ok(match head(n)? {
             ("select", _) => Self::Select(Query::read(n)?),
-            ("insert", [t, columns, rows]) => {
-                Self::Insert(Table::read(t)?, all(items(columns)?)?, Query::read(rows)?)
-            }
+            ("insert", [t, columns, rows, conflict @ ..]) => Self::Insert(
+                Table::read(t)?,
+                all(items(columns)?)?,
+                Query::read(rows)?,
+                match conflict {
+                    [] => None,
+                    [c] => Some(Conflict::read(c)?),
+                    _ => return Err(IrError::Shape),
+                },
+            ),
             ("update", [t, set, filter]) => {
                 Self::Update(Table::read(t)?, all(items(set)?)?, Expr::read(filter)?)
             }
@@ -1590,11 +1834,52 @@ impl Ir for Statement {
                 Self::CreatePartition(Table::read(t)?, all(items(values)?)?, Some(domain))
             }
             ("create-policy", _) => Self::CreatePolicy(Policy::read(n)?),
-            ("create-index", [name, t, columns]) => Self::CreateIndex(Index {
+            ("create-index", [name, t, columns, unique @ ..]) => Self::CreateIndex(Index {
                 name: String::read(name)?,
                 table: Table::read(t)?,
                 columns: all(items(columns)?)?,
+                unique: match unique {
+                    [] => false,
+                    [Node::Name(u)] if u == "unique" => true,
+                    _ => return Err(IrError::Shape),
+                },
             }),
+            ("returning", [s, list]) => {
+                let s = Self::read(s)?;
+                if !matches!(s, Self::Insert(..) | Self::Update(..) | Self::Delete(..)) {
+                    return Err(IrError::Shape);
+                }
+                Self::Returning(Box::new(s), all(items(list)?)?)
+            }
+            ("create-view", [t, columns, q]) => Self::CreateView(View {
+                table: Table::read(t)?,
+                columns: all(items(columns)?)?,
+                query: Query::read(q)?,
+            }),
+            ("drop-view", [t]) => Self::DropView(Table::read(t)?),
+            ("drop-keyspace", [name]) => Self::DropKeyspace(String::read(name)?),
+            ("drop-index", [t]) => Self::DropIndex(Table::read(t)?),
+            ("drop-policy", [name, t]) => Self::DropPolicy(String::read(name)?, Table::read(t)?),
+            ("alter-table", [t, a]) => Self::AlterTable(Table::read(t)?, Alter::read(a)?),
+            ("quietly", [s]) => {
+                let s = Self::read(s)?;
+                let fits = matches!(
+                    s,
+                    Self::CreateKeyspace(_)
+                        | Self::CreateTable(_)
+                        | Self::CreateIndex(_)
+                        | Self::CreateView(_)
+                        | Self::DropTable(_)
+                        | Self::DropView(_)
+                        | Self::DropKeyspace(_)
+                        | Self::DropIndex(_)
+                        | Self::DropPolicy(..)
+                );
+                if !fits {
+                    return Err(IrError::Shape);
+                }
+                Self::Quietly(Box::new(s))
+            }
             _ => return Err(IrError::Shape),
         })
     }

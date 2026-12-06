@@ -529,3 +529,249 @@ fn indexes_find_rows() {
         assert!(all.len() < 2 * 26 + 10);
     });
 }
+
+#[test]
+fn defaults_returning_and_conflicts() {
+    run(11, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define(
+            "CREATE TABLE s.t (id INT PRIMARY KEY, code TEXT UNIQUE, n INT NOT NULL DEFAULT 7, \
+             note TEXT DEFAULT 'none')",
+        )
+        .await
+        .unwrap();
+        let r = db
+            .run("INSERT INTO s.t (id, code) VALUES (1, 'a'), (2, 'b') RETURNING id, n * 2 AS twice, note")
+            .await
+            .unwrap();
+        assert_eq!(r.columns, ["id", "twice", "note"]);
+        assert_eq!(
+            r.rows,
+            [
+                [Int(1), Int(14), Text("none".into())],
+                [Int(2), Int(14), Text("none".into())]
+            ]
+        );
+        // All columns in order, and a row of defaults.
+        db.run("INSERT INTO s.t VALUES (3, NULL, 1, 'x')")
+            .await
+            .unwrap();
+        let r = db.run("INSERT INTO s.t DEFAULT VALUES").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Null("id".into()))));
+        // Unique values, but for nulls.
+        let r = db.run("INSERT INTO s.t (id, code) VALUES (4, 'a')").await;
+        assert_eq!(r, Err(DbError::Duplicate));
+        db.run("INSERT INTO s.t (id) VALUES (4), (5)")
+            .await
+            .unwrap();
+        let r = db.run("UPDATE s.t SET code = 'b' WHERE id = 1").await;
+        assert_eq!(r, Err(DbError::Duplicate));
+        // Values can swap within one statement.
+        db.run("UPDATE s.t SET code = CASE code WHEN 'a' THEN 'b' ELSE 'a' END WHERE id < 3")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.rows("SELECT code FROM s.t WHERE id < 3").await,
+            [[Text("b".into())], [Text("a".into())]]
+        );
+        // ON CONFLICT, on the key or on a unique column.
+        let r = db
+            .run(
+                "INSERT INTO s.t (id, code, n) VALUES (1, 'z', 100), (6, 'f', 6) \
+                 ON CONFLICT (id) DO UPDATE SET n = t.n + excluded.n RETURNING id, n",
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.rows, [[Int(1), Int(107)], [Int(6), Int(6)]]);
+        assert_eq!(r.changed, 2);
+        let r = db
+            .run("INSERT INTO s.t (id, code) VALUES (7, 'f'), (8, 'g') ON CONFLICT DO NOTHING RETURNING id")
+            .await
+            .unwrap();
+        assert_eq!(r.rows, [[Int(8)]]);
+        let r = db
+            .run("INSERT INTO s.t (id, code) VALUES (9, 'g') ON CONFLICT (code) DO UPDATE SET note = 'again' WHERE t.n > 100")
+            .await
+            .unwrap();
+        assert_eq!(r.changed, 0);
+        // A statement cannot change a row twice.
+        let r = db
+            .run("INSERT INTO s.t (id) VALUES (10), (10) ON CONFLICT (id) DO UPDATE SET n = 1")
+            .await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Conflict)));
+        assert_eq!(db.rows("SELECT id FROM s.t WHERE id = 10").await.len(), 0);
+        let r = db
+            .run("DELETE FROM s.t WHERE id > 5 RETURNING *")
+            .await
+            .unwrap();
+        assert_eq!(r.columns, ["id", "code", "n", "note"]);
+        assert_eq!(r.rows.len(), 2);
+        // A unique index over rows there are: refused when they collide.
+        db.run("INSERT INTO s.t (id, code, n) VALUES (20, 'p', 1), (21, 'q', 1)")
+            .await
+            .unwrap();
+        let r = db.define("CREATE UNIQUE INDEX by_n ON s.t (n)").await;
+        assert_eq!(r, Err(DbError::Duplicate));
+        db.define("CREATE UNIQUE INDEX IF NOT EXISTS by_note ON s.t (note, id)")
+            .await
+            .unwrap();
+        db.define("CREATE UNIQUE INDEX IF NOT EXISTS by_note ON s.t (note, id)")
+            .await
+            .unwrap();
+        db.define("CREATE UNIQUE INDEX by_n ON s.t (n, id)")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.rows("SELECT id FROM s.t WHERE n = 1 AND id > 20").await,
+            [[Int(21)]]
+        );
+    });
+}
+
+#[test]
+fn foreign_keys_hold() {
+    run(12, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.p (id INT PRIMARY KEY, code TEXT UNIQUE)")
+            .await
+            .unwrap();
+        db.define(
+            "CREATE TABLE s.c (id INT PRIMARY KEY, p INT REFERENCES s.p ON DELETE CASCADE, \
+             code TEXT, FOREIGN KEY (code) REFERENCES s.p (code) ON DELETE SET NULL ON UPDATE CASCADE)",
+        )
+        .await
+        .unwrap();
+        db.define("CREATE TABLE s.g (id INT PRIMARY KEY, c INT REFERENCES s.c (id))")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.p VALUES (1, 'a'), (2, 'b')")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.c VALUES (10, 1, 'a'), (11, 1, 'b'), (12, NULL, NULL)")
+            .await
+            .unwrap();
+        let r = db.run("INSERT INTO s.c VALUES (13, 3, NULL)").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Foreign("c".into()))));
+        db.run("INSERT INTO s.g VALUES (100, 11)").await.unwrap();
+        // Cascades, which a grandchild stops.
+        let r = db.run("DELETE FROM s.p WHERE id = 1").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Foreign("g".into()))));
+        db.run("DELETE FROM s.g").await.unwrap();
+        db.run("UPDATE s.p SET code = 'bb' WHERE id = 2")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.rows("SELECT id, code FROM s.c").await,
+            [
+                [Int(10), Text("a".into())],
+                [Int(11), Text("bb".into())],
+                [Int(12), Null]
+            ]
+        );
+        db.run("DELETE FROM s.p WHERE id = 1").await.unwrap();
+        assert_eq!(db.rows("SELECT id, code FROM s.c").await, [[Int(12), Null]]);
+        db.run("INSERT INTO s.c VALUES (14, 2, 'bb')")
+            .await
+            .unwrap();
+        db.run("DELETE FROM s.p WHERE code = 'bb'").await.unwrap();
+        assert_eq!(db.rows("SELECT id FROM s.c").await, [[Int(12)]]);
+        // A parent and its child in one statement, in either order.
+        db.define("CREATE TABLE s.tree (id INT PRIMARY KEY, up INT REFERENCES s.tree)")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.tree VALUES (2, 1), (1, NULL)")
+            .await
+            .unwrap();
+        let r = db.run("DELETE FROM s.tree WHERE id = 1").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Foreign("tree".into()))));
+        db.run("DELETE FROM s.tree").await.unwrap();
+        // Tables that are referred to stay.
+        let r = db.define("DROP TABLE s.p").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::InUse("c".into()))));
+        // Sealed tables keep rows apart, which no transaction can check.
+        db.define("CREATE TABLE s.sealed (id INT PRIMARY KEY, r TEXT NOT NULL, p INT REFERENCES s.p) SEALED BY (r)")
+            .await
+            .map(drop)
+            .unwrap_err();
+    });
+}
+
+#[test]
+fn tables_change() {
+    run(13, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE IF NOT EXISTS s").await.unwrap();
+        db.define("CREATE KEYSPACE IF NOT EXISTS s").await.unwrap();
+        db.define("CREATE TABLE s.t (id INT PRIMARY KEY, a INT, b TEXT, CHECK (a > 0))")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t VALUES (1, 1, 'x'), (2, 2, 'y')")
+            .await
+            .unwrap();
+        db.define("ALTER TABLE s.t ADD COLUMN c INT NOT NULL DEFAULT 5")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t (id, a, b, c) VALUES (3, 3, 'z', 6)")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.rows("SELECT id, c FROM s.t").await,
+            [[Int(1), Int(5)], [Int(2), Int(5)], [Int(3), Int(6)]]
+        );
+        let r = db.define("ALTER TABLE s.t ADD COLUMN d INT NOT NULL").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Null("d".into()))));
+        // A check uses a; nothing uses b.
+        let r = db.define("ALTER TABLE s.t DROP COLUMN a").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::InUse("t".into()))));
+        db.define("ALTER TABLE s.t DROP COLUMN b").await.unwrap();
+        assert_eq!(
+            db.rows("SELECT * FROM s.t WHERE id = 1").await,
+            [[Int(1), Int(1), Int(5)]]
+        );
+        db.run("INSERT INTO s.t VALUES (4, 4, 7)").await.unwrap();
+        db.define("ALTER TABLE s.t RENAME COLUMN c TO cc")
+            .await
+            .unwrap();
+        db.define("ALTER TABLE s.t ALTER COLUMN cc SET DEFAULT 9")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t (id, a) VALUES (5, 5)")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.rows("SELECT id, cc FROM s.t WHERE id > 3").await,
+            [[Int(4), Int(7)], [Int(5), Int(9)]]
+        );
+        // Views, which keep what they need.
+        db.define("CREATE VIEW s.big (k, v) AS SELECT id, cc FROM s.t WHERE cc > 6")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.rows("SELECT k FROM s.big ORDER BY k").await,
+            [[Int(4)], [Int(5)]]
+        );
+        let r = db.define("ALTER TABLE s.t RENAME COLUMN cc TO c").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::InUse("big".into()))));
+        let r = db.define("ALTER TABLE s.t RENAME TO u").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::InUse("big".into()))));
+        let r = db.define("DROP KEYSPACE s").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::InUse("t".into()))));
+        db.define("DROP VIEW s.big").await.unwrap();
+        db.define("DROP VIEW IF EXISTS s.big").await.unwrap();
+        db.define("ALTER TABLE s.t RENAME TO u").await.unwrap();
+        assert_eq!(db.rows("SELECT count(*) FROM s.u").await, [[Int(5)]]);
+        db.define("CREATE INDEX by_a ON s.u (a)").await.unwrap();
+        db.define("DROP INDEX s.by_a").await.unwrap();
+        db.define("DROP INDEX IF EXISTS s.by_a").await.unwrap();
+        db.define("CREATE POLICY mine ON s.u USING (a > 1) ADVISORY")
+            .await
+            .unwrap();
+        assert_eq!(db.rows("SELECT count(*) FROM s.u").await, [[Int(4)]]);
+        db.define("DROP POLICY mine ON s.u").await.unwrap();
+        db.define("DROP TABLE s.u").await.unwrap();
+        db.define("DROP TABLE IF EXISTS s.u").await.unwrap();
+        db.define("DROP KEYSPACE s").await.unwrap();
+    });
+}
