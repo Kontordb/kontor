@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use alloc::{borrow::ToOwned as _, vec};
 use core::mem;
 
+use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
     Action, Column, Enforced, Expr, Fold, Index, Join, Named, Op, Policy, Query, Schema, Statement,
     Step, Table, Type, Value,
@@ -22,11 +23,13 @@ const DEPTH: u32 = 32;
 const RESERVED: &[&str] = &[
     "all",
     "and",
+    "array",
     "as",
     "asc",
     "between",
     "by",
     "case",
+    "cast",
     "check",
     "cross",
     "delete",
@@ -426,19 +429,7 @@ impl Parser {
             return self.key(s, key);
         }
         let name = self.name()?;
-        let ty = match self.peek() {
-            Token::Word(w) => match w.as_str() {
-                "bool" | "boolean" => Some(Type::Bool),
-                "int" | "integer" | "bigint" => Some(Type::Int),
-                "text" => Some(Type::Text),
-                "bytes" | "bytea" | "blob" => Some(Type::Bytes),
-                "uuid" => Some(Type::Uuid),
-                _ => None,
-            },
-            _ => None,
-        };
-        let ty = ty.ok_or(self.error("bool, int, text, bytes or uuid"))?;
-        self.skip();
+        let ty = self.ty()?;
         let mut nullable = true;
         loop {
             if self.word("not") {
@@ -455,6 +446,109 @@ impl Parser {
         }
         s.columns.push(Column { name, ty, nullable });
         Ok(())
+    }
+
+    /// A number in parentheses, within limits.
+    fn size(&mut self, range: core::ops::RangeInclusive<u32>) -> Result<u32, SqlError> {
+        let e = self.error("a size");
+        let n = u32::try_from(self.count()?)
+            .ok()
+            .filter(|n| range.contains(n));
+        n.ok_or(e)
+    }
+
+    /// `(n)` for text, or `default` without it.
+    fn length(&mut self, default: Option<u32>) -> Result<Option<u32>, SqlError> {
+        if self.symbol("(") {
+            let n = self.size(1..=10_485_760)?;
+            self.expect(")")?;
+            Ok(Some(n))
+        } else {
+            Ok(default)
+        }
+    }
+
+    /// A type: the scalar ones, then `[]` or `ARRAY` for arrays of them.
+    fn ty(&mut self) -> Result<Type, SqlError> {
+        let e = self.error("a type");
+        let Token::Word(w) = self.peek().clone() else {
+            return Err(e);
+        };
+        self.skip();
+        let mut t = match w.as_str() {
+            "bool" | "boolean" => Type::Bool,
+            "smallint" | "int2" => Type::SmallInt,
+            "int" | "integer" | "bigint" | "int4" | "int8" => Type::Int,
+            "decimal" | "numeric" => {
+                if self.symbol("(") {
+                    let p = self.size(1..=u32::from(value::PRECISION))?;
+                    let s = if self.symbol(",") {
+                        self.size(0..=p)?
+                    } else {
+                        0
+                    };
+                    self.expect(")")?;
+                    let small = |n: u32| u8::try_from(n).map_err(|_| e);
+                    Type::Decimal(Some((small(p)?, small(s)?)))
+                } else {
+                    Type::Decimal(None)
+                }
+            }
+            "real" | "float4" | "float8" => Type::Float,
+            "float" => {
+                if self.symbol("(") {
+                    self.size(1..=53)?;
+                    self.expect(")")?;
+                }
+                Type::Float
+            }
+            "double" => {
+                self.need("precision")?;
+                Type::Float
+            }
+            "text" => Type::Text,
+            "varchar" => self.length(None)?.map_or(Type::Text, Type::Varchar),
+            "character" if self.word("varying") => {
+                self.length(None)?.map_or(Type::Text, Type::Varchar)
+            }
+            "char" | "character" => Type::Char(self.length(Some(1))?.unwrap_or(1)),
+            "bytes" | "bytea" | "blob" => Type::Bytes,
+            "uuid" => Type::Uuid,
+            "date" => Type::Date,
+            "time" => {
+                if self.word("without") {
+                    self.need("time")?;
+                    self.need("zone")?;
+                }
+                Type::Time
+            }
+            "timestamp" => {
+                if self.word("with") {
+                    self.need("time")?;
+                    self.need("zone")?;
+                    Type::TimestampTz
+                } else {
+                    if self.word("without") {
+                        self.need("time")?;
+                        self.need("zone")?;
+                    }
+                    Type::Timestamp
+                }
+            }
+            "timestamptz" => Type::TimestampTz,
+            "interval" => Type::Interval,
+            _ => return Err(e),
+        };
+        if self.symbol("[") {
+            self.expect("]")?;
+            t = Type::Array(Box::new(t));
+        } else if self.word("array") {
+            t = Type::Array(Box::new(t));
+        }
+        if self.is("array") || matches!(self.peek(), Token::Symbol("[")) {
+            return Err(self.error("arrays of one dimension"));
+        }
+        Ok(t)
     }
 
     fn key(&self, s: &mut Schema, key: Vec<String>) -> Result<(), SqlError> {
@@ -747,11 +841,68 @@ impl Parser {
                 && let Ok(n) = i64::try_from(i128::from(n).saturating_neg())
             {
                 self.skip();
-                return Ok(Expr::Value(Value::Int(n)));
+                return self.postfix(Expr::Value(Value::Int(n)));
+            }
+            if let Token::Number(n) = self.peek().clone() {
+                let v = self.number(&format!("-{n}"))?;
+                self.skip();
+                return self.postfix(Expr::Value(v));
             }
             return Ok(Expr::Call(Op::Sub, vec![self.expr(8)?]));
         }
-        self.primary()
+        if self.symbol("+") {
+            return Ok(Expr::Call(Op::Plus, vec![self.expr(8)?]));
+        }
+        let e = self.primary()?;
+        self.postfix(e)
+    }
+
+    /// `::type` and `[index]` after an expression.
+    fn postfix(&mut self, mut e: Expr) -> Result<Expr, SqlError> {
+        loop {
+            if self.symbol("::") {
+                e = Expr::Cast(Box::new(e), self.ty()?);
+            } else if self.symbol("[") {
+                let i = self.expr(0)?;
+                self.expect("]")?;
+                e = Expr::Call(Op::Element, vec![e, i]);
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    /// A number with a point is a decimal; one with an exponent is a float.
+    fn number(&self, n: &str) -> Result<Value, SqlError> {
+        if n.contains(['e', 'E']) {
+            Float::parse(n)
+                .filter(|x| x.get().is_finite())
+                .map(Value::Float)
+        } else {
+            Decimal::parse(n).map(Value::Decimal)
+        }
+        .ok_or(self.error("a number that fits"))
+    }
+
+    /// `DATE '2024-01-02'` and the like.
+    fn typed(&mut self) -> Result<Expr, SqlError> {
+        let ty = self.ty()?;
+        let e = self.error("a value of that type");
+        let Token::Text(s) = self.peek().clone() else {
+            return Err(e);
+        };
+        self.skip();
+        let mut s = s;
+        if ty == Type::Interval {
+            const UNITS: &[&str] = &["year", "month", "day", "hour", "minute", "second"];
+            if let Token::Word(u) = self.peek()
+                && UNITS.contains(&u.as_str())
+            {
+                s = format!("{s} {u}");
+                self.skip();
+            }
+        }
+        value::parse(&s, &ty).map(Expr::Value).map_err(|_| e)
     }
 
     /// What follows `left`, if it binds tightly enough.
@@ -837,6 +988,7 @@ impl Parser {
         let unexpected = self.error("an expression");
         let value = match self.peek() {
             Token::Int(n) => Value::Int(i64::try_from(*n).map_err(|_| unexpected)?),
+            Token::Number(n) => self.number(n)?,
             Token::Text(s) => Value::Text(s.clone()),
             Token::Bytes(b) => Value::Bytes(b.clone()),
             Token::Param(n) => {
@@ -855,6 +1007,28 @@ impl Parser {
                     Value::Bytes(id)
                 }
                 ("case", _) => return self.case(),
+                ("date" | "time" | "timestamp" | "timestamptz" | "interval", Token::Text(_)) => {
+                    return self.typed();
+                }
+                ("timestamp", Token::Word(with)) if with == "with" => return self.typed(),
+                ("cast", Token::Symbol("(")) => {
+                    self.skip();
+                    return self.parens(|p| {
+                        let e = p.expr(0)?;
+                        p.need("as")?;
+                        Ok(Expr::Cast(Box::new(e), p.ty()?))
+                    });
+                }
+                ("array", Token::Symbol("[")) => {
+                    self.skip();
+                    self.skip();
+                    let mut items = Vec::new();
+                    if !self.symbol("]") {
+                        items = self.list(|p| p.expr(0))?;
+                        self.expect("]")?;
+                    }
+                    return Ok(Expr::Call(Op::MakeArray, items));
+                }
                 ("exists", _) => {
                     self.skip();
                     return self.parens(|p| Ok(Expr::Exists(Box::new(p.query()?))));
@@ -979,7 +1153,7 @@ fn replace(e: &mut Expr, keys: &[Named]) {
     }
     match e {
         Expr::Call(_, args) => args.iter_mut().for_each(|e| replace(e, keys)),
-        Expr::Within(e, _) => replace(e, keys),
+        Expr::Within(e, _) | Expr::Cast(e, _) => replace(e, keys),
         Expr::Value(_) | Expr::Param(_) | Expr::Column(_) | Expr::Scalar(_) | Expr::Exists(_) => {}
     }
 }

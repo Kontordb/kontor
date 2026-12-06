@@ -20,6 +20,13 @@ Decision IDs (`D-n`) refer to the specification,
   wax seal), colours, type and voice, two alternative logo concepts, two
   mascot sketches with a brief for an illustrator, a one-page product sheet,
   and `make.py`, which draws them all. The docs book and the README use the logo.
+- SQL types (1.0, workstream W1 of spec doc 17): `SMALLINT`, `DECIMAL(p, s)`
+  of up to 38 digits, `DOUBLE PRECISION`, `VARCHAR(n)`, `CHAR(n)`, `DATE`,
+  `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` and arrays, with their
+  literals, `CAST` and `::`, arithmetic on numbers, dates and intervals, and
+  `ARRAY[...]` and `a[i]`. Values print as PostgreSQL prints them. Keys of
+  every new type except intervals and arrays sort by value, so ranges over
+  them read only the rows they need.
 
 ### Fixed
 

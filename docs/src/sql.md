@@ -8,7 +8,7 @@ error, never ignored. A statement that does not parse gives the byte where
 parsing stopped and what could have been there, for example
 `expected a known function at byte 7`.
 
-This page describes version 0.1.0. The design behind it is in
+This page describes the code on `master`, on the way to 1.0. The design behind it is in
 [spec doc 05](https://github.com/Kontordb/spec/blob/master/docs/05-query-and-ir.md).
 
 ## Running statements
@@ -34,7 +34,7 @@ keeps its case; `""` stands for one quote. It may not be empty or contain `.`
 or `$`. Keywords are case-insensitive.
 
 These words are reserved and need quotes to be used as names: `all`, `and`,
-`as`, `asc`, `between`, `by`, `case`, `check`, `cross`, `delete`, `desc`,
+`array`, `as`, `asc`, `between`, `by`, `case`, `cast`, `check`, `cross`, `delete`, `desc`,
 `distinct`, `else`, `end`, `except`, `exists`, `false`, `from`, `full`, `group`,
 `having`, `in`, `inner`, `insert`, `intersect`, `into`, `is`, `join`, `left`,
 `like`, `limit`, `natural`, `not`, `null`, `offset`, `on`, `or`, `order`,
@@ -56,7 +56,11 @@ does not nest.
 | Text | `'it''s'` | Single quotes; `''` is one quote. No backslash escapes. |
 | Bytes | `X'00ff'` | Pairs of hex digits; `X''` is empty. |
 | UUID | `uuid '6f1c2a4e-8b3d-4c5e-9a7f-0123456789ab'` | 32 hex digits; hyphens are ignored. The value is 16 bytes. |
-| Integer | `42`, `-9223372036854775808` | Digits only. From -2^63 to 2^63-1. No decimal point, exponent or `_`. |
+| Integer | `42`, `-9223372036854775808` | Digits only. From -2^63 to 2^63-1. No `_`. |
+| Decimal | `1.50`, `.5` | Digits with a point. At most 38 digits. |
+| Float | `1e3`, `2.5E-4` | Digits with an exponent. |
+| Date, time, interval | `DATE '2024-01-31'` | Text after its type; see [Types](#types). |
+| Array | `ARRAY[1, 2]` | Values of one type in brackets. |
 | Boolean | `TRUE`, `FALSE` | |
 | Null | `NULL` | |
 
@@ -75,15 +79,93 @@ SELECT id, amount FROM shop.orders WHERE amount > $1 AND note = $2;
 | Type | Also written | Values |
 |---|---|---|
 | `BOOLEAN` | `BOOL` | `TRUE`, `FALSE` |
-| `INT` | `INTEGER`, `BIGINT` | 64-bit signed integers |
-| `TEXT` | | UTF-8 text of any length |
+| `SMALLINT` | `INT2` | Integers from -32768 to 32767 |
+| `INT` | `INTEGER`, `BIGINT`, `INT4`, `INT8` | 64-bit signed integers |
+| `DECIMAL(p, s)` | `NUMERIC`, `DECIMAL(p)`, `DECIMAL` | Exact decimals of at most `p` digits, `s` of them after the point; at most 38 digits in all |
+| `DOUBLE PRECISION` | `FLOAT`, `FLOAT8`, `REAL`, `FLOAT4` | 64-bit floating-point numbers, with `NaN` and infinities |
+| `TEXT` | `VARCHAR`, `CHARACTER VARYING` | UTF-8 text of any length |
+| `VARCHAR(n)` | `CHARACTER VARYING(n)` | Text of at most `n` characters |
+| `CHAR(n)` | `CHARACTER(n)`, `CHAR` (one character) | Text of `n` characters, padded with spaces |
 | `BYTES` | `BYTEA`, `BLOB` | Byte strings |
 | `UUID` | | Exactly 16 bytes |
+| `DATE` | | Days from 0001-01-01 to 9999-12-31 |
+| `TIME` | `TIME WITHOUT TIME ZONE` | Times of day, to the microsecond |
+| `TIMESTAMP` | `TIMESTAMP WITHOUT TIME ZONE` | A date and a time, without a time zone |
+| `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | An instant, shown in UTC |
+| `INTERVAL` | | Months, days and microseconds |
+| `type[]` | `type ARRAY` | Arrays of one dimension of any type above |
 
-There are no implicit conversions and no `CAST`. A UUID is 16 bytes, so a UUID
-column accepts `uuid '...'` or a 16-byte `X'...'`. Comparing values of
-different types, such as `1 = 'a'`, is an error. Arithmetic that overflows, and
-division by zero, are errors.
+**Literals of these types.** `1.5` and `.5` are decimals; `1e3` and `2.5E-4`
+are floats. Dates, times and intervals are written as text after their type:
+
+```sql
+SELECT DATE '2024-01-31', TIME '13:05:00.25', TIMESTAMP '2024-01-31 13:05',
+       TIMESTAMP WITH TIME ZONE '2024-01-31 13:05+01:00', INTERVAL '1 year 2 mons 3 days 04:05:06',
+       INTERVAL '3' DAY, ARRAY[1, 2, 3], '{a,b}'::text[];
+```
+
+Timestamps take a space or `T` between date and time. Offsets from UTC are
+`Z`, `+02`, `+02:00` or `+0200`, and only a `TIMESTAMPTZ` may have one; a
+timestamp without a time zone that has an offset is refused. Time zone names
+are not supported, and Kontor shows every `TIMESTAMPTZ` in UTC, as `+00`.
+Intervals are read as PostgreSQL reads them: units such as `year`, `mon`,
+`day`, `hour`, `min` and `sec` with their plurals and short forms, `HH:MM:SS`,
+`ago`, and ISO 8601 (`P1Y2M3DT4H`).
+
+**Conversions.** `CAST(x AS type)` and `x::type` convert between numbers,
+between text and every type, between truth values and integers, between
+dates and timestamps, and from timestamps to times. Decimals and floats
+become integers by rounding: decimals half away from zero, floats half to
+even, as in PostgreSQL. A cast to `VARCHAR(n)` or `CHAR(n)` cuts text short.
+
+Values convert by themselves in three cases only:
+
+- **Numbers.** Integers, decimals and floats can be mixed. An integer and a
+  decimal give a decimal; anything with a float gives a float.
+- **Text for a date, a time, an interval or an array.** Where one of these is
+  compared with text, or text is stored in such a column, the text is read as
+  one, so `WHERE day > '2024-01-01'` works.
+- **Storing.** A value stored in a column becomes the column's type: a number
+  is rounded to a `DECIMAL`'s scale, a date becomes midnight in a
+  `TIMESTAMP`. A value that does not fit, such as 40000 in a `SMALLINT` or six
+  characters in a `VARCHAR(5)`, is an error, not cut short.
+
+Otherwise comparing values of different types, such as `1 = 'a'`, is an
+error. A UUID is 16 bytes, so a UUID column accepts `uuid '...'` or a 16-byte
+`X'...'`.
+
+**Arithmetic.** Arithmetic that overflows, and division by zero, are errors,
+also for floats. Decimals keep the digits after the point that PostgreSQL
+keeps: the larger number of both for `+` and `-`, their sum for `*`, and at
+least 16 significant digits for `/`. Dates and times have this arithmetic:
+
+| Expression | Result |
+|---|---|
+| `date + int`, `date - int` | The date that many days later or earlier |
+| `date - date` | Days between them, as an integer |
+| `date + time` | A timestamp |
+| `timestamp + interval`, `timestamp - interval` | A timestamp; months follow the calendar, and the 31st of a shorter month becomes its last day. Dates count as midnight. |
+| `timestamp - timestamp` | An interval in days and time |
+| `time + interval`, `time - interval` | A time, around the clock |
+| `time - time` | An interval |
+| `interval + interval`, `interval * number`, `interval / number` | An interval |
+
+**How values print.** As PostgreSQL prints them: decimals with their scale
+(`9.50`), floats in the fewest digits that read back the same (`0.1`,
+`1e+20`), timestamps as `2024-01-31 13:05:00`, intervals as `1 year 2 mons 3
+days 04:05:06`, arrays as `{1,2,NULL}`.
+
+**Where Kontor differs from PostgreSQL.**
+
+- Decimals have at most 38 digits, and a result that needs more is an error.
+- A `DECIMAL` without a precision stores 1.50 as 1.5, so that equal numbers
+  are one key.
+- `REAL` is 64-bit, as `DOUBLE PRECISION` is.
+- `CHAR(n)` compares its padding: `'a  '` and `'a'` differ.
+- Intervals of equal length, such as `INTERVAL '1 mon'` and `INTERVAL '30
+  days'`, are equal in comparisons and groups, but are different keys.
+- Dates before the year 1 or after 9999, `infinity`, and `TIME WITH TIME
+  ZONE` are not supported.
 
 ## Operators
 
@@ -98,7 +180,8 @@ From loosest to tightest binding:
 | 5 | `\|\|` (text concatenation) |
 | 6 | `+`, `-` |
 | 7 | `*`, `/`, `%` |
-| 8 | unary `-` |
+| 8 | unary `-` and `+` |
+| 9 | `x::type`, `array[i]` |
 
 `/` divides integers towards zero. `%` gives the remainder, with the sign of
 the left operand. `LIKE` matches `%` to any run of characters and `_` to one
@@ -119,7 +202,7 @@ only when the condition is true, not when it is null.
 | `lower(text)`, `upper(text)` | The text in lower or upper case. Only ASCII letters change. |
 | `length(text)` | Number of characters. |
 | `length(bytes)` | Number of bytes. |
-| `abs(int)` | The value without its sign. |
+| `abs(number)` | The value without its sign. |
 | `coalesce(a, b, ...)` | The first argument that is not null. |
 | `current_principal()` | The identity that runs the statement, as bytes. |
 
@@ -127,7 +210,7 @@ only when the condition is true, not when it is null.
 |---|---|
 | `count(*)` | Number of rows. |
 | `count(x)` | Number of rows where `x` is not null. |
-| `sum(x)` | Sum of the integers that are not null. Null for no rows. |
+| `sum(x)` | Sum of the numbers or intervals that are not null. Null for no rows. |
 | `min(x)`, `max(x)` | Least or greatest value that is not null, of any type. |
 
 Aggregates may appear in the select list, `HAVING` and `ORDER BY`. They may
@@ -416,7 +499,7 @@ DROP TABLE shop.sessions;
 Removes a table from the schema; its rows can no longer be queried. It is the
 only `DROP`.
 
-## Not supported in v0.1.0
+## Not supported yet
 
 Each of these is refused by the parser or the planner:
 
@@ -427,11 +510,8 @@ Each of these is refused by the parser or the planner:
 - Aggregates other than `count`, `sum`, `min` and `max`, such as `avg`;
   `count(DISTINCT x)`.
 - Functions other than those listed, such as `substring`, `trim`, `replace` and
-  `now()`. `CAST` and `::`.
-- Types: `DECIMAL`, `NUMERIC`, `REAL`, `FLOAT`, `DOUBLE PRECISION`,
-  `SMALLINT`, `VARCHAR`, `CHAR`, `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL`,
-  `JSON`, arrays. Decimal and exponent literals such as `1.5` and `1e3`, and
-  unary `+`.
+  `now()`.
+- The `JSON` type.
 - JSON, graph (SQL/PGQ), time-series and vector queries
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
 - `IS TRUE`, `IS DISTINCT FROM`, `ILIKE`, `LIKE ... ESCAPE`, `SIMILAR TO`.

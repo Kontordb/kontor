@@ -3,39 +3,44 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use kontor_ir::{Type, Value};
+use kontor_ir::value;
+use kontor_ir::{Decimal, Float, Interval, Type, Value};
 
 use crate::{IndexInfo, QueryError, Row, TableInfo};
 
-/// Whether a column of type `ty` can hold `v`, which is not null.
-pub(crate) const fn fits(ty: Type, v: &Value) -> bool {
-    match (ty, v) {
-        (Type::Bool, Value::Bool(_))
-        | (Type::Int, Value::Int(_))
-        | (Type::Text, Value::Text(_))
-        | (Type::Bytes, Value::Bytes(_)) => true,
-        (Type::Uuid, Value::Bytes(b)) => b.len() == 16,
-        _ => false,
-    }
+/// What `v` becomes in a column of type `ty`, if it can go there.
+pub(crate) fn fit(ty: &Type, v: Value) -> Result<Value, QueryError> {
+    value::fit(v, ty).map_err(QueryError::from)
 }
 
-pub(crate) fn write(out: &mut Vec<u8>, v: &Value) {
-    let bytes = |out: &mut Vec<u8>, b: &[u8]| {
-        for b in b {
-            out.push(*b);
-            if *b == 0 {
-                out.push(0xff);
-            }
+/// Whether a column of type `ty` holds `v` as it is.
+pub(crate) fn fits(ty: &Type, v: &Value) -> bool {
+    *v != Value::Null && value::fit(v.clone(), ty).as_ref() == Ok(v)
+}
+
+fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+    for b in b {
+        out.push(*b);
+        if *b == 0 {
+            out.push(0xff);
         }
-        out.extend([0, 0]);
-    };
+    }
+    out.extend([0, 0]);
+}
+
+/// A number that sorts like its value: negative ones first.
+fn signed(out: &mut Vec<u8>, n: i64) {
+    out.extend((n ^ i64::MIN).to_be_bytes());
+}
+
+/// Writes a value so that the bytes sort as the values do.
+pub(crate) fn write(out: &mut Vec<u8>, v: &Value) {
     match v {
         Value::Null => out.push(0),
         Value::Bool(b) => out.extend([1, u8::from(*b)]),
         Value::Int(n) => {
             out.push(2);
-            // Negative numbers come first.
-            out.extend((*n ^ i64::MIN).to_be_bytes());
+            signed(out, *n);
         }
         Value::Text(s) => {
             out.push(3);
@@ -45,12 +50,134 @@ pub(crate) fn write(out: &mut Vec<u8>, v: &Value) {
             out.push(4);
             bytes(out, b);
         }
+        Value::Decimal(d) => {
+            out.push(5);
+            decimal(out, *d);
+        }
+        Value::Float(x) => {
+            out.push(6);
+            out.extend(x.key().to_be_bytes());
+        }
+        Value::Date(d) => {
+            out.push(7);
+            out.extend((d ^ i32::MIN).to_be_bytes());
+        }
+        Value::Time(t) => {
+            out.push(8);
+            signed(out, *t);
+        }
+        Value::Timestamp(t) => {
+            out.push(9);
+            signed(out, *t);
+        }
+        Value::TimestampTz(t) => {
+            out.push(10);
+            signed(out, *t);
+        }
+        Value::Interval(i) => {
+            out.push(11);
+            out.extend((i.length() ^ i128::MIN).to_be_bytes());
+            out.extend((i.months ^ i32::MIN).to_be_bytes());
+            out.extend((i.days ^ i32::MIN).to_be_bytes());
+            signed(out, i.micros);
+        }
+        Value::Array(items) => {
+            out.push(12);
+            for v in items {
+                out.push(1);
+                write(out, v);
+            }
+            out.push(0);
+        }
     }
 }
 
-fn read(r: &mut &[u8]) -> Option<Value> {
-    let (tag, rest) = r.split_first()?;
+/// A decimal: its sign, where the point is, its digits in pairs, and its
+/// scale. Negative numbers have every byte but the scale inverted.
+fn decimal(out: &mut Vec<u8>, d: Decimal) {
+    let Some((neg, digits, exponent)) = d.digits() else {
+        out.extend([2, d.scale()]);
+        return;
+    };
+    let start = out.len();
+    let exponent = i16::try_from(exponent).unwrap_or(0);
+    out.extend((exponent ^ i16::MIN).to_be_bytes());
+    for pair in digits.chunks(2) {
+        let (a, b) = match pair {
+            [a, b] => (*a, *b),
+            [a] => (*a, 0),
+            _ => (0, 0),
+        };
+        // 1 to 100, so that 0 can end them.
+        out.push(a.saturating_mul(10).saturating_add(b).saturating_add(1));
+    }
+    out.push(0);
+    if neg {
+        for b in out.iter_mut().skip(start) {
+            *b = !*b;
+        }
+        out.insert(start, 1);
+    } else {
+        out.insert(start, 3);
+    }
+    out.push(d.scale());
+}
+
+fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (a, rest) = r.split_at_checked(n)?;
     *r = rest;
+    Some(a)
+}
+
+fn chunk<const N: usize>(r: &mut &[u8]) -> Option<[u8; N]> {
+    take(r, N)?.try_into().ok()
+}
+
+fn read_signed(r: &mut &[u8]) -> Option<i64> {
+    Some(i64::from_be_bytes(chunk(r)?) ^ i64::MIN)
+}
+
+fn read_decimal(r: &mut &[u8]) -> Option<Decimal> {
+    let start = *r;
+    let [sign] = chunk(r)?;
+    let d = match sign {
+        2 => {
+            let [scale] = chunk(r)?;
+            Decimal::new(0, scale)?
+        }
+        1 | 3 => {
+            let flip = |b: u8| if sign == 1 { !b } else { b };
+            let e = chunk::<2>(r)?.map(flip);
+            let exponent = i32::from(i16::from_be_bytes(e) ^ i16::MIN);
+            let mut digits = Vec::new();
+            loop {
+                let [b] = chunk(r)?;
+                match flip(b) {
+                    0 => break,
+                    b @ 1..=100 => {
+                        let pair = b.saturating_sub(1);
+                        digits.extend([pair / 10, pair % 10]);
+                    }
+                    _ => return None,
+                }
+            }
+            while digits.last() == Some(&0) {
+                digits.pop();
+            }
+            let [scale] = chunk(r)?;
+            Decimal::from_digits(sign == 1, &digits, exponent, scale)?
+        }
+        _ => return None,
+    };
+    // One form for each number.
+    let mut again = Vec::new();
+    decimal(&mut again, d);
+    let used = start.len().checked_sub(r.len())?;
+    (start.get(..used) == Some(again.as_slice())).then_some(d)
+}
+
+fn read(r: &mut &[u8]) -> Option<Value> {
+    let [tag] = chunk(r)?;
     let mut bytes = || {
         let mut out = Vec::new();
         loop {
@@ -74,17 +201,41 @@ fn read(r: &mut &[u8]) -> Option<Value> {
     Some(match tag {
         0 => Value::Null,
         1 => {
-            let (b, rest) = r.split_first()?;
-            *r = rest;
-            Value::Bool(*b != 0)
+            let [b] = chunk(r)?;
+            Value::Bool(b != 0)
         }
-        2 => {
-            let (n, rest) = r.split_first_chunk()?;
-            *r = rest;
-            Value::Int(i64::from_be_bytes(*n) ^ i64::MIN)
-        }
+        2 => Value::Int(read_signed(r)?),
         3 => Value::Text(String::from_utf8(bytes()?).ok()?),
         4 => Value::Bytes(bytes()?),
+        5 => Value::Decimal(read_decimal(r)?),
+        6 => Value::Float(Float::from_key(u64::from_be_bytes(chunk(r)?))),
+        7 => Value::Date(i32::from_be_bytes(chunk(r)?) ^ i32::MIN),
+        8 => Value::Time(read_signed(r)?),
+        9 => Value::Timestamp(read_signed(r)?),
+        10 => Value::TimestampTz(read_signed(r)?),
+        11 => {
+            let length: [u8; 16] = chunk(r)?;
+            let months = i32::from_be_bytes(chunk(r)?) ^ i32::MIN;
+            let days = i32::from_be_bytes(chunk(r)?) ^ i32::MIN;
+            let micros = read_signed(r)?;
+            let i = Interval {
+                months,
+                days,
+                micros,
+            };
+            ((i.length() ^ i128::MIN).to_be_bytes() == length).then_some(Value::Interval(i))?
+        }
+        12 => {
+            let mut items = Vec::new();
+            loop {
+                match chunk(r)? {
+                    [0] => break,
+                    [1] => items.push(read(r)?),
+                    _ => return None,
+                }
+            }
+            Value::Array(items)
+        }
         _ => return None,
     })
 }

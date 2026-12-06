@@ -10,10 +10,12 @@ use alloc::vec::Vec;
 use core::cell::OnceCell;
 use core::mem;
 
-use kontor_ir::{Action, Expr as Ir, Join, Op, Query, Statement, Step as IrStep, Table, Value};
+use kontor_ir::{
+    Action, Expr as Ir, Join, Op, Query, Statement, Step as IrStep, Table, Type, Value,
+};
 
 use crate::eval::{Env, Expr, Step, Sub, eval, holds, parts, run, truth};
-use crate::row::{fits, key, write};
+use crate::row::{fit, key, write};
 use crate::{Catalog, QueryError, Row, TableInfo};
 
 /// Queries and expressions nest at most this deep, with their policies.
@@ -204,8 +206,10 @@ impl Plan {
                     }
                 }
             };
-            if let Some(new) = &change.new {
-                w.check(new, &env(new, loaded))?;
+            let mut change = change;
+            if let Some(new) = &mut change.new {
+                w.fit(new)?;
+                w.check(&env(new, loaded))?;
             }
             out.push(change);
         }
@@ -214,16 +218,21 @@ impl Plan {
 }
 
 impl Write {
-    fn check(&self, row: &[Value], env: &Env<'_>) -> Result<(), QueryError> {
+    /// Converts each value to its column's type.
+    fn fit(&self, row: &mut [Value]) -> Result<(), QueryError> {
         for ((name, ty, nullable), v) in self.columns.iter().zip(row) {
             if *v == Value::Null {
                 if !nullable {
                     return Err(QueryError::Null(name.clone()));
                 }
-            } else if !fits(*ty, v) {
-                return Err(QueryError::Type);
+            } else {
+                *v = fit(ty, mem::replace(v, Value::Null))?;
             }
         }
+        Ok(())
+    }
+
+    fn check(&self, env: &Env<'_>) -> Result<(), QueryError> {
         for c in &self.checks {
             if truth(&eval(c, env)?)? == Some(false) {
                 return Err(QueryError::Check);
@@ -395,7 +404,7 @@ impl Planner<'_> {
                 .schema
                 .columns
                 .iter()
-                .map(|c| (c.name.clone(), c.ty, c.nullable))
+                .map(|c| (c.name.clone(), c.ty.clone(), c.nullable))
                 .collect(),
             checks: checks.collect::<Result<_, _>>()?,
             allowed: match t.allowed(action) {
@@ -487,8 +496,15 @@ impl Planner<'_> {
             let i = cell.saturating_sub(*start);
             let t = self.catalog.table(&scan.table).ok();
             let column = t.and_then(|t| t.schema.columns.get(i));
-            if known && column.is_some_and(|c| fits(c.ty, v)) {
-                scan.bounds.push((i, op, v.clone()));
+            // As the column stores it. Rounding keeps the range wide enough,
+            // and the filter still runs. Intervals and arrays are stored in an
+            // order that is not SQL's.
+            let stored = column
+                .filter(|c| !matches!(c.ty, Type::Interval | Type::Array(_)))
+                .and_then(|c| fit(&c.ty, v.clone()).ok())
+                .filter(|v| *v != Value::Null);
+            if let (true, Some(v)) = (known, stored) {
+                scan.bounds.push((i, op, v));
             }
         }
     }
@@ -688,10 +704,15 @@ impl Planner<'_> {
                     let right = match op {
                         Op::And | Op::Or => true,
                         Op::In | Op::Coalesce | Op::Case => !args.is_empty(),
+                        Op::MakeArray => true,
                         Op::Principal => false,
-                        Op::Not | Op::IsNull | Op::Lower | Op::Upper | Op::Length | Op::Abs => {
-                            args.len() == 1
-                        }
+                        Op::Not
+                        | Op::IsNull
+                        | Op::Lower
+                        | Op::Upper
+                        | Op::Length
+                        | Op::Abs
+                        | Op::Plus => args.len() == 1,
                         Op::Sub => matches!(args.len(), 1 | 2),
                         _ => args.len() == 2,
                     };
@@ -706,6 +727,7 @@ impl Planner<'_> {
                     let e = Box::new(p.expr(e, scope)?);
                     Expr::Within(e, p.sub(q, scope, Some(1))?)
                 }
+                Ir::Cast(e, ty) => Expr::Cast(Box::new(p.expr(e, scope)?), ty.clone()),
             })
         })
     }

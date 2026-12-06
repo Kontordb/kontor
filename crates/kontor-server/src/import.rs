@@ -133,12 +133,12 @@ fn finish(field: &mut String, quoted: bool) -> Field {
 /// Integers are decimal. Truth values are `true`, `t`, `yes`, `y` or `1`, and
 /// their opposites. Bytes are hexadecimal digits, after `\x` (PostgreSQL) or
 /// `0x` if there is one. UUIDs are 32 hexadecimal digits, with or without
-/// hyphens.
-pub fn value(field: Option<&str>, ty: Type) -> Result<Value, String> {
+/// hyphens. Other types take what `CAST` from text takes.
+pub fn value(field: Option<&str>, ty: &Type) -> Result<Value, String> {
     let Some(s) = field else {
         return Ok(Value::Null);
     };
-    let bad = || format!("not {}: {s}", ty.name());
+    let bad = || format!("not {ty}: {s}");
     Ok(match ty {
         Type::Text => Value::Text(s.to_owned()),
         Type::Int => Value::Int(s.trim().parse().map_err(|_| bad())?),
@@ -157,6 +157,7 @@ pub fn value(field: Option<&str>, ty: Type) -> Result<Value, String> {
             let bytes = unhex(&digits).filter(|b| b.len() == 16);
             Value::Bytes(bytes.ok_or_else(bad)?)
         }
+        _ => kontor_ir::value::parse(s, ty).map_err(|_| bad())?,
     })
 }
 
@@ -164,7 +165,7 @@ pub fn value(field: Option<&str>, ty: Type) -> Result<Value, String> {
 ///
 /// SQLite does not hold its columns to their types, so text is read as
 /// [`value`] reads a field, and an integer can be a truth value or text.
-pub fn sqlite(literal: &str, ty: Type) -> Result<Value, String> {
+pub fn sqlite(literal: &str, ty: &Type) -> Result<Value, String> {
     if literal == "NULL" {
         return Ok(Value::Null);
     }
@@ -182,7 +183,7 @@ pub fn sqlite(literal: &str, ty: Type) -> Result<Value, String> {
         return match ty {
             Type::Bytes => Ok(Value::Bytes(bytes)),
             Type::Uuid if bytes.len() == 16 => Ok(Value::Bytes(bytes)),
-            _ => Err(format!("a blob is not {}", ty.name())),
+            _ => Err(format!("a blob is not {ty}")),
         };
     }
     value(Some(literal), ty)
@@ -262,9 +263,9 @@ mod tests {
             (Some(" x "), Type::Text, Value::Text(" x ".into())),
         ];
         for (field, ty, want) in ok {
-            assert_eq!(value(field, ty), Ok(want), "{field:?}");
+            assert_eq!(value(field, &ty), Ok(want), "{field:?}");
         }
-        let uuid = value(Some("00010203-0405-0607-0809-0a0b0c0d0e0f"), Type::Uuid);
+        let uuid = value(Some("00010203-0405-0607-0809-0a0b0c0d0e0f"), &Type::Uuid);
         assert_eq!(uuid, Ok(Value::Bytes((0..16).collect())));
         for (field, ty) in [
             ("1.5", Type::Int),
@@ -272,7 +273,7 @@ mod tests {
             ("abc", Type::Bytes),
             ("0011", Type::Uuid),
         ] {
-            assert!(value(Some(field), ty).is_err(), "{field}");
+            assert!(value(Some(field), &ty).is_err(), "{field}");
         }
     }
 
@@ -292,9 +293,9 @@ mod tests {
             ),
         ];
         for (literal, ty, want) in ok {
-            assert_eq!(sqlite(literal, ty), Ok(want), "{literal}");
+            assert_eq!(sqlite(literal, &ty), Ok(want), "{literal}");
         }
-        assert!(sqlite("1.5", Type::Int).is_err());
-        assert!(sqlite("X'00'", Type::Text).is_err());
+        assert!(sqlite("1.5", &Type::Int).is_err());
+        assert!(sqlite("X'00'", &Type::Text).is_err());
     }
 }

@@ -408,3 +408,209 @@ fn keys_sort_like_values() {
         }
     }
 }
+
+impl Db {
+    /// The rows as text, each value as `CAST(v AS TEXT)` gives it.
+    fn show(&mut self, sql: &str) -> Vec<String> {
+        let rows = self.run(sql, &[]).unwrap();
+        let cell = |v: &Value| kontor_ir::value::to_text(v).unwrap_or_else(|| "NULL".into());
+        rows.iter()
+            .map(|r| r.iter().map(cell).collect::<Vec<_>>().join("|"))
+            .collect()
+    }
+
+    fn fails(&mut self, sql: &str) -> QueryError {
+        self.run(sql, &[]).unwrap_err()
+    }
+}
+
+#[test]
+fn numbers_of_every_kind() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.m (id INT PRIMARY KEY, price DECIMAL(8, 2), qty SMALLINT, ratio DOUBLE PRECISION)",
+        "INSERT INTO s.m (id, price, qty, ratio) VALUES (1, 9.5, 3, 0.25), (2, 10, 1, 1e3), (3, 0.125, 2, -1.5)",
+    ]);
+    // Decimals round to the column's scale and keep it.
+    db.check("SELECT count(*) FROM s.m", &[&[Int(3)]]);
+    assert_eq!(
+        db.show("SELECT price FROM s.m ORDER BY id"),
+        ["9.50", "10.00", "0.13"]
+    );
+    assert_eq!(
+        db.show("SELECT price * qty, price / 3, price + ratio FROM s.m WHERE id = 1"),
+        ["28.50|3.1666666666666667|9.75"]
+    );
+    assert_eq!(
+        db.show("SELECT sum(price), max(ratio), min(price) FROM s.m"),
+        ["19.63|1000|0.13"]
+    );
+    // Numbers of different kinds compare and group by value.
+    assert_eq!(
+        db.show("SELECT id FROM s.m WHERE price = 10 AND ratio > 999"),
+        ["2"]
+    );
+    assert_eq!(
+        db.show("SELECT DISTINCT column1 FROM (VALUES (1), (1.0), (1e0)) v")
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.show("SELECT 7 / 2, 7.0 / 2, 7 % 3, -2.5e0 * 2, 1.0 / 3"),
+        ["3|3.5000000000000000|1|-5|0.33333333333333333333"]
+    );
+    assert_eq!(
+        db.fails("INSERT INTO s.m (id, price) VALUES (4, 1000000)"),
+        QueryError::Range
+    );
+    assert_eq!(
+        db.fails("INSERT INTO s.m (id, qty) VALUES (4, 40000)"),
+        QueryError::Range
+    );
+    assert_eq!(
+        db.fails("INSERT INTO s.m (id, qty) VALUES (4, 'x')"),
+        QueryError::Type
+    );
+    assert_eq!(db.fails("SELECT 1e300 * 1e300"), QueryError::Range);
+    assert_eq!(db.fails("SELECT 1.5 / 0"), QueryError::Range);
+    // Floats and decimals round to integers as PostgreSQL does.
+    assert_eq!(
+        db.show("SELECT CAST(2.5 AS INT), CAST(2.5e0 AS INT), CAST(-0.5 AS INT)"),
+        ["3|2|-1"]
+    );
+}
+
+#[test]
+fn dates_times_and_intervals() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.e (day DATE, at TIMESTAMP, PRIMARY KEY (day, at))",
+        "INSERT INTO s.e (day, at) VALUES ('2024-01-31', '2024-01-31 23:30'), (DATE '2024-02-29', TIMESTAMP '2024-03-01 00:00:01.5')",
+    ]);
+    assert_eq!(
+        db.show(
+            "SELECT day + 1, day - DATE '2024-01-01', at + INTERVAL '1 month' FROM s.e ORDER BY day"
+        ),
+        [
+            "2024-02-01|30|2024-02-29 23:30:00",
+            "2024-03-01|59|2024-04-01 00:00:01.5",
+        ]
+    );
+    assert_eq!(
+        db.show("SELECT max(at) - min(at), max(day) FROM s.e"),
+        ["29 days 00:30:01.5|2024-02-29"]
+    );
+    // Text in a date's place is read as one.
+    assert_eq!(
+        db.show("SELECT day FROM s.e WHERE day > '2024-02-01'"),
+        ["2024-02-29"]
+    );
+    assert_eq!(
+        db.show("SELECT at::date, at::time FROM s.e WHERE day = '2024-01-31'"),
+        ["2024-01-31|23:30:00"]
+    );
+    assert_eq!(
+        db.show("SELECT TIMESTAMP WITH TIME ZONE '2024-01-01 12:00+05:30', INTERVAL '1 day' * 1.5, INTERVAL '1 mon' = INTERVAL '30 days'"),
+        ["2024-01-01 06:30:00+00|1 day 12:00:00|true"]
+    );
+    assert_eq!(
+        db.fails("INSERT INTO s.e (day, at) VALUES ('2024-02-30', '2024-01-01')"),
+        QueryError::Format
+    );
+    assert_eq!(db.fails("SELECT DATE '9999-12-31' + 1"), QueryError::Range);
+}
+
+#[test]
+fn text_arrays_and_casts() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.t (code CHAR(3) PRIMARY KEY, name VARCHAR(5), tags TEXT[])",
+        "INSERT INTO s.t (code, name, tags) VALUES ('a', 'Ann', ARRAY['x', 'y z']), ('bc', NULL, '{}')",
+    ]);
+    assert_eq!(
+        db.show("SELECT code, tags, tags[2], tags[3] FROM s.t ORDER BY code"),
+        ["a  |{x,\"y z\"}|y z|NULL", "bc |{}|NULL|NULL",]
+    );
+    assert_eq!(
+        db.fails("INSERT INTO s.t (code, name) VALUES ('d', 'toolong')"),
+        QueryError::Range
+    );
+    assert_eq!(
+        db.show("SELECT CAST('toolong' AS VARCHAR(3)), CAST(12.5 AS TEXT), '42'::int + 1"),
+        ["too|12.5|43"]
+    );
+    assert_eq!(db.fails("SELECT ARRAY[1, 'a']"), QueryError::Type);
+    assert_eq!(db.fails("SELECT 'x'::int"), QueryError::Format);
+}
+
+#[test]
+fn new_types_are_keys_in_order() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.d (k DECIMAL PRIMARY KEY)",
+        "CREATE TABLE s.f (k FLOAT PRIMARY KEY)",
+        "CREATE TABLE s.t (k TIMESTAMPTZ PRIMARY KEY)",
+    ]);
+    let decimals = [
+        "-1000", "-1.5", "-1.25", "-0.001", "0", "0.001", "0.5", "1", "1.25", "10", "99.99", "1e20",
+    ];
+    for d in decimals.iter().rev() {
+        db.run(&format!("INSERT INTO s.d (k) VALUES ({d})"), &[])
+            .unwrap();
+    }
+    // 1.0 is the key 1, which is there already.
+    assert!(db.run("INSERT INTO s.d (k) VALUES (1.0)", &[]).is_ok());
+    let keys: Vec<Vec<u8>> = db.rows.keys().cloned().collect();
+    let shown = db.show("SELECT k FROM s.d");
+    let want: Vec<String> = decimals
+        .iter()
+        .map(|d| {
+            kontor_ir::value::to_text(&Value::Decimal(
+                kontor_ir::Decimal::parse(d).unwrap().trim(),
+            ))
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(shown, want, "stored order");
+    assert!(keys.is_sorted());
+    assert_eq!(
+        db.show("SELECT k FROM s.d WHERE k > 0.5 AND k <= 10"),
+        ["1", "1.25", "10"]
+    );
+    // From 0.5, which the filter leaves out.
+    assert_eq!(db.loaded, 4);
+    for x in [
+        "'NaN'::float",
+        "1e308",
+        "-1e308",
+        "'-Infinity'::float",
+        "0",
+        "-0.0e0",
+        "2.5e-300",
+    ] {
+        db.run(&format!("INSERT INTO s.f (k) VALUES ({x})"), &[])
+            .unwrap_or_default();
+    }
+    assert_eq!(
+        db.show("SELECT k FROM s.f"),
+        ["-Infinity", "-1e+308", "0", "2.5e-300", "1e+308", "NaN"]
+    );
+    for t in [
+        "2024-01-01 00:00+01",
+        "1969-12-31 23:59:59.999999Z",
+        "0001-01-01",
+        "9999-12-31 23:59:59",
+    ] {
+        db.run(&format!("INSERT INTO s.t (k) VALUES ('{t}')"), &[])
+            .unwrap();
+    }
+    assert_eq!(
+        db.show("SELECT k FROM s.t"),
+        [
+            "0001-01-01 00:00:00+00",
+            "1969-12-31 23:59:59.999999+00",
+            "2023-12-31 23:00:00+00",
+            "9999-12-31 23:59:59+00",
+        ]
+    );
+}

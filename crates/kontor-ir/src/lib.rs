@@ -16,12 +16,14 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::string::String;
+use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 use core::fmt;
 
 mod tree;
+pub mod value;
 pub use tree::Node;
+pub use value::{Decimal, Float, Interval};
 
 /// Why something is not a query.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +57,22 @@ pub enum Value {
     Text(String),
     /// Bytes, or a UUID.
     Bytes(Vec<u8>),
+    /// An exact decimal number.
+    Decimal(Decimal),
+    /// A 64-bit floating-point number.
+    Float(Float),
+    /// A date: days since 1970-01-01.
+    Date(i32),
+    /// A time of day: microseconds since midnight.
+    Time(i64),
+    /// A date and time without a time zone: microseconds since 1970-01-01.
+    Timestamp(i64),
+    /// An instant: microseconds since 1970-01-01 00:00 UTC.
+    TimestampTz(i64),
+    /// A length of time.
+    Interval(Interval),
+    /// Values of one type, in order.
+    Array(Vec<Self>),
 }
 
 /// Defines an enum whose variants have names in queries.
@@ -80,19 +98,72 @@ macro_rules! named {
     };
 }
 
-named! {
-    /// A column's type.
-    Type {
-        /// True or false.
-        Bool = "bool",
-        /// A 64-bit signed number.
-        Int = "int",
-        /// Text.
-        Text = "text",
-        /// Bytes.
-        Bytes = "bytes",
-        /// A UUID: 16 bytes.
-        Uuid = "uuid",
+/// A column's type.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Type {
+    /// True or false.
+    Bool,
+    /// A number from -32768 to 32767.
+    SmallInt,
+    /// A 64-bit signed number.
+    Int,
+    /// An exact decimal, with its precision and scale if they are limited.
+    Decimal(Option<(u8, u8)>),
+    /// A 64-bit floating-point number.
+    Float,
+    /// Text.
+    Text,
+    /// Text of at most so many characters.
+    Varchar(u32),
+    /// Text of so many characters, padded with spaces.
+    Char(u32),
+    /// Bytes.
+    Bytes,
+    /// A UUID: 16 bytes.
+    Uuid,
+    /// A date.
+    Date,
+    /// A time of day.
+    Time,
+    /// A date and time without a time zone.
+    Timestamp,
+    /// An instant, shown in UTC.
+    TimestampTz,
+    /// A length of time.
+    Interval,
+    /// Arrays of values of a type.
+    Array(Box<Self>),
+}
+
+/// Names of the types without parameters.
+const TYPES: &[(&str, Type)] = &[
+    ("bool", Type::Bool),
+    ("smallint", Type::SmallInt),
+    ("int", Type::Int),
+    ("decimal", Type::Decimal(None)),
+    ("float", Type::Float),
+    ("text", Type::Text),
+    ("bytes", Type::Bytes),
+    ("uuid", Type::Uuid),
+    ("date", Type::Date),
+    ("time", Type::Time),
+    ("timestamp", Type::Timestamp),
+    ("timestamptz", Type::TimestampTz),
+    ("interval", Type::Interval),
+];
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Decimal(Some((p, s))) => write!(f, "decimal({p}, {s})"),
+            Self::Varchar(n) => write!(f, "varchar({n})"),
+            Self::Char(n) => write!(f, "char({n})"),
+            Self::Array(t) => write!(f, "{t}[]"),
+            t => {
+                let name = TYPES.iter().find(|(_, x)| x == t).map_or("?", |(n, _)| n);
+                f.write_str(name)
+            }
+        }
     }
 }
 
@@ -149,6 +220,12 @@ named! {
         Case = "case",
         /// Who runs the query, as bytes.
         Principal = "current-principal",
+        /// A number, unchanged.
+        Plus = "plus",
+        /// An array of the values.
+        MakeArray = "make-array",
+        /// An array's element, counted from 1, or null outside it.
+        Element = "element",
     }
 }
 
@@ -219,6 +296,8 @@ pub enum Expr {
     Exists(Box<Query>),
     /// Whether a value is in a query's only column.
     Within(Box<Self>, Box<Query>),
+    /// A value converted to a type.
+    Cast(Box<Self>, Type),
 }
 
 /// An expression and the name of its result.
@@ -450,12 +529,28 @@ impl Ir for Table {
 
 impl Ir for Value {
     fn node(&self) -> Node {
+        let text = |head: &str, s: String| call(head, [Node::Text(s)]);
         match self {
             Self::Null => Node::Null,
             Self::Bool(b) => Node::Bool(*b),
             Self::Int(n) => Node::Int(*n),
             Self::Text(s) => Node::Text(s.clone()),
             Self::Bytes(b) => Node::Bytes(b.clone()),
+            Self::Decimal(d) => text("decimal", d.to_string()),
+            Self::Float(x) => text("float", x.to_string()),
+            Self::Date(d) => text("date", value::format_date(*d)),
+            Self::Time(t) => text("time", value::format_time(*t)),
+            Self::Timestamp(t) => text("timestamp", value::format_timestamp(*t)),
+            Self::TimestampTz(t) => text("timestamptz", value::format_timestamp(*t)),
+            Self::Interval(i) => call(
+                "interval",
+                [
+                    Node::Int(i.months.into()),
+                    Node::Int(i.days.into()),
+                    Node::Int(i.micros),
+                ],
+            ),
+            Self::Array(a) => call("array", nodes(a)),
         }
     }
 
@@ -466,7 +561,95 @@ impl Ir for Value {
             Node::Int(n) => Self::Int(*n),
             Node::Text(s) => Self::Text(s.clone()),
             Node::Bytes(b) => Self::Bytes(b.clone()),
-            Node::Name(_) | Node::List(_) => return Err(IrError::Shape),
+            Node::Name(_) => return Err(IrError::Shape),
+            Node::List(_) => {
+                let v = match head(n)? {
+                    ("decimal", [Node::Text(s)]) => Decimal::parse(s).map(Self::Decimal),
+                    ("float", [Node::Text(s)]) => Float::parse(s).map(Self::Float),
+                    ("date", [Node::Text(s)]) => value::parse_date(s).map(Self::Date),
+                    ("time", [Node::Text(s)]) => value::parse_time(s).map(Self::Time),
+                    ("timestamp", [Node::Text(s)]) => {
+                        value::parse_timestamp(s, false).map(Self::Timestamp)
+                    }
+                    ("timestamptz", [Node::Text(s)]) => {
+                        value::parse_timestamp(s, false).map(Self::TimestampTz)
+                    }
+                    ("interval", [Node::Int(m), Node::Int(d), Node::Int(us)]) => {
+                        let part = |n: &i64| i32::try_from(*n).ok();
+                        part(m).zip(part(d)).map(|(months, days)| {
+                            Self::Interval(Interval {
+                                months,
+                                days,
+                                micros: *us,
+                            })
+                        })
+                    }
+                    ("array", items) => return all(items).map(Self::Array),
+                    _ => None,
+                };
+                // Each value has one form: 1.50 is not 1.5.
+                return v.filter(|v| v.node() == *n).ok_or(IrError::Shape);
+            }
+        })
+    }
+}
+
+/// Heads of lists that are values.
+const VALUES: &[&str] = &[
+    "decimal",
+    "float",
+    "date",
+    "time",
+    "timestamp",
+    "timestamptz",
+    "interval",
+    "array",
+];
+
+impl Ir for Type {
+    fn node(&self) -> Node {
+        let int = |n: u32| Node::Int(n.into());
+        match self {
+            Self::Decimal(Some((p, s))) => call("decimal", [int((*p).into()), int((*s).into())]),
+            Self::Varchar(n) => call("varchar", [int(*n)]),
+            Self::Char(n) => call("char", [int(*n)]),
+            Self::Array(t) => call("array", [t.node()]),
+            t => Node::name(TYPES.iter().find(|(_, x)| x == t).map_or("?", |(n, _)| n)),
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let small = |n: &i64| {
+            u8::try_from(*n)
+                .ok()
+                .filter(|n| (1..=value::PRECISION).contains(n))
+        };
+        let length = |n: &i64| {
+            u32::try_from(*n)
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or(IrError::Shape)
+        };
+        Ok(match n {
+            Node::Name(s) => TYPES
+                .iter()
+                .find(|(name, _)| name == s)
+                .map(|(_, t)| t.clone())
+                .ok_or(IrError::Shape)?,
+            _ => match head(n)? {
+                ("decimal", [Node::Int(p), Node::Int(s)]) => {
+                    let p = small(p).ok_or(IrError::Shape)?;
+                    let s = u8::try_from(*s)
+                        .ok()
+                        .filter(|s| *s <= p)
+                        .ok_or(IrError::Shape)?;
+                    Self::Decimal(Some((p, s)))
+                }
+                ("varchar", [Node::Int(n)]) => Self::Varchar(length(n)?),
+                ("char", [Node::Int(n)]) => Self::Char(length(n)?),
+                ("array", [t]) => Self::Array(Box::new(Self::read(t)?)),
+                _ => return Err(IrError::Shape),
+            },
         })
     }
 }
@@ -481,13 +664,15 @@ impl Ir for Expr {
             Self::Scalar(q) => call("scalar", [q.node()]),
             Self::Exists(q) => call("exists", [q.node()]),
             Self::Within(e, q) => call("within", [e.node(), q.node()]),
+            Self::Cast(e, t) => call("cast", [e.node(), t.node()]),
         }
     }
 
     fn read(n: &Node) -> Result<Self, IrError> {
         match n {
             Node::Name(s) => return Ok(Self::Column(s.clone())),
-            Node::List(_) => {}
+            Node::List(l) if !matches!(l.first(), Some(Node::Name(h)) if VALUES.contains(&h.as_str())) =>
+                {}
             _ => return Value::read(n).map(Self::Value),
         }
         Ok(match head(n)? {
@@ -497,6 +682,7 @@ impl Ir for Expr {
             ("scalar", [q]) => Self::Scalar(Box::new(Query::read(q)?)),
             ("exists", [q]) => Self::Exists(Box::new(Query::read(q)?)),
             ("within", [e, q]) => Self::Within(Box::new(Self::read(e)?), Box::new(Query::read(q)?)),
+            ("cast", [e, t]) => Self::Cast(Box::new(Self::read(e)?), Type::read(t)?),
             (op, args) => Self::Call(Op::named(op).ok_or(IrError::Shape)?, all(args)?),
         })
     }
@@ -617,8 +803,7 @@ impl Ir for Step {
 impl Ir for Column {
     fn node(&self) -> Node {
         let null = self.nullable.then(|| Node::name("nullable"));
-        let ty = Node::name(self.ty.name());
-        list([self.name.node(), ty].into_iter().chain(null))
+        list([self.name.node(), self.ty.node()].into_iter().chain(null))
     }
 
     fn read(n: &Node) -> Result<Self, IrError> {
@@ -629,7 +814,7 @@ impl Ir for Column {
         };
         Ok(Self {
             name: String::read(name)?,
-            ty: one_of(ty, Type::named)?,
+            ty: Type::read(ty)?,
             nullable,
         })
     }

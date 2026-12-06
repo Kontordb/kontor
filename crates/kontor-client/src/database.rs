@@ -12,7 +12,7 @@ use core::fmt;
 
 use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::{CipherSuite, CryptoError, Label, hash};
-use kontor_ir::{Statement, Table, Value};
+use kontor_ir::{Ir as _, Statement, Table, Value};
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Mode, Schema};
@@ -175,6 +175,9 @@ pub fn subject(kind: &str, v: &Value) -> Vec<u8> {
         Value::Int(n) => (2, n.to_be_bytes().to_vec()),
         Value::Text(s) => (3, s.as_bytes().to_vec()),
         Value::Bytes(b) => (4, b.clone()),
+        // Equal decimals name one subject, whatever their scale.
+        Value::Decimal(d) => (5, Value::Decimal(d.trim()).node().encode()),
+        v => (5, v.node().encode()),
     };
     let len = u32::try_from(kind.len()).unwrap_or(u32::MAX);
     [

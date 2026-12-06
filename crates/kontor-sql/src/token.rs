@@ -13,6 +13,8 @@ pub(crate) enum Token {
     Quoted(String),
     /// A number, without a sign.
     Int(u64),
+    /// A number with a point or an exponent, as written.
+    Number(String),
     Text(String),
     Bytes(Vec<u8>),
     /// `$1`.
@@ -23,7 +25,8 @@ pub(crate) enum Token {
 
 /// Longer ones first.
 const SYMBOLS: &[&str] = &[
-    "<>", "!=", "<=", ">=", "||", "(", ")", ",", ".", ";", "+", "-", "*", "/", "%", "<", ">", "=",
+    "<>", "!=", "<=", ">=", "||", "::", "(", ")", "[", "]", ",", ".", ";", "+", "-", "*", "/", "%",
+    "<", ">", "=",
 ];
 
 /// The tokens and where each starts.
@@ -106,6 +109,40 @@ impl<'a> Lexer<'a> {
         digits.parse().map_err(|_| e)
     }
 
+    /// `12`, `1.5`, `.5`, `1e3`, `2.5E-4`.
+    fn numeric(&mut self) -> Result<Token, SqlError> {
+        let e = self.error("a number");
+        let start = self.rest;
+        self.run(|c| c.is_ascii_digit());
+        let mut plain = true;
+        if let Some(r) = self.rest.strip_prefix('.') {
+            self.rest = r;
+            self.run(|c| c.is_ascii_digit());
+            plain = false;
+        }
+        if let Some(r) = self.rest.strip_prefix(['e', 'E']) {
+            let r = r.strip_prefix(['+', '-']).unwrap_or(r);
+            if !r.starts_with(|c: char| c.is_ascii_digit()) {
+                return Err(e);
+            }
+            self.rest = r;
+            self.run(|c| c.is_ascii_digit());
+            plain = false;
+        }
+        if self
+            .rest
+            .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            return Err(e);
+        }
+        let text = start.strip_suffix(self.rest).unwrap_or("");
+        if plain {
+            text.parse().map(Token::Int).map_err(|_| e)
+        } else {
+            Ok(Token::Number(text.into()))
+        }
+    }
+
     fn token(&mut self) -> Result<Token, SqlError> {
         let Some(first) = self.rest.chars().next() else {
             return Ok(Token::End);
@@ -116,8 +153,10 @@ impl<'a> Lexer<'a> {
             self.rest = r;
             return unhex(&self.quoted('\'')?).map(Token::Bytes).ok_or(e);
         }
-        if first.is_ascii_digit() {
-            return self.number().map(Token::Int);
+        let point_digit =
+            first == '.' && self.rest.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
+        if first.is_ascii_digit() || point_digit {
+            return self.numeric();
         }
         if first.is_alphabetic() || first == '_' {
             let word = self.run(|c| c.is_alphanumeric() || c == '_');

@@ -8,6 +8,16 @@ statement = query / insert / update / delete / create-keyspace / create-table
 name  = #6.39(tstr)                 ; an identifier
 table = name                        ; "keyspace.name"
 value = null / bool / int64 / tstr / bstr
+      / [h<"decimal">, tstr]        ; "-12.50": at most 38 digits
+      / [h<"float">, tstr]          ; PostgreSQL's text form: "1.5", "1e+20", "NaN"
+      / [h<"date">, tstr]           ; "2024-01-02"
+      / [h<"time">, tstr]           ; "13:05:00.25"
+      / [h<"timestamp">, tstr]      ; "2024-01-02 13:05:00"
+      / [h<"timestamptz">, tstr]    ; the same, in UTC
+      / [h<"interval">, int32, int32, int64] ; months, days, microseconds
+      / [h<"array">, * value]
+; Each value has one form: the one that it prints as.
+int32 = -2147483648..2147483647
 int64 = -9223372036854775808..9223372036854775807
 count = 0..9223372036854775807
 
@@ -21,7 +31,13 @@ create-table     = [h<"create-table">, table, [* column],
                     [h<"key">, * name], [h<"check">, * expr],
                     [h<"sealed">, * name], [h<"subject">, ? name]]
 column           = [name, type, ? h<"nullable">]
-type             = h<"bool"> / h<"int"> / h<"text"> / h<"bytes"> / h<"uuid">
+type             = h<"bool"> / h<"smallint"> / h<"int"> / h<"decimal"> / h<"float">
+                 / h<"text"> / h<"bytes"> / h<"uuid"> / h<"date"> / h<"time">
+                 / h<"timestamp"> / h<"timestamptz"> / h<"interval">
+                 / [h<"decimal">, 1..38, 0..38]   ; precision, then scale
+                 / [h<"varchar">, 1..4294967295]
+                 / [h<"char">, 1..4294967295]
+                 / [h<"array">, type]
 create-policy    = [h<"create-policy">, name, table, action, expr, enforced]
 action           = h<"all"> / h<"select"> / h<"insert"> / h<"update">
                  / h<"delete">
@@ -48,11 +64,12 @@ expr = value
      / [h<"scalar">, query]
      / [h<"exists">, query]
      / [h<"within">, expr, query]
+     / [h<"cast">, expr, type]
      / [op, * expr]
 op   = h<"="> / h<"<>"> / h<"<"> / h<"<="> / h<">"> / h<">="> / h<"+"> / h<"-">
      / h<"*"> / h<"/"> / h<"%"> / h<"and"> / h<"or"> / h<"not"> / h<"is-null">
      / h<"in"> / h<"concat"> / h<"like"> / h<"lower"> / h<"upper">
      / h<"length"> / h<"abs"> / h<"coalesce"> / h<"case">
-     / h<"current-principal">
+     / h<"current-principal"> / h<"plus"> / h<"make-array"> / h<"element">
 
 h<text> = #6.39(text)

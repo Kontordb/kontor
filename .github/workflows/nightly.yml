@@ -52,6 +52,9 @@ jobs:
         run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml) fuzz run wire -- -max_total_time=900
       - name: Fuzz the query decoders for 10 minutes
         run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml) fuzz run ir -- -max_total_time=600
+      - name: Fuzz SQL and the text forms of values for 10 minutes
+        working-directory: fuzz
+        run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml) fuzz run sql -- -max_total_time=600 -dict=sql.dict
       - name: Keep crashing inputs
         if: failure()
         uses: actions/upload-artifact@v7

@@ -72,6 +72,18 @@ const GOOD: &[(&str, &str)] = &[
         "(create-table b.staff ((id int) (who int)) (key id) (check) (sealed) (subject who person))",
     ),
     (
+        "CREATE TABLE a.t (id BIGINT PRIMARY KEY, price NUMERIC(10, 2), ratio DOUBLE PRECISION, small INT2, code CHAR(3), name VARCHAR(20), at TIMESTAMP WITH TIME ZONE, day DATE, span INTERVAL, tags TEXT[], nums INT ARRAY)",
+        "(create-table a.t ((id int) (price (decimal 10 2) nullable) (ratio float nullable) (small smallint nullable) (code (char 3) nullable) (name (varchar 20) nullable) (at timestamptz nullable) (day date nullable) (span interval nullable) (tags (array text) nullable) (nums (array int) nullable)) (key id) (check) (sealed) (subject))",
+    ),
+    (
+        "SELECT 1.50, .5, 2.5e-3, -1.5, DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05.5', TIMESTAMP WITH TIME ZONE '2024-01-02 03:04+02', INTERVAL '3' DAY, TIME '12:00'",
+        "(select (values () ()) (project (column1 (decimal \"1.50\")) (column2 (decimal \"0.5\")) (column3 (float \"0.0025\")) (column4 (decimal \"-1.5\")) (column5 (date \"2024-01-02\")) (column6 (timestamp \"2024-01-02 03:04:05.5\")) (column7 (timestamptz \"2024-01-02 01:04:00\")) (column8 (interval 0 3 0)) (column9 (time \"12:00:00\"))))",
+    ),
+    (
+        "SELECT CAST(x AS DECIMAL(5, 2)), x::text, ARRAY[1, 2][1], +x FROM a.b",
+        "(select (scan a.b b) (project (column1 (cast x (decimal 5 2))) (column2 (cast x text)) (column3 (element (make-array 1 2) 1)) (column4 (plus x))))",
+    ),
+    (
         "CREATE PARTITION OF b.orders FOR ('eu')",
         "(create-partition b.orders (\"eu\"))",
     ),
@@ -112,7 +124,17 @@ fn refuses_the_rest() {
         ("SELECT 1; SELECT 2", 10),
         ("UPDATE a.b SET x = max(x)", 23),
         ("CREATE TABLE a.b (x INT)", 24),
-        ("CREATE TABLE a.b (x DECIMAL PRIMARY KEY)", 20),
+        ("CREATE TABLE a.b (x MONEY PRIMARY KEY)", 20),
+        ("CREATE TABLE a.b (x DECIMAL(39) PRIMARY KEY)", 28),
+        ("CREATE TABLE a.b (x DECIMAL(5, 6) PRIMARY KEY)", 31),
+        ("CREATE TABLE a.b (x INT[][] PRIMARY KEY)", 25),
+        ("CREATE TABLE a.b (x TIME WITH TIME ZONE PRIMARY KEY)", 25),
+        ("SELECT DATE '2023-02-29'", 12),
+        ("SELECT INTERVAL '1 fortnight'", 16),
+        ("SELECT 1e999", 7),
+        ("SELECT 1.5x", 7),
+        ("SELECT 1e", 7),
+        ("SELECT CAST(1 AS money)", 17),
         ("CREATE KEYSPACE a MODE MERGEABLE", 23),
         // Nobody should take it for more than it is (D-79).
         ("CREATE POLICY p ON a.b USING (true)", 35),

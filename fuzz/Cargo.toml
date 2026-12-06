@@ -15,6 +15,7 @@ libfuzzer-sys = "0.4"
 kontor-caps = { path = "../crates/kontor-caps" }
 kontor-crypto = { path = "../crates/kontor-crypto" }
 kontor-ir = { path = "../crates/kontor-ir" }
+kontor-sql = { path = "../crates/kontor-sql" }
 kontor-log = { path = "../crates/kontor-log" }
 kontor-node = { path = "../crates/kontor-node" }
 kontor-page = { path = "../crates/kontor-page" }
@@ -41,6 +42,13 @@ bench = false
 [[bin]]
 name = "ir"
 path = "fuzz_targets/ir.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql"
+path = "fuzz_targets/sql.rs"
 test = false
 doc = false
 bench = false

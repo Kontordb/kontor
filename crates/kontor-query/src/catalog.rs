@@ -148,7 +148,7 @@ impl Catalog {
             Statement::CreatePartition(table, values, _) => {
                 let t = self.table(table)?;
                 let types = t.sealed.iter().filter_map(|i| t.schema.columns.get(*i));
-                let fit = types.zip(values).all(|(c, v)| fits(c.ty, v));
+                let fit = types.zip(values).all(|(c, v)| fits(&c.ty, v));
                 if t.sealed.is_empty() || t.sealed.len() != values.len() || !fit {
                     return Err(QueryError::Type);
                 }

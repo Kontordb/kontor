@@ -54,6 +54,8 @@ pub enum QueryError {
     Depth,
     /// The stored form of something is malformed.
     Corrupt,
+    /// Text is not in the form a type needs.
+    Format,
 }
 
 impl fmt::Display for QueryError {
@@ -63,6 +65,16 @@ impl fmt::Display for QueryError {
 }
 
 impl core::error::Error for QueryError {}
+
+impl From<kontor_ir::value::ValueError> for QueryError {
+    fn from(e: kontor_ir::value::ValueError) -> Self {
+        match e {
+            kontor_ir::value::ValueError::Type => Self::Type,
+            kontor_ir::value::ValueError::Range => Self::Range,
+            kontor_ir::value::ValueError::Format => Self::Format,
+        }
+    }
+}
 
 impl From<IrError> for QueryError {
     fn from(_: IrError) -> Self {

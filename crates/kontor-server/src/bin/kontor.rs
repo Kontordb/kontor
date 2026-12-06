@@ -461,7 +461,7 @@ impl Device {
         // Subjects have types: the person could be any of these.
         let mut values = vec![Value::Text(who.into())];
         values.extend(who.parse().ok().map(Value::Int));
-        values.extend(import::value(Some(who), Type::Uuid).ok());
+        values.extend(import::value(Some(who), &Type::Uuid).ok());
         let mut shredded = 0usize;
         for v in &values {
             let n = Box::pin(db.forget(&self.me, kind, v)).await?;
@@ -544,8 +544,8 @@ impl Device {
                 let mut row = Vec::with_capacity(fields.len());
                 for (f, c) in fields.iter().zip(&order) {
                     let v = match sqlite {
-                        None => import::value(f.as_deref(), c.ty),
-                        Some(_) => import::sqlite(f.as_deref().unwrap_or_default(), c.ty),
+                        None => import::value(f.as_deref(), &c.ty),
+                        Some(_) => import::sqlite(f.as_deref().unwrap_or_default(), &c.ty),
                     };
                     row.push(v.map_err(|e| format!("line {at}, column {}: {e}", c.name))?);
                 }
@@ -737,6 +737,7 @@ fn text(v: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Text(s) => s.clone(),
         Value::Bytes(b) => hex(b),
+        v => kontor_ir::value::to_text(v).unwrap_or_default(),
     }
 }
 

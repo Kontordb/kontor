@@ -7,9 +7,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::OnceCell;
-use core::cmp::Reverse;
+use core::cmp::Ordering;
 
-use kontor_ir::{Fold, Op, Value};
+use kontor_ir::value::{self, DAY, Decimal, Float, Interval};
+use kontor_ir::{Fold, Op, Type, Value};
 
 use crate::{QueryError, Row};
 
@@ -23,6 +24,42 @@ pub(crate) enum Expr {
     Scalar(Sub),
     Exists(Sub),
     Within(Box<Self>, Sub),
+    Cast(Box<Self>, Type),
+}
+
+/// Values in SQL's order, for grouping and `DISTINCT`: numbers of different
+/// kinds that are equal are one key.
+#[derive(Clone, Debug)]
+pub(crate) struct Key(pub(crate) Row);
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Key {}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        rows(&self.0, &other.0)
+    }
+}
+
+fn rows(a: &[Value], b: &[Value]) -> Ordering {
+    for (x, y) in a.iter().zip(b) {
+        match value::total(x, y) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// A query inside an expression.
@@ -104,12 +141,159 @@ fn text(v: &Value) -> Result<&str, QueryError> {
 }
 
 /// Compares two values, unless one is null.
-fn compare(a: &Value, b: &Value) -> Result<Option<core::cmp::Ordering>, QueryError> {
-    match (a, b) {
-        (Value::Null, _) | (_, Value::Null) => Ok(None),
-        _ if core::mem::discriminant(a) == core::mem::discriminant(b) => Ok(Some(a.cmp(b))),
-        _ => Err(QueryError::Type),
+fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, QueryError> {
+    value::compare(a, b).map_err(QueryError::from)
+}
+
+fn decimal(v: &Value) -> Option<Decimal> {
+    match v {
+        Value::Int(n) => Some(Decimal::from_int(*n)),
+        Value::Decimal(d) => Some(*d),
+        _ => None,
     }
+}
+
+fn float(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(n) => Some(value::int_to_f64(*n)),
+        Value::Decimal(d) => Some(d.to_f64()),
+        Value::Float(x) => Some(x.get()),
+        _ => None,
+    }
+}
+
+/// A float result. Overflow and division by zero are errors, as in
+/// PostgreSQL; NaN in gives NaN out.
+fn floats(op: Op, a: f64, b: f64) -> Result<Value, QueryError> {
+    let x = match op {
+        Op::Add => a + b,
+        Op::Sub => a - b,
+        Op::Mul => a * b,
+        Op::Div if b == 0.0 => return Err(QueryError::Range),
+        Op::Div => a / b,
+        _ => return Err(QueryError::Type),
+    };
+    if x.is_infinite() && a.is_finite() && b.is_finite() {
+        return Err(QueryError::Range);
+    }
+    Ok(Value::Float(Float::new(x)))
+}
+
+fn timestamp(v: Option<i64>) -> Result<i64, QueryError> {
+    v.filter(|t| value::in_range(*t)).ok_or(QueryError::Range)
+}
+
+/// Arithmetic on two values that are not null.
+fn arith(op: Op, a: &Value, b: &Value) -> Result<Value, QueryError> {
+    use Value::{Date, Int, Interval as Iv, Time, Timestamp, TimestampTz};
+    let range = QueryError::Range;
+    let int = |n: Option<i64>| n.map(Value::Int).ok_or(range.clone());
+    let numeric = |v: &Value| matches!(v, Int(_) | Value::Decimal(_) | Value::Float(_));
+    let same = |t: &Value, n: i64| match t {
+        TimestampTz(_) => TimestampTz(n),
+        _ => Timestamp(n),
+    };
+    let midnight = |d: &i32| i64::from(*d).checked_mul(DAY).ok_or(range.clone());
+    Ok(match (op, a, b) {
+        (Op::Add, Int(x), Int(y)) => int(x.checked_add(*y))?,
+        (Op::Sub, Int(x), Int(y)) => int(x.checked_sub(*y))?,
+        (Op::Mul, Int(x), Int(y)) => int(x.checked_mul(*y))?,
+        (Op::Div, Int(x), Int(y)) => int(x.checked_div(*y))?,
+        (Op::Rem, Int(x), Int(y)) => int(x.checked_rem(*y))?,
+        (_, Value::Float(_), _) | (_, _, Value::Float(_)) if numeric(a) && numeric(b) => floats(
+            op,
+            float(a).ok_or(QueryError::Type)?,
+            float(b).ok_or(QueryError::Type)?,
+        )?,
+        (_, _, _) if numeric(a) && numeric(b) => {
+            let (x, y) = (
+                decimal(a).ok_or(QueryError::Type)?,
+                decimal(b).ok_or(QueryError::Type)?,
+            );
+            let d = match op {
+                Op::Add => x.checked_add(y),
+                Op::Sub => x.checked_sub(y),
+                Op::Mul => x.checked_mul(y),
+                Op::Div => x.checked_div(y),
+                Op::Rem => x.checked_rem(y),
+                _ => return Err(QueryError::Type),
+            };
+            Value::Decimal(d.ok_or(range)?)
+        }
+        (Op::Add, Date(d), Int(n)) | (Op::Add, Int(n), Date(d)) => {
+            let d = i64::from(*d).checked_add(*n);
+            let d = d.and_then(|d| i32::try_from(d).ok());
+            Date(
+                d.filter(|d| (value::MIN_DATE..=value::MAX_DATE).contains(d))
+                    .ok_or(range)?,
+            )
+        }
+        (Op::Sub, Date(d), Int(n)) => {
+            let d = i64::from(*d).checked_sub(*n);
+            let d = d.and_then(|d| i32::try_from(d).ok());
+            Date(
+                d.filter(|d| (value::MIN_DATE..=value::MAX_DATE).contains(d))
+                    .ok_or(range)?,
+            )
+        }
+        (Op::Sub, Date(x), Date(y)) => Int(i64::from(*x).saturating_sub(i64::from(*y))),
+        (Op::Add, Date(d), Iv(i)) | (Op::Add, Iv(i), Date(d)) => {
+            Timestamp(timestamp(value::add_interval(midnight(d)?, *i))?)
+        }
+        (Op::Sub, Date(d), Iv(i)) => {
+            let i = i.checked_neg().ok_or(range.clone())?;
+            Timestamp(timestamp(value::add_interval(midnight(d)?, i))?)
+        }
+        (Op::Add, Date(d), Time(t)) | (Op::Add, Time(t), Date(d)) => {
+            Timestamp(timestamp(midnight(d)?.checked_add(*t))?)
+        }
+        (Op::Add, t @ (Timestamp(x) | TimestampTz(x)), Iv(i))
+        | (Op::Add, Iv(i), t @ (Timestamp(x) | TimestampTz(x))) => {
+            same(t, timestamp(value::add_interval(*x, *i))?)
+        }
+        (Op::Sub, t @ (Timestamp(x) | TimestampTz(x)), Iv(i)) => {
+            let i = i.checked_neg().ok_or(range.clone())?;
+            same(t, timestamp(value::add_interval(*x, i))?)
+        }
+        (Op::Sub, Timestamp(x), Timestamp(y)) | (Op::Sub, TimestampTz(x), TimestampTz(y)) => {
+            Iv(value::between(*x, *y).ok_or(range)?)
+        }
+        (Op::Add, Time(t), Iv(i)) | (Op::Add, Iv(i), Time(t)) => {
+            Time(t.checked_add(i.micros).ok_or(range)?.rem_euclid(DAY))
+        }
+        (Op::Sub, Time(t), Iv(i)) => Time(t.checked_sub(i.micros).ok_or(range)?.rem_euclid(DAY)),
+        (Op::Sub, Time(x), Time(y)) => Iv(Interval {
+            micros: x.checked_sub(*y).ok_or(range)?,
+            ..Interval::default()
+        }),
+        (Op::Add, Iv(x), Iv(y)) => Iv(x.checked_add(*y).ok_or(range)?),
+        (Op::Sub, Iv(x), Iv(y)) => Iv(x
+            .checked_add(y.checked_neg().ok_or(range.clone())?)
+            .ok_or(range)?),
+        (Op::Mul, Iv(i), n) | (Op::Mul, n, Iv(i)) if numeric(n) => Iv(i
+            .checked_mul(float(n).ok_or(QueryError::Type)?)
+            .ok_or(range)?),
+        (Op::Div, Iv(i), n) if numeric(n) => {
+            let n = float(n).ok_or(QueryError::Type)?;
+            if n == 0.0 {
+                return Err(range);
+            }
+            Iv(i.checked_mul(1.0 / n).ok_or(range)?)
+        }
+        _ => return Err(QueryError::Type),
+    })
+}
+
+/// A value negated.
+fn negate(v: &Value) -> Result<Value, QueryError> {
+    let range = QueryError::Range;
+    Ok(match v {
+        Value::Int(n) => Value::Int(n.checked_neg().ok_or(range)?),
+        Value::Decimal(d) => Value::Decimal(d.checked_neg().ok_or(range)?),
+        Value::Float(x) => Value::Float(Float::new(-x.get())),
+        Value::Interval(i) => Value::Interval(i.checked_neg().ok_or(range)?),
+        _ => return Err(QueryError::Type),
+    })
 }
 
 /// Whether `v` is one of `others`, if that is known.
@@ -137,21 +321,22 @@ pub(crate) fn eval(e: &Expr, env: &Env<'_>) -> Result<Value, QueryError> {
         Expr::Value(v) => Ok(v.clone()),
         Expr::Cell(up, i) => env.cell(*up, *i),
         Expr::Call(op, args) => call(*op, args, env),
-        Expr::Scalar(q) => match rows(q, env)?.as_slice() {
+        Expr::Scalar(q) => match sub_rows(q, env)?.as_slice() {
             [] => Ok(Value::Null),
             [row] => row.first().cloned().ok_or(QueryError::Shape),
             _ => Err(QueryError::Shape),
         },
-        Expr::Exists(q) => Ok(Value::Bool(!rows(q, env)?.is_empty())),
+        Expr::Exists(q) => Ok(Value::Bool(!sub_rows(q, env)?.is_empty())),
         Expr::Within(e, q) => {
             let v = eval(e, env)?;
-            let rows = rows(q, env)?;
+            let rows = sub_rows(q, env)?;
             within(&v, rows.iter().map(|r| r.first().ok_or(QueryError::Shape)))
         }
+        Expr::Cast(e, ty) => value::cast(eval(e, env)?, ty, true).map_err(QueryError::from),
     }
 }
 
-fn rows(q: &Sub, env: &Env<'_>) -> Result<Rc<Vec<Row>>, QueryError> {
+fn sub_rows(q: &Sub, env: &Env<'_>) -> Result<Rc<Vec<Row>>, QueryError> {
     let done = q.same.as_ref().and_then(OnceCell::get);
     if let Some(rows) = done {
         return Ok(Rc::clone(rows));
@@ -215,11 +400,22 @@ fn call(op: Op, args: &[Expr], env: &Env<'_>) -> Result<Value, QueryError> {
     match (op, args.as_slice()) {
         (Op::IsNull, [v]) => return Ok(Value::Bool(*v == Value::Null)),
         (Op::In, [v, others @ ..]) => return within(v, others.iter().map(Ok)),
+        (Op::MakeArray, items) => {
+            // Of one kind, as an array's elements are.
+            let mut known = items.iter().filter(|v| **v != Value::Null);
+            if let Some(first) = known.next() {
+                for v in known {
+                    compare(first, v)?;
+                }
+            }
+            return Ok(Value::Array(args));
+        }
         _ if args.contains(&Value::Null) => return Ok(Value::Null),
         _ => {}
     }
     let int = |n: Option<i64>| n.map(Value::Int).ok_or(QueryError::Range);
     let len = |n: usize| int(i64::try_from(n).ok());
+    let range = || QueryError::Range;
     let is = |f: fn(core::cmp::Ordering) -> bool, a, b| {
         Ok(compare(a, b)?.map_or(Value::Null, |o| Value::Bool(f(o))))
     };
@@ -230,13 +426,31 @@ fn call(op: Op, args: &[Expr], env: &Env<'_>) -> Result<Value, QueryError> {
         (Op::Le, [a, b]) => is(core::cmp::Ordering::is_le, a, b),
         (Op::Gt, [a, b]) => is(core::cmp::Ordering::is_gt, a, b),
         (Op::Ge, [a, b]) => is(core::cmp::Ordering::is_ge, a, b),
-        (Op::Add, [a, b]) => int(number(a)?.checked_add(number(b)?)),
-        (Op::Sub, [a]) => int(number(a)?.checked_neg()),
-        (Op::Sub, [a, b]) => int(number(a)?.checked_sub(number(b)?)),
-        (Op::Mul, [a, b]) => int(number(a)?.checked_mul(number(b)?)),
-        (Op::Div, [a, b]) => int(number(a)?.checked_div(number(b)?)),
-        (Op::Rem, [a, b]) => int(number(a)?.checked_rem(number(b)?)),
-        (Op::Abs, [a]) => int(number(a)?.checked_abs()),
+        (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem, [a, b]) => arith(op, a, b),
+        (Op::Sub, [a]) => negate(a),
+        (Op::Plus, [a]) => match a {
+            Value::Int(_) | Value::Decimal(_) | Value::Float(_) | Value::Interval(_) => {
+                Ok(a.clone())
+            }
+            _ => Err(QueryError::Type),
+        },
+        (Op::Element, [Value::Array(items), Value::Int(i)]) => {
+            let at = usize::try_from(*i).ok().and_then(|i| i.checked_sub(1));
+            Ok(at
+                .and_then(|i| items.get(i))
+                .cloned()
+                .unwrap_or(Value::Null))
+        }
+        (Op::Abs, [Value::Int(n)]) => int(n.checked_abs()),
+        (Op::Abs, [Value::Decimal(d)]) => {
+            let d = if d.mantissa() < 0 {
+                d.checked_neg().ok_or_else(range)?
+            } else {
+                *d
+            };
+            Ok(Value::Decimal(d))
+        }
+        (Op::Abs, [Value::Float(x)]) => Ok(Value::Float(Float::new(x.get().abs()))),
         (Op::Not, [a]) => Ok(truth(a)?.map_or(Value::Null, |b| Value::Bool(!b))),
         (Op::Concat, [a, b]) => {
             let mut s = String::from(text(a)?);
@@ -290,14 +504,14 @@ fn fold(f: Fold, so_far: &mut Value, v: Value) -> Result<(), QueryError> {
     }
     *so_far = match (f, &*so_far) {
         (Fold::Count, n) => Value::Int(number(n)?.checked_add(1).ok_or(QueryError::Range)?),
-        (Fold::Sum, Value::Null) => Value::Int(number(&v)?),
-        (Fold::Sum, n) => {
-            let sum = number(n)?.checked_add(number(&v)?);
-            Value::Int(sum.ok_or(QueryError::Range)?)
-        }
+        (Fold::Sum, Value::Null) => match v {
+            Value::Int(_) | Value::Decimal(_) | Value::Float(_) | Value::Interval(_) => v,
+            _ => return Err(QueryError::Type),
+        },
+        (Fold::Sum, n) => arith(Op::Add, n, &v)?,
         (Fold::Min | Fold::Max, Value::Null) => v,
         (Fold::Min | Fold::Max, old) => {
-            let less = compare(&v, old)?.is_some_and(core::cmp::Ordering::is_lt);
+            let less = compare(&v, old)?.is_some_and(Ordering::is_lt);
             if less == (f == Fold::Min) {
                 v
             } else {
@@ -345,17 +559,37 @@ pub(crate) fn run(
                 on,
             } => {
                 let other = run(other, outer, loaded)?;
-                let mut index: BTreeMap<Vec<&Value>, Vec<&Row>> = BTreeMap::new();
+                let mut index: BTreeMap<Key, Vec<&Row>> = BTreeMap::new();
+                // Text compares with dates and times by reading it as one, which
+                // the index does not, so such rows look at every other row.
+                let mut kinds = [false; 2];
                 for r in &other {
-                    let k = equal.iter().filter_map(|(_, b)| r.get(*b)).collect();
-                    index.entry(k).or_default().push(r);
+                    let k: Row = equal
+                        .iter()
+                        .filter_map(|(_, b)| r.get(*b))
+                        .cloned()
+                        .collect();
+                    mixes(&k, &mut kinds);
+                    index.entry(Key(k)).or_default().push(r);
                 }
                 let mut out = Vec::new();
                 for row in &rows {
-                    let k: Vec<&Value> = equal.iter().filter_map(|(a, _)| row.get(*a)).collect();
+                    let k: Row = equal
+                        .iter()
+                        .filter_map(|(a, _)| row.get(*a))
+                        .cloned()
+                        .collect();
+                    let mut mine = [false; 2];
+                    mixes(&k, &mut mine);
+                    let mixed = (mine[0] && kinds[1]) || (mine[1] && kinds[0]);
+                    let candidates: Vec<&Row> = if mixed {
+                        other.iter().collect()
+                    } else {
+                        index.get(&Key(k)).cloned().unwrap_or_default()
+                    };
                     let before = out.len();
-                    for r in index.get(&k).into_iter().flatten() {
-                        let pair: Row = row.iter().chain(*r).cloned().collect();
+                    for r in candidates {
+                        let pair: Row = row.iter().chain(r).cloned().collect();
                         if holds(on, &env(&pair, outer, loaded))? {
                             out.push(pair);
                         }
@@ -374,12 +608,12 @@ pub(crate) fn run(
                         |(f, _): &(Fold, _)| if count(f) { Value::Int(0) } else { Value::Null };
                     folds.iter().map(first).collect()
                 };
-                let mut groups: BTreeMap<Row, Row> = BTreeMap::new();
+                let mut groups: BTreeMap<Key, Row> = BTreeMap::new();
                 if keys.is_empty() {
-                    groups.insert(Row::new(), start());
+                    groups.insert(Key(Row::new()), start());
                 }
                 for row in &rows {
-                    let group = groups.entry(all(keys, row)?).or_insert_with(start);
+                    let group = groups.entry(Key(all(keys, row)?)).or_insert_with(start);
                     for ((f, e), so_far) in folds.iter().zip(group) {
                         let v = match e {
                             Some(e) => eval(e, &env(row, outer, loaded))?,
@@ -388,7 +622,7 @@ pub(crate) fn run(
                         fold(*f, so_far, v)?;
                     }
                 }
-                let joined = |(mut k, f): (Row, Row)| {
+                let joined = |(Key(mut k), f): (Key, Row)| {
                     k.extend(f);
                     k
                 };
@@ -401,23 +635,29 @@ pub(crate) fn run(
             }
             Step::Distinct => {
                 let mut seen = BTreeSet::new();
-                rows.retain(|r| seen.insert(r.clone()));
+                rows.retain(|r| seen.insert(Key(r.clone())));
             }
             Step::Sort(by) => {
                 let mut keyed = Vec::new();
                 for row in rows {
-                    let mut k = Vec::new();
-                    for (e, descending) in by {
-                        let v = eval(e, &env(&row, outer, loaded))?;
-                        k.push(if *descending {
-                            (None, Some(Reverse(v)))
-                        } else {
-                            (Some(v), None)
-                        });
-                    }
+                    let k: Row = by
+                        .iter()
+                        .map(|(e, _)| eval(e, &env(&row, outer, loaded)))
+                        .collect::<Result<_, _>>()?;
                     keyed.push((k, row));
                 }
-                keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                // Stable, so equal rows keep their order.
+                keyed.sort_by(|(a, _), (b, _)| {
+                    let pairs = a.iter().zip(b).zip(by);
+                    for ((x, y), (_, descending)) in pairs {
+                        let o = value::total(x, y);
+                        let o = if *descending { o.reverse() } else { o };
+                        if o.is_ne() {
+                            return o;
+                        }
+                    }
+                    Ordering::Equal
+                });
                 rows = keyed.into_iter().map(|(_, r)| r).collect();
             }
             Step::Limit(n, skip) => {
@@ -427,6 +667,21 @@ pub(crate) fn run(
         }
     }
     Ok(rows)
+}
+
+/// Notes whether keys have text, and whether they have dates or times.
+fn mixes(k: &[Value], kinds: &mut [bool; 2]) {
+    for v in k {
+        match v {
+            Value::Text(_) => kinds[0] = true,
+            Value::Date(_)
+            | Value::Time(_)
+            | Value::Timestamp(_)
+            | Value::TimestampTz(_)
+            | Value::Interval(_) => kinds[1] = true,
+            _ => {}
+        }
+    }
 }
 
 /// Parts that all have to hold.
