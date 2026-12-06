@@ -189,6 +189,7 @@ pub(crate) enum Step {
     Filter(Expr),
     Group(Vec<Expr>, Vec<Agg>),
     Window(Vec<Win>),
+    GapFill(Box<fold::Fill>),
     Project(Vec<Expr>),
     Distinct,
     Sort(Vec<Sorted>),
@@ -821,6 +822,7 @@ pub(crate) fn run(
             }
             Step::Group(keys, aggs) => rows = fold::group(&rows, keys, aggs, place)?,
             Step::Window(wins) => fold::windows(&mut rows, wins, place)?,
+            Step::GapFill(f) => rows = fold::gap_fill(rows, f, place)?,
             Step::Project(es) => {
                 for row in &mut rows {
                     *row = all(es, row)?;

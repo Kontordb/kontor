@@ -11,10 +11,10 @@ use kontor_ir::path::Path;
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
     Action, Aggregate, Alter, Bound, Column, Conflict, Direction, ElementPattern, ElementTable,
-    End, Enforced, Expr, Fold, Frame, Graph, GraphTable, Index, Ir as _, Join, JsonKind, JsonQuery,
-    JsonSpec, JsonTable, Label, LabelExpr, MAX_REPEAT, Named, Node, OnFail, Op, Order, PathMode,
-    PathPattern, Policy, Query, Recursive, RefAction, Reference, Schema, Seal, Statement, Step,
-    Table, TableColumn, Type, Unit, Value, View, Window, Wrapper,
+    End, Enforced, Expr, Fold, Frame, GapFill, Graph, GraphTable, Index, Ir as _, Join, JsonKind,
+    JsonQuery, JsonSpec, JsonTable, Label, LabelExpr, MAX_REPEAT, Named, Node, OnFail, Op, Order,
+    PathMode, PathPattern, Policy, Query, Recursive, RefAction, Reference, Schema, Seal, Statement,
+    Step, Table, TableColumn, Type, Unit, Value, View, Window, Wrapper,
 };
 
 use crate::SqlError;
@@ -104,6 +104,9 @@ pub(crate) struct Parser {
     windows: Vec<(String, Window)>,
     /// Whether it can have window functions here.
     windowing: bool,
+    /// The current query's `time_bucket_gapfill`: its bucket, width,
+    /// start and finish.
+    gapfill: Option<[Expr; 4]>,
     /// The common table expressions in scope, innermost last.
     ctes: Vec<(String, Cte)>,
 }
@@ -146,6 +149,7 @@ impl Parser {
             folding: false,
             windows: Vec::new(),
             windowing: false,
+            gapfill: None,
             ctes: Vec::new(),
         })
     }
@@ -956,11 +960,13 @@ impl Parser {
     fn query(&mut self) -> Result<Query, SqlError> {
         let outer = mem::take(&mut self.folds);
         let windows = mem::take(&mut self.windows);
+        let gapfill = self.gapfill.take();
         let folding = mem::replace(&mut self.folding, true);
         let windowing = mem::replace(&mut self.windowing, true);
         let q = self.deeper(Self::ordered);
         self.folds = outer;
         self.windows = windows;
+        self.gapfill = gapfill;
         self.folding = folding;
         self.windowing = windowing;
         q
@@ -1017,15 +1023,15 @@ impl Parser {
             let all = self.all();
             let mut s = match steps.take() {
                 Some(s) => s,
-                None => self.finish(&mut core, Vec::new()),
+                None => self.finish(&mut core, Vec::new())?,
             };
             let mut other = self.core()?;
-            let mut other = self.finish(&mut other, Vec::new());
+            let mut other = self.finish(&mut other, Vec::new())?;
             // INTERSECT binds more tightly.
             while op != SetOp::Intersect && self.word("intersect") {
                 let all = self.all();
                 let mut next = self.core()?;
-                let next = self.finish(&mut next, Vec::new());
+                let next = self.finish(&mut next, Vec::new())?;
                 other.push(Step::Intersect(Box::new(Query(next)), all));
             }
             let other = Box::new(Query(other));
@@ -1078,8 +1084,8 @@ impl Parser {
         let grouped = !self.folds.is_empty() || !core.keys.is_empty() || core.having.is_some();
         let star = !core.done && core.items.is_none();
         let mut steps = match steps {
-            None if direct => self.finish(&mut core, mem::take(&mut order)),
-            None => self.finish(&mut core, Vec::new()),
+            None if direct => self.finish(&mut core, mem::take(&mut order))?,
+            None => self.finish(&mut core, Vec::new())?,
             Some(s) => s,
         };
         if grouped && star {
@@ -1712,12 +1718,47 @@ impl Parser {
     }
 
     /// The steps of one `SELECT`, now that all its aggregates are known.
-    fn finish(&mut self, core: &mut Core, mut order: Vec<Order>) -> Vec<Step> {
+    fn finish(&mut self, core: &mut Core, mut order: Vec<Order>) -> Result<Vec<Step>, SqlError> {
         let mut steps = mem::take(&mut core.steps);
         if core.done {
-            return steps;
+            return Ok(steps);
         }
         let folds = mem::take(&mut self.folds);
+        let filling = self.gapfill.is_some();
+        let mut fill = None;
+        if let Some([bucket, width, start, finish]) = self.gapfill.take() {
+            // GROUP BY can name the bucket by its result's name.
+            let named = core.items.iter().flatten().find(|(_, e)| *e == bucket);
+            if let Some((name, _)) = named {
+                for k in &mut core.keys {
+                    if matches!(k, Expr::Column(c) if c == name) {
+                        *k = bucket.clone();
+                    }
+                }
+            }
+            // The partitions are the other keys, in which the rows are in
+            // order of their buckets.
+            let partition: Vec<Expr> = core
+                .keys
+                .iter()
+                .filter(|k| **k != bucket)
+                .cloned()
+                .collect();
+            for (_, w) in &mut self.windows {
+                if matches!(w.call.fold, Fold::Locf | Fold::Interpolate) {
+                    w.partition.clone_from(&partition);
+                    w.order = vec![Order {
+                        by: bucket.clone(),
+                        descending: false,
+                        nulls_first: true,
+                    }];
+                    if let Some(at) = w.call.args.get_mut(2) {
+                        *at = bucket.clone();
+                    }
+                }
+            }
+            fill = Some((bucket, width, start, finish));
+        }
         if !folds.is_empty() || !core.keys.is_empty() || core.having.is_some() {
             let named = |(i, e): (usize, &Expr)| match e {
                 Expr::Column(c) => (c.clone(), e.clone()),
@@ -1734,10 +1775,42 @@ impl Parser {
             for e in items.chain(order).chain(&mut core.having).chain(windows) {
                 replace(e, &keys);
             }
-            steps.push(Step::Group(keys, folds));
+            match fill.take() {
+                Some((bucket, width, start, finish)) => {
+                    let at = self.error("time_bucket_gapfill among the GROUP BY keys");
+                    let bucket = keys
+                        .iter()
+                        .find(|(_, k)| *k == bucket)
+                        .map(|(n, _)| n.clone());
+                    let bucket = bucket.ok_or(at)?;
+                    let partition = keys
+                        .iter()
+                        .filter(|(n, _)| *n != bucket)
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    steps.push(Step::Group(keys, folds));
+                    steps.extend(core.having.take().map(Step::Filter));
+                    steps.push(Step::GapFill(Box::new(GapFill {
+                        bucket,
+                        partition,
+                        width,
+                        start,
+                        finish,
+                    })));
+                }
+                None => steps.push(Step::Group(keys, folds)),
+            }
+        }
+        if fill.is_some() {
+            return Err(self.error("time_bucket_gapfill among the GROUP BY keys"));
         }
         steps.extend(core.having.take().map(Step::Filter));
         let windows = mem::take(&mut self.windows);
+        let gaps =
+            |(_, w): &(String, Window)| matches!(w.call.fold, Fold::Locf | Fold::Interpolate);
+        if !filling && windows.iter().any(gaps) {
+            return Err(self.error("locf and interpolate with time_bucket_gapfill"));
+        }
         if !windows.is_empty() {
             steps.push(Step::Window(windows));
         }
@@ -1748,7 +1821,7 @@ impl Parser {
         if core.distinct {
             steps.push(Step::Distinct);
         }
-        steps
+        Ok(steps)
     }
 
     /// An expression of operators that bind at least this tightly.
@@ -2282,6 +2355,45 @@ impl Parser {
     fn special(&mut self, name: &str) -> Result<Option<Expr>, SqlError> {
         let call = |op, args| Ok(Some(Expr::Call(op, args)));
         match name {
+            "time_bucket_gapfill" => {
+                let at = self.error("one time_bucket_gapfill in a query");
+                let args = self.list(|p| p.expr(0))?;
+                self.expect(")")?;
+                let [width, ts, start, finish]: [Expr; 4] =
+                    args.try_into().map_err(|_| self.error("four arguments"))?;
+                let bucket = Expr::Call(Op::TimeBucket, vec![width.clone(), ts]);
+                match &self.gapfill {
+                    Some([b, w, s, f]) if (b, w, s, f) != (&bucket, &width, &start, &finish) => {
+                        return Err(at);
+                    }
+                    _ => {}
+                }
+                self.gapfill = Some([bucket.clone(), width, start, finish]);
+                Ok(Some(bucket))
+            }
+            "locf" | "interpolate" => {
+                if !self.windowing {
+                    return Err(self.error("locf and interpolate among the results"));
+                }
+                let x = self.expr(0)?;
+                self.expect(")")?;
+                let fold = if name == "locf" {
+                    Fold::Locf
+                } else {
+                    Fold::Interpolate
+                };
+                // The partitions, order and bucket come with the keys.
+                let args = vec![x, Expr::Column("$gap".into()), Expr::Value(Value::Null)];
+                let w = Window {
+                    call: Aggregate::plain(fold, args),
+                    partition: Vec::new(),
+                    order: Vec::new(),
+                    frame: None,
+                };
+                let name = format!("$w{}", self.windows.len());
+                self.windows.push((name.clone(), w));
+                Ok(Some(Expr::Column(name)))
+            }
             "extract" => {
                 let field = self.field()?;
                 self.need("from")?;
@@ -2786,6 +2898,8 @@ fn function_named(name: &str) -> Option<Op> {
         "least" => Op::Least,
         "date_part" => Op::DatePart,
         "date_trunc" => Op::DateTrunc,
+        "date_bin" => Op::DateBin,
+        "time_bucket" => Op::TimeBucket,
         "make_date" => Op::MakeDate,
         "make_time" => Op::MakeTime,
         "make_timestamp" => Op::MakeTimestamp,

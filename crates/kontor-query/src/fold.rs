@@ -2,6 +2,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -10,7 +11,7 @@ use kontor_ir::{Fold, Json, Op, Unit, Value};
 
 use crate::eval::{Env, Expr, Key, Sorted, arith, compare, eval, holds, order_rows, truth};
 use crate::json::{object, to_json};
-use crate::{QueryError, Row};
+use crate::{QueryError, Row, func};
 
 /// An aggregate, planned.
 #[derive(Debug)]
@@ -388,6 +389,169 @@ pub(crate) fn windows(rows: &mut [Row], wins: &[Win], at: Place<'_>) -> Result<(
     Ok(())
 }
 
+/// What gap filling fills: see `kontor_ir::GapFill`.
+#[derive(Debug)]
+pub(crate) struct Fill {
+    /// The column of the buckets.
+    pub(crate) bucket: usize,
+    /// The columns of the partitions.
+    pub(crate) partition: Vec<usize>,
+    /// How many columns the rows have.
+    pub(crate) columns: usize,
+    pub(crate) width: Expr,
+    pub(crate) start: Expr,
+    pub(crate) finish: Expr,
+}
+
+/// The most buckets gap filling makes in a partition.
+const MAX_BUCKETS: usize = 1_000_000;
+
+/// Adds the buckets that each partition lacks, and the column that says
+/// which rows were added; the rows come out in order of partition and then
+/// bucket.
+pub(crate) fn gap_fill(rows: Vec<Row>, f: &Fill, at: Place<'_>) -> Result<Vec<Row>, QueryError> {
+    let width = at.eval(&f.width, &[])?;
+    let start = at.eval(&f.start, &[])?;
+    let finish = at.eval(&f.finish, &[])?;
+    if [&width, &start, &finish]
+        .iter()
+        .any(|v| matches!(v, Value::Null))
+    {
+        return Err(QueryError::Range);
+    }
+    let buckets = func::buckets(&width, &start, &finish, MAX_BUCKETS)?;
+    let mut parts: BTreeMap<Key, BTreeMap<Key, Vec<Row>>> = BTreeMap::new();
+    for mut row in rows {
+        let part = f
+            .partition
+            .iter()
+            .map(|i| row.get(*i).cloned().ok_or(QueryError::Corrupt));
+        let part = Key(part.collect::<Result<_, _>>()?);
+        let bucket = row.get(f.bucket).cloned().ok_or(QueryError::Corrupt)?;
+        row.push(Value::Bool(false));
+        parts
+            .entry(part)
+            .or_default()
+            .entry(Key(vec![bucket]))
+            .or_default()
+            .push(row);
+    }
+    if parts.is_empty() && f.partition.is_empty() {
+        parts.insert(Key(Vec::new()), BTreeMap::new());
+    }
+    let mut out = Vec::new();
+    for (Key(part), mut have) in parts {
+        for b in &buckets {
+            let k = Key(vec![b.clone()]);
+            if have.contains_key(&k) {
+                continue;
+            }
+            let mut row = vec_of(f.columns);
+            for (i, v) in f.partition.iter().zip(&part) {
+                *row.get_mut(*i).ok_or(QueryError::Corrupt)? = v.clone();
+            }
+            *row.get_mut(f.bucket).ok_or(QueryError::Corrupt)? = b.clone();
+            row.push(Value::Bool(true));
+            have.insert(k, vec![row]);
+        }
+        out.extend(have.into_values().flatten());
+    }
+    Ok(out)
+}
+
+/// For each place of a partition, the nearest place before it and after it
+/// that gap filling did not add, if any.
+/// The places of a partition's nearest rows before and after a place.
+type Around = (Option<usize>, Option<usize>);
+
+fn neighbours(part: &Part<'_>, w: &Win, at: Place<'_>) -> Result<Vec<Around>, QueryError> {
+    let gap = w.agg.args.get(1).ok_or(QueryError::Corrupt)?;
+    let mut real = Vec::with_capacity(part.len());
+    for p in 0..part.len() {
+        real.push(at.eval(gap, part.row(p)?)? != Value::Bool(true));
+    }
+    let mut out = vec![(None, None); part.len()];
+    let mut last = None;
+    for (p, r) in real.iter().enumerate() {
+        if let Some(slot) = out.get_mut(p) {
+            slot.0 = last;
+        }
+        if *r {
+            last = Some(p);
+        }
+    }
+    let mut next = None;
+    for (p, r) in real.iter().enumerate().rev() {
+        if let Some(slot) = out.get_mut(p) {
+            slot.1 = next;
+        }
+        if *r {
+            next = Some(p);
+        }
+    }
+    Ok(out)
+}
+
+/// A bucket as a number, to measure the distance between two.
+fn position(v: &Value) -> Result<i64, QueryError> {
+    match v {
+        Value::Int(n) | Value::Timestamp(n) | Value::TimestampTz(n) => Ok(*n),
+        Value::Date(d) => Ok(i64::from(*d)),
+        _ => Err(QueryError::Type),
+    }
+}
+
+/// The value at bucket `t` on the line from `(t0, y0)` to `(t1, y1)`, as
+/// TimescaleDB computes it: `(y0 (t1 - t) + y1 (t - t0)) / (t1 - t0)`,
+/// exactly and rounded to the nearest for integers, halves away from zero.
+fn interpolate(y0: &Value, y1: &Value, t0: i64, t1: i64, t: i64) -> Result<Value, QueryError> {
+    if matches!(y0, Value::Null) || matches!(y1, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let span = t1
+        .checked_sub(t0)
+        .filter(|s| *s > 0)
+        .ok_or(QueryError::Corrupt)?;
+    let (left, gone) = (
+        t1.checked_sub(t).ok_or(QueryError::Range)?,
+        t.checked_sub(t0).ok_or(QueryError::Range)?,
+    );
+    match (y0, y1) {
+        (Value::Int(a), Value::Int(b)) => {
+            let num = i128::from(*a)
+                .checked_mul(i128::from(left))
+                .zip(i128::from(*b).checked_mul(i128::from(gone)))
+                .and_then(|(x, y)| x.checked_add(y))
+                .ok_or(QueryError::Range)?;
+            let span = i128::from(span);
+            let q = num.checked_div(span).ok_or(QueryError::Range)?;
+            let r = num.checked_rem(span).ok_or(QueryError::Range)?;
+            let twice = r.checked_mul(2).ok_or(QueryError::Range)?.abs();
+            let q = if twice >= span {
+                q.checked_add(r.signum()).ok_or(QueryError::Range)?
+            } else {
+                q
+            };
+            Ok(Value::Int(i64::try_from(q).map_err(|_| QueryError::Range)?))
+        }
+        (Value::Float(a), Value::Float(b)) => {
+            let (a, b) = (a.get(), b.get());
+            if a.to_bits() == b.to_bits() {
+                return Ok(Value::Float(Float::new(a)));
+            }
+            let f = |n: i64| value::int_to_f64(n);
+            Ok(Value::Float(Float::new(
+                (a * f(left) + b * f(gone)) / f(span),
+            )))
+        }
+        _ => {
+            let x = arith(Op::Mul, y0, &Value::Int(left))?;
+            let y = arith(Op::Mul, y1, &Value::Int(gone))?;
+            arith(Op::Div, &arith(Op::Add, &x, &y)?, &Value::Int(span))
+        }
+    }
+}
+
 /// A partition's rows in order, with where each one's peers start and end.
 struct Part<'a> {
     /// Indexes of rows, in order.
@@ -487,6 +651,11 @@ fn fill(part: &Part<'_>, w: &Win, at: Place<'_>, out: &mut [Value]) -> Result<()
     };
     // Incremental when every frame starts at the partition's start.
     let mut running: Option<(Acc, usize, Value)> = None;
+    let around = if matches!(w.agg.fold, Fold::Locf | Fold::Interpolate) {
+        neighbours(part, w, at)?
+    } else {
+        Vec::new()
+    };
     for p in 0..n {
         let row = part.row(p)?;
         let (peer_start, peer_end) = part.peers.get(p).copied().ok_or(QueryError::Corrupt)?;
@@ -538,6 +707,28 @@ fn fill(part: &Part<'_>, w: &Win, at: Place<'_>, out: &mut [Value]) -> Result<()
                 match target {
                     Some(t) => arg(0, part.row(t)?)?,
                     None => arg(2, row)?,
+                }
+            }
+            Fold::Locf | Fold::Interpolate => {
+                let (before, after) = around.get(p).copied().ok_or(QueryError::Corrupt)?;
+                let real = at.eval(w.agg.args.get(1).ok_or(QueryError::Corrupt)?, row)?;
+                if real != Value::Bool(true) {
+                    arg(0, row)?
+                } else if w.agg.fold == Fold::Locf {
+                    match before {
+                        Some(q) => arg(0, part.row(q)?)?,
+                        None => Value::Null,
+                    }
+                } else {
+                    match (before, after) {
+                        (Some(a), Some(b)) => {
+                            let (ra, rb) = (part.row(a)?, part.row(b)?);
+                            let t =
+                                |r: &[Value]| -> Result<i64, QueryError> { position(&arg(2, r)?) };
+                            interpolate(&arg(0, ra)?, &arg(0, rb)?, t(ra)?, t(rb)?, t(row)?)?
+                        }
+                        _ => Value::Null,
+                    }
                 }
             }
             Fold::FirstValue | Fold::LastValue | Fold::NthValue => {

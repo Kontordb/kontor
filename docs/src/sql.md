@@ -278,6 +278,8 @@ runs. Pass the time as a parameter.
 | `date_part('field', x)` | The same, as a float. |
 | `date_trunc('field', x)` | A timestamp or interval cut down to the start of the field. Of a date, a `TIMESTAMP WITH TIME ZONE`. |
 | `make_date(y, m, d)`, `make_time(h, m, s)`, `make_timestamp(y, mo, d, h, mi, s)` | The date, time or timestamp of these parts. |
+| `date_bin(stride, x, origin)` | The start of the bin of `stride` (an interval without months) that `x` is in, of the bins from `origin`, as in PostgreSQL. |
+| `time_bucket(width, x [, origin])` | The same, as TimescaleDB has it: by default from Monday 2000-01-03, so that weeks start on Mondays. A width in months counts months from 2000-01-01, or from `origin`. A date stays a date. Of integers, `time_bucket(5, 13)` is 10, and the third argument is an offset. See [gap filling](#gap-filling). |
 
 **Arrays.** Arrays have one dimension.
 
@@ -574,6 +576,33 @@ edges with the edge table's keys or indexes where the pattern fixes the
 vertex's key, as `(a WHERE a.id = 3)` does. A pattern becomes one join for
 each way of picking a table for each element; one that would need more than
 4096 joins is refused, as is any query inside `GRAPH_TABLE`.
+
+## Gap filling
+
+`time_bucket_gapfill(width, x, start, finish)` among the `GROUP BY` keys is
+`time_bucket(width, x)`, and adds a row for each bucket from the one `start`
+is in to the last that starts before `finish` that a group lacks; the
+groups are those of the other keys. Rows that it adds have nulls but for
+their keys, aggregates such as `count(*)` among them. Among the results,
+`locf(aggregate)` in an added row is the aggregate's value in the row
+before that was not added, and `interpolate(aggregate)` is on the line
+between those of the rows around it that were not added (null if there is
+none on one side), as TimescaleDB computes it: rounded for integers, halves
+away from zero.
+
+```sql
+SELECT dev, time_bucket_gapfill(INTERVAL '1 hour', at,
+         TIMESTAMP '2024-01-01 00:00', TIMESTAMP '2024-01-02 00:00') AS hour,
+       avg(temp), locf(avg(temp)), interpolate(max(temp))
+FROM t.readings
+WHERE at >= TIMESTAMP '2024-01-01 00:00' AND at < TIMESTAMP '2024-01-02 00:00'
+GROUP BY dev, hour ORDER BY dev, hour;
+```
+
+`start` and `finish` are required, and the same for every row; they do not
+filter, so rows outside them stay. A query makes at most a million buckets
+for each group. The differential tests compare gap filling with the same
+query written for PostgreSQL with `generate_series` and windows.
 
 ## SELECT
 
@@ -1095,10 +1124,13 @@ Each of these is refused by the parser or the planner:
   `percentile_cont`.
 - Functions other than those listed, such as `overlay`, `format`, `to_char`,
   `age`, `generate_series` and `now()`.
+- In gap filling: `start` and `finish` taken from `WHERE`; `locf`'s
+  `treat_null_as_missing` and `prev`, and `interpolate`'s `prev` and
+  `next`; `interpolate` of `DECIMAL` is Kontor's own (TimescaleDB has none).
 - `JSON_ARRAY` of a query; `FORMAT JSON` outside the columns of
   `JSON_TABLE`; `JSON_TABLE`'s `PLAN` clauses; PostgreSQL's
   other JSON operators and functions, such as `@>`, `?` and `jsonb_set`.
-- Time-series and vector queries
+- Vector queries
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
 - In graphs: `ALTER PROPERTY GRAPH`; unbounded quantifiers (`*`, `+`,
   `{m,}`); quantified and parenthesized path patterns other than single

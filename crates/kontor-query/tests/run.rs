@@ -1498,3 +1498,84 @@ fn graph_tables() {
         QueryError::Unknown("social".into())
     );
 }
+
+#[test]
+fn time_buckets() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE t",
+        "CREATE TABLE t.one (id INT PRIMARY KEY)",
+        "INSERT INTO t.one VALUES (1)",
+    ]);
+    for (sql, want) in [
+        (
+            "SELECT time_bucket(INTERVAL '3 months', TIMESTAMP '2024-05-15 10:00:00'), time_bucket(INTERVAL '1 month', DATE '2024-02-29'), time_bucket(INTERVAL '1 year', TIMESTAMP '1999-06-01 00:00:00') FROM t.one",
+            "2024-04-01 00:00:00|2024-02-01|1999-01-01 00:00:00",
+        ),
+        (
+            "SELECT time_bucket(INTERVAL '1 month', TIMESTAMP '2024-03-10 00:00:00', TIMESTAMP '2000-01-15 00:00:00'), time_bucket(INTERVAL '1 month', TIMESTAMP '2024-03-15 00:00:00', TIMESTAMP '2000-01-15 00:00:00') FROM t.one",
+            "2024-02-15 00:00:00|2024-03-15 00:00:00",
+        ),
+        (
+            "SELECT time_bucket(INTERVAL '1 week', TIMESTAMP '2024-03-06 12:00:00'), time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-03-06 23:00:00+00'), time_bucket(INTERVAL '7 days', DATE '2024-03-06') FROM t.one",
+            "2024-03-04 00:00:00|2024-03-06 00:00:00+00|2024-03-04",
+        ),
+        (
+            "SELECT time_bucket(10, -3), time_bucket(10, 13, 5), time_bucket(INTERVAL '1 hour', NULL::timestamp), date_bin(INTERVAL '15 minutes', TIMESTAMP '1999-02-11 15:44:17', TIMESTAMP '2001-01-01 00:00:00') FROM t.one",
+            "-10|5|NULL|1999-02-11 15:30:00",
+        ),
+    ] {
+        assert_eq!(db.show(sql).join("\n"), want, "{sql}");
+    }
+    for sql in [
+        "SELECT time_bucket(INTERVAL '1 month 1 day', TIMESTAMP '2024-03-06 12:00:00') FROM t.one",
+        "SELECT time_bucket(INTERVAL '-1 month', TIMESTAMP '2024-03-06 12:00:00') FROM t.one",
+        "SELECT time_bucket(INTERVAL '0 seconds', TIMESTAMP '2024-03-06 12:00:00') FROM t.one",
+        "SELECT time_bucket(0, 5) FROM t.one",
+        "SELECT date_bin(INTERVAL '1 month', TIMESTAMP '2024-03-06 12:00:00', TIMESTAMP '2001-01-01 00:00:00') FROM t.one",
+    ] {
+        assert_eq!(db.fails(sql), QueryError::Range, "{sql}");
+    }
+}
+
+#[test]
+fn gap_filling() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE t",
+        "CREATE TABLE t.m (id INT PRIMARY KEY, dev TEXT, at TIMESTAMP, v INT, f DOUBLE PRECISION)",
+        "INSERT INTO t.m VALUES (1, 'a', TIMESTAMP '2024-01-01 00:10:00', 10, 1.0), (2, 'a', TIMESTAMP '2024-01-01 03:20:00', 40, 4.0), (3, 'b', TIMESTAMP '2024-01-01 01:00:00', 7, NULL), (4, 'a', TIMESTAMP '2024-01-01 00:50:00', 20, 2.0)",
+    ]);
+    for (sql, want) in [
+        (
+            "SELECT time_bucket_gapfill(INTERVAL '1 hour', at, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 05:00:00') AS h, sum(v), locf(sum(v)), interpolate(sum(v)) FROM t.m WHERE dev = 'a' GROUP BY h ORDER BY h",
+            "2024-01-01 00:00:00|30|30|30\n2024-01-01 01:00:00|NULL|30|33\n2024-01-01 02:00:00|NULL|30|37\n2024-01-01 03:00:00|40|40|40\n2024-01-01 04:00:00|NULL|40|NULL",
+        ),
+        (
+            "SELECT dev, time_bucket_gapfill(INTERVAL '1 hour', at, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 02:00:00') AS h, count(*), locf(max(f)) FROM t.m GROUP BY dev, h ORDER BY dev, h",
+            "a|2024-01-01 00:00:00|2|2\na|2024-01-01 01:00:00|NULL|2\na|2024-01-01 03:00:00|1|4\nb|2024-01-01 00:00:00|NULL|NULL\nb|2024-01-01 01:00:00|1|NULL",
+        ),
+        (
+            "SELECT time_bucket_gapfill(2, v, 0, 12) AS b, count(*) FROM t.m WHERE v < 30 GROUP BY b ORDER BY b",
+            "0|NULL\n2|NULL\n4|NULL\n6|1\n8|NULL\n10|1\n20|1",
+        ),
+        (
+            "SELECT time_bucket_gapfill(INTERVAL '1 hour', at, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 02:00:00') AS h, count(*) FROM t.m WHERE dev = 'z' GROUP BY h",
+            "2024-01-01 00:00:00|NULL\n2024-01-01 01:00:00|NULL",
+        ),
+        (
+            "SELECT time_bucket_gapfill(INTERVAL '1 day', CAST(at AS DATE), DATE '2023-12-30', DATE '2024-01-02') AS d, count(*) FROM t.m GROUP BY d",
+            "2023-12-30|NULL\n2023-12-31|NULL\n2024-01-01|4",
+        ),
+        (
+            "SELECT time_bucket_gapfill(INTERVAL '1 month', at, TIMESTAMP '2023-11-15 00:00:00', TIMESTAMP '2024-02-01 00:00:00') AS d, count(*) FROM t.m GROUP BY d",
+            "2023-11-01 00:00:00|NULL\n2023-12-01 00:00:00|NULL\n2024-01-01 00:00:00|4",
+        ),
+    ] {
+        assert_eq!(db.show(sql).join("\n"), want, "{sql}");
+    }
+    for sql in [
+        "SELECT time_bucket_gapfill(INTERVAL '1 second', at, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-02-01 00:00:00') AS h, count(*) FROM t.m GROUP BY h",
+        "SELECT time_bucket_gapfill(INTERVAL '1 hour', at, NULL, TIMESTAMP '2024-02-01 00:00:00') AS h, count(*) FROM t.m GROUP BY h",
+    ] {
+        assert_eq!(db.fails(sql), QueryError::Range, "{sql}");
+    }
+}

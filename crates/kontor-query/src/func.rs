@@ -11,7 +11,8 @@ use kontor_ir::value::{self, DAY, Decimal, Float, SECOND};
 use kontor_ir::{Op, Value};
 
 use crate::QueryError;
-use crate::eval::compare;
+use crate::eval::{self, compare};
+use core::mem;
 
 /// The longest text or array a function makes, in characters or elements,
 /// so that a query cannot ask for all of memory.
@@ -494,6 +495,9 @@ pub(crate) fn call(op: Op, args: &[Value]) -> Result<Value, QueryError> {
             })
         }
         (Op::DateTrunc, [field, x]) => date_trunc(&text(field)?.to_ascii_lowercase(), x),
+        (Op::DateBin, [stride, x, origin]) => date_bin(stride, x, origin),
+        (Op::TimeBucket, [width, x]) => time_bucket(width, x, None),
+        (Op::TimeBucket, [width, x, origin]) => time_bucket(width, x, Some(origin)),
         (Op::MakeDate, [y, m, d]) => {
             let y = i32::try_from(int(y)?).map_err(|_| QueryError::Range)?;
             let (m, d) = (u32::try_from(int(m)?), u32::try_from(int(d)?));
@@ -779,6 +783,170 @@ fn date_field(field: &str, day: i32, time: Option<i64>) -> Result<(i128, u8), Qu
         ("microseconds" | "microsecond", Some(t)) => whole(parts(t).2),
         _ => Err(QueryError::Format),
     }
+}
+
+/// A stride without months, in microseconds, which must be positive.
+fn stride(v: &Value) -> Result<i64, QueryError> {
+    let Value::Interval(i) = v else {
+        return Err(QueryError::Type);
+    };
+    if i.months != 0 {
+        return Err(QueryError::Range);
+    }
+    let us = i64::from(i.days)
+        .checked_mul(DAY)
+        .and_then(|d| d.checked_add(i.micros))
+        .ok_or(QueryError::Range)?;
+    if us <= 0 {
+        return Err(QueryError::Range);
+    }
+    Ok(us)
+}
+
+/// The start of the bin of `stride` microseconds, counted from `origin`,
+/// that `t` is in.
+fn bin(t: i64, origin: i64, stride: i64) -> Result<i64, QueryError> {
+    let diff = t.checked_sub(origin).ok_or(QueryError::Range)?;
+    let start = diff
+        .checked_sub(diff.rem_euclid(stride))
+        .and_then(|d| origin.checked_add(d))
+        .filter(|t| value::in_range(*t))
+        .ok_or(QueryError::Range)?;
+    Ok(start)
+}
+
+/// A time as microseconds, and whether it has a zone; a date is a
+/// timestamp at midnight.
+fn instant(v: &Value) -> Result<(i64, bool), QueryError> {
+    match v {
+        Value::Timestamp(t) => Ok((*t, false)),
+        Value::TimestampTz(t) => Ok((*t, true)),
+        Value::Date(d) => Ok((i64::from(*d).wrapping_mul(DAY), false)),
+        _ => Err(QueryError::Type),
+    }
+}
+
+/// PostgreSQL's `date_bin`. With a zone on either side, both have one.
+fn date_bin(stride_v: &Value, x: &Value, origin: &Value) -> Result<Value, QueryError> {
+    let us = stride(stride_v)?;
+    let ((t, a), (o, b)) = (instant(x)?, instant(origin)?);
+    let start = bin(t, o, us)?;
+    Ok(if a || b {
+        Value::TimestampTz(start)
+    } else {
+        Value::Timestamp(start)
+    })
+}
+
+/// TimescaleDB's `time_bucket`, of times and of integers.
+fn time_bucket(width: &Value, x: &Value, origin: Option<&Value>) -> Result<Value, QueryError> {
+    if let (Value::Int(w), Value::Int(t)) = (width, x) {
+        if *w <= 0 {
+            return Err(QueryError::Range);
+        }
+        let offset = match origin {
+            Some(Value::Int(o)) => *o,
+            Some(_) => return Err(QueryError::Type),
+            None => 0,
+        };
+        let diff = t.checked_sub(offset).ok_or(QueryError::Range)?;
+        let start = diff
+            .checked_sub(diff.rem_euclid(*w))
+            .and_then(|d| d.checked_add(offset))
+            .ok_or(QueryError::Range)?;
+        return Ok(Value::Int(start));
+    }
+    let Value::Interval(i) = width else {
+        return Err(QueryError::Type);
+    };
+    let (t, zoned) = instant(x)?;
+    let origin = origin.map(instant).transpose()?.map(|(o, _)| o);
+    let start = if i.months == 0 {
+        // 2000-01-03, a Monday, so that weeks start on Mondays.
+        let monday = i64::from(value::days_from_civil(2000, 1, 3).ok_or(QueryError::Range)?);
+        bin(
+            t,
+            origin.unwrap_or(monday.wrapping_mul(DAY)),
+            stride(width)?,
+        )?
+    } else {
+        if i.days != 0 || i.micros != 0 || i.months < 0 {
+            return Err(QueryError::Range);
+        }
+        let first = i64::from(value::days_from_civil(2000, 1, 1).ok_or(QueryError::Range)?);
+        let o = origin.unwrap_or(first.wrapping_mul(DAY));
+        // Months from the origin's month, and the bucket they are in.
+        let month = |t: i64| -> Result<i64, QueryError> {
+            let days = i32::try_from(t.div_euclid(DAY)).map_err(|_| QueryError::Range)?;
+            let (y, m, _) = value::civil_from_days(days);
+            Ok(i64::from(y).wrapping_mul(12).wrapping_add(i64::from(m)))
+        };
+        let n = month(t)?.wrapping_sub(month(o)?);
+        let k = i64::from(i.months);
+        let mut at = n.wrapping_sub(n.rem_euclid(k));
+        let shift = |at: i64| -> Result<i64, QueryError> {
+            let months = i32::try_from(at).map_err(|_| QueryError::Range)?;
+            let iv = value::Interval {
+                months,
+                days: 0,
+                micros: 0,
+            };
+            value::add_interval(o, iv).ok_or(QueryError::Range)
+        };
+        // A time before the origin's day and time in its month is in the
+        // bucket before.
+        if shift(at)? > t {
+            at = at.wrapping_sub(k);
+        }
+        let start = shift(at)?;
+        if !value::in_range(start) {
+            return Err(QueryError::Range);
+        }
+        start
+    };
+    Ok(match x {
+        Value::Date(_) => {
+            Value::Date(i32::try_from(start.div_euclid(DAY)).map_err(|_| QueryError::Range)?)
+        }
+        _ if zoned => Value::TimestampTz(start),
+        _ => Value::Timestamp(start),
+    })
+}
+
+/// The buckets of `width`, from the one `start` is in to the last that
+/// starts before `finish`, at most `most` of them.
+pub(crate) fn buckets(
+    width: &Value,
+    start: &Value,
+    finish: &Value,
+    most: usize,
+) -> Result<Vec<Value>, QueryError> {
+    let mut at = time_bucket(width, start, None)?;
+    let mut out = Vec::new();
+    while eval::compare(&at, finish)?.ok_or(QueryError::Type)?.is_lt() {
+        if out.len() >= most {
+            return Err(QueryError::Range);
+        }
+        let next = match (&at, width) {
+            (Value::Int(a), Value::Int(w)) => {
+                Value::Int(a.checked_add(*w).ok_or(QueryError::Range)?)
+            }
+            (Value::Date(d), _) => {
+                // Dates step as midnights, and stay dates.
+                let t = i64::from(*d).checked_mul(DAY).ok_or(QueryError::Range)?;
+                let t = eval::arith(Op::Add, &Value::Timestamp(t), width)?;
+                match time_bucket(width, &t, None)? {
+                    Value::Timestamp(t) => Value::Date(
+                        i32::try_from(t.div_euclid(DAY)).map_err(|_| QueryError::Range)?,
+                    ),
+                    _ => return Err(QueryError::Corrupt),
+                }
+            }
+            _ => time_bucket(width, &eval::arith(Op::Add, &at, width)?, None)?,
+        };
+        out.push(mem::replace(&mut at, next));
+    }
+    Ok(out)
 }
 
 /// A date or time cut down to the start of a field.

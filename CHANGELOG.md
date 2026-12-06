@@ -44,6 +44,11 @@ Decision IDs (`D-n`) refer to the specification,
   the graph's tables, read with their policies. The differential tests
   generate patterns over a graph of five tables and compare them with the
   same patterns written as joins for PostgreSQL.
+- Time buckets (W5): PostgreSQL's `date_bin` and TimescaleDB's
+  `time_bucket`, of times and of integers, and gap filling with
+  `time_bucket_gapfill`, `locf` and `interpolate`. The differential tests
+  compare them with PostgreSQL, gap filling as the same query written with
+  `generate_series` and windows.
 - A scan narrows by what the query says of a column equal to it in the same
   conjunction (`a.id = b.id AND a.id = 3` narrows both), and a query that
   reads one range of a table twice loads it once.

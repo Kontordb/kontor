@@ -312,8 +312,19 @@ impl Gen<'_> {
 
     /// Functions of integers that SQLite lacks or has otherwise.
     fn int_function(&mut self, d: u32) -> String {
-        match self.rng.below(10) {
+        match self.rng.below(11) {
             0 => format!("position({} IN {})", self.text(d), self.text(d)),
+            9 if self.rng.chance(50) => format!(
+                "time_bucket({}, {})",
+                self.rng.pick(&["5", "1", "-2", "0", "100"]),
+                self.int(d)
+            ),
+            9 => format!(
+                "time_bucket({}, {}, {})",
+                self.rng.pick(&["5", "3", "7"]),
+                self.int(d),
+                self.int(d)
+            ),
             1 => format!("sign({})", self.int(d)),
             2 => format!("div({}, {})", self.int(d), self.rng.pick(&["2", "-3", "5"])),
             3 => {
@@ -413,7 +424,7 @@ impl Gen<'_> {
     /// Functions of text that SQLite lacks or has otherwise.
     fn text_function(&mut self, d: u32) -> String {
         let n = self.rng.int(-2, 4);
-        match self.rng.below(14) {
+        match self.rng.below(17) {
             0 => format!(
                 "substring({} FROM {} FOR {})",
                 self.text(d),
@@ -471,6 +482,43 @@ impl Gen<'_> {
                     .pick(&["'month'", "'week'", "'quarter'", "'year'", "'decade'"]),
                 self.date(d)
             ),
+            13 | 14 => {
+                let stride = *self.rng.pick(&[
+                    "INTERVAL '15 minutes'",
+                    "INTERVAL '1 day'",
+                    "INTERVAL '7 days'",
+                    "INTERVAL '1 hour 30 minutes'",
+                    "INTERVAL '2 days 3 hours'",
+                    "INTERVAL '1 second'",
+                    "INTERVAL '0.25 seconds'",
+                    "INTERVAL '1 month'",
+                    "INTERVAL '0 days'",
+                    "INTERVAL '-1 hours'",
+                ]);
+                let zone = self.rng.chance(30);
+                let ts = format!(
+                    "(CAST({} AS {}) + INTERVAL '{} hours {} minutes {}.5 seconds')",
+                    self.date(d),
+                    if zone { "TIMESTAMPTZ" } else { "TIMESTAMP" },
+                    self.rng.int(-30, 30),
+                    self.rng.int(0, 59),
+                    self.rng.int(0, 59)
+                );
+                let origin = *self.rng.pick(&[
+                    "TIMESTAMP '2001-01-01'",
+                    "TIMESTAMP '2024-02-29 13:00:00'",
+                    "TIMESTAMP '1999-12-31 23:59:59.5'",
+                    "TIMESTAMPTZ '2020-06-01 00:00:00+00'",
+                    "DATE '2023-03-15'",
+                ]);
+                if self.rng.chance(50) {
+                    format!("CAST(date_bin({stride}, {ts}, {origin}) AS TEXT)")
+                } else if self.rng.chance(50) || stride.contains("month") {
+                    format!("CAST(time_bucket({stride}, {ts}) AS TEXT)")
+                } else {
+                    format!("CAST(time_bucket({stride}, {ts}, {origin}) AS TEXT)")
+                }
+            }
             _ => format!(
                 "{}({})",
                 self.rng.pick(&["upper", "lower", "btrim"]),
@@ -1661,6 +1709,7 @@ fn against_postgresql() {
         let mut script = String::from(
             "DROP SCHEMA IF EXISTS s CASCADE; CREATE SCHEMA s; SET client_min_messages = warning;\n",
         );
+        script.push_str(TIME_BUCKET);
         for s in statements {
             script.push_str(s);
             script.push_str(";\n");
@@ -1760,6 +1809,29 @@ fn generated_statements_run() {
     }
     assert!(ran > 250, "only {ran} of 300 ran");
 }
+
+/// TimescaleDB's `time_bucket` for PostgreSQL, but for widths in months:
+/// `date_bin` from a Monday, and integers counted from an offset. They are
+/// volatile, so that PostgreSQL calls them only where it evaluates them, as
+/// Kontor does, and does not fold them into constants first.
+const TIME_BUCKET: &str = "
+CREATE OR REPLACE FUNCTION public.time_bucket(w interval, t timestamp) RETURNS timestamp
+  LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN date_bin(w, t, TIMESTAMP '2000-01-03'); END $$;
+CREATE OR REPLACE FUNCTION public.time_bucket(w interval, t timestamptz) RETURNS timestamptz
+  LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN date_bin(w, t, TIMESTAMPTZ '2000-01-03 00:00:00+00'); END $$;
+CREATE OR REPLACE FUNCTION public.time_bucket(w interval, t timestamp, o timestamp) RETURNS timestamp
+  LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN date_bin(w, t, o); END $$;
+CREATE OR REPLACE FUNCTION public.time_bucket(w interval, t timestamptz, o timestamptz) RETURNS timestamptz
+  LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN date_bin(w, t, o); END $$;
+CREATE OR REPLACE FUNCTION public.time_bucket(w bigint, t bigint) RETURNS bigint
+  LANGUAGE plpgsql VOLATILE AS $$ BEGIN
+    IF w <= 0 THEN RAISE EXCEPTION 'width'; END IF;
+    RETURN t - mod(mod(t, w) + w, w); END $$;
+CREATE OR REPLACE FUNCTION public.time_bucket(w bigint, t bigint, o bigint) RETURNS bigint
+  LANGUAGE plpgsql VOLATILE AS $$ BEGIN
+    IF w <= 0 THEN RAISE EXCEPTION 'width'; END IF;
+    RETURN (t - o) - mod(mod(t - o, w) + w, w) + o; END $$;
+";
 
 /// Tables of the graph tests, the same in both engines.
 const GRAPH_SCHEMA: &[&str] = &[
@@ -2358,5 +2430,207 @@ fn graphs_against_postgresql() {
         }
     }
     eprintln!("graph patterns matched {rows} rows in all");
+    report(&run);
+}
+
+/// One gap-filling query, for Kontor and as PostgreSQL's `generate_series`
+/// and windows over the rows it did not add.
+struct GapQuery {
+    width: &'static str,
+    start: String,
+    finish: String,
+    partitioned: bool,
+    agg: &'static str,
+    filter: String,
+}
+
+impl GapQuery {
+    fn new(rng: &mut Rng) -> Self {
+        let hour = |rng: &mut Rng| {
+            format!(
+                "TIMESTAMP '2024-01-01 {:02}:{:02}:00'",
+                rng.int(0, 11),
+                rng.int(0, 59)
+            )
+        };
+        let (a, b) = (hour(rng), hour(rng));
+        let (start, finish) = if rng.chance(85) {
+            (a.clone().min(b.clone()), a.max(b))
+        } else {
+            (a, b)
+        };
+        Self {
+            width: *rng.pick(&[
+                "INTERVAL '15 minutes'",
+                "INTERVAL '1 hour'",
+                "INTERVAL '50 minutes'",
+                "INTERVAL '3 hours'",
+            ]),
+            start,
+            finish,
+            partitioned: rng.chance(60),
+            agg: *rng.pick(&[
+                "sum(m.v)",
+                "max(m.v)",
+                "min(m.f)",
+                "count(*)",
+                "sum(m.f)",
+                "count(m.v)",
+            ]),
+            filter: match rng.below(3) {
+                0 => String::new(),
+                1 => format!(" WHERE m.v > {}", rng.int(-5, 20)),
+                _ => " WHERE m.dev = 'a'".into(),
+            },
+        }
+    }
+
+    fn columns(&self) -> usize {
+        if self.partitioned { 5 } else { 4 }
+    }
+
+    fn kontor(&self) -> String {
+        let dev = if self.partitioned { "m.dev, " } else { "" };
+        format!(
+            "SELECT {dev}time_bucket_gapfill({w}, m.at, {s}, {f}) AS h, {a}, locf({a}), interpolate({a}) FROM gf.m m{filter} GROUP BY {dev}h",
+            w = self.width,
+            s = self.start,
+            f = self.finish,
+            a = self.agg,
+            filter = self.filter,
+        )
+    }
+
+    fn postgres(&self) -> String {
+        let origin = "TIMESTAMP '2000-01-03'";
+        let (w, s, f, a) = (self.width, &self.start, &self.finish, self.agg);
+        let (dev, parts) = if self.partitioned {
+            ("m.dev", "SELECT DISTINCT dev FROM agg")
+        } else {
+            ("NULL::text", "SELECT NULL::text AS dev")
+        };
+        let micros = |e: &str| format!("CAST(extract(epoch FROM ({e})) * 1000000 AS float8)");
+        let out = if self.partitioned { "dev, " } else { "" };
+        format!(
+            "WITH b AS (SELECT g AS h FROM generate_series(date_bin({w}, {s}, {origin}), {f} - INTERVAL '1 microsecond', {w}) g), \
+             agg AS (SELECT {dev} AS dev, date_bin({w}, m.at, {origin}) AS h, {sum} AS a FROM gf.m m{filter} GROUP BY 1, 2), \
+             parts AS ({parts}), \
+             grid AS (SELECT p.dev, b.h FROM parts p CROSS JOIN b UNION SELECT dev, h FROM agg), \
+             j AS (SELECT g.dev, g.h, x.a, x.h IS NULL AS gap FROM grid g LEFT JOIN agg x ON x.dev IS NOT DISTINCT FROM g.dev AND x.h = g.h), \
+             k AS (SELECT j.*, \
+               (array_agg(a) FILTER (WHERE NOT gap) OVER up)[count(*) FILTER (WHERE NOT gap) OVER up] AS pa, \
+               (array_agg(h) FILTER (WHERE NOT gap) OVER up)[count(*) FILTER (WHERE NOT gap) OVER up] AS ph, \
+               (array_agg(a) FILTER (WHERE NOT gap) OVER down)[count(*) FILTER (WHERE NOT gap) OVER down] AS na, \
+               (array_agg(h) FILTER (WHERE NOT gap) OVER down)[count(*) FILTER (WHERE NOT gap) OVER down] AS nh \
+               FROM j WINDOW up AS (PARTITION BY dev ORDER BY h ROWS UNBOUNDED PRECEDING), \
+               down AS (PARTITION BY dev ORDER BY h DESC ROWS UNBOUNDED PRECEDING)) \
+             SELECT {out}h, a, CASE WHEN gap THEN pa ELSE a END, \
+               CASE WHEN NOT gap THEN a WHEN ph IS NULL OR nh IS NULL THEN NULL \
+               WHEN pg_typeof(a) = 'bigint'::regtype THEN CAST((CAST(pa AS numeric) * CAST({l} AS numeric) + CAST(na AS numeric) * CAST({g} AS numeric)) / CAST({sp} AS numeric) AS bigint) \
+               WHEN pa = na THEN pa ELSE (pa * {l} + na * {g}) / {sp} END \
+             FROM k",
+            filter = self.filter,
+            g = micros("h - ph"),
+            l = micros("nh - h"),
+            // PostgreSQL sums integers as numeric, Kontor as integers.
+            sum = if a == "sum(m.v)" {
+                "CAST(sum(m.v) AS bigint)"
+            } else {
+                a
+            },
+            sp = micros("nh - ph"),
+        )
+    }
+}
+
+#[test]
+fn gap_filling_against_postgresql() {
+    let Some(conn) = std::env::var("KONTOR_DIFF_PG").ok() else {
+        eprintln!("KONTOR_DIFF_PG is not set: gap filling is not compared");
+        return;
+    };
+    let first: u64 = std::env::var("KONTOR_DIFF_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let queries: usize = std::env::var("KONTOR_DIFF_QUERIES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let mut rng = Rng(first);
+    let mut statements = vec![
+        "CREATE TABLE gf.m (id BIGINT PRIMARY KEY, dev TEXT, at TIMESTAMP, v BIGINT, f DOUBLE PRECISION)".to_owned(),
+    ];
+    for id in 0..rng.int(0, 30) {
+        let null = |rng: &mut Rng, s: String| if rng.chance(15) { "NULL".to_owned() } else { s };
+        let dev = format!("'{}'", rng.pick(&["a", "b", "c"]));
+        let dev = null(&mut rng, dev);
+        let at = format!(
+            "TIMESTAMP '2024-01-01 {:02}:{:02}:{:02}'",
+            rng.int(0, 13),
+            rng.int(0, 59),
+            rng.int(0, 59)
+        );
+        let v = rng.int(-10, 40).to_string();
+        let v = null(&mut rng, v);
+        let f = format!("{}.25", rng.int(-20, 20));
+        let f = null(&mut rng, f);
+        statements.push(format!(
+            "INSERT INTO gf.m VALUES ({id}, {dev}, {at}, {v}, {f})"
+        ));
+    }
+    let mut db = Db::default();
+    db.run("CREATE KEYSPACE gf").unwrap();
+    for s in &statements {
+        db.run(s).unwrap();
+    }
+    let mut script = String::from(
+        "DROP SCHEMA IF EXISTS gf CASCADE; CREATE SCHEMA gf; SET client_min_messages = warning;\n",
+    );
+    for s in &statements {
+        script.push_str(s);
+        script.push_str(";\n");
+    }
+    let out = Command::new("psql")
+        .args([
+            conn.as_str(),
+            "-X",
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            &script,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut run = Run {
+        other: "postgresql",
+        checked: 0,
+        failures: Vec::new(),
+        lenient: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let mut rows = 0;
+    for i in 0..queries {
+        let q = GapQuery::new(&mut rng);
+        let n = q.columns();
+        let (mine, theirs) = (wrapped(&q.kontor(), n), wrapped(&q.postgres(), n));
+        let (a, b) = (kontor(&mut db, &mine), postgres_long(&conn, &theirs));
+        run.checked += 1;
+        if let Answer::Rows(r) = &a {
+            rows += r.len();
+        }
+        if !agree(&a, &b) {
+            run.failures.push(format!(
+                "#{i} {mine}\n  kontor: {a:?}\n  postgresql: {b:?}\n  as: {theirs}"
+            ));
+        }
+    }
+    eprintln!("gap filling made {rows} rows in all");
     report(&run);
 }

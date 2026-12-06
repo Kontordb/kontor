@@ -336,6 +336,14 @@ named! {
         DatePart = "date-part",
         /// A time cut down to the start of a field named by the first argument.
         DateTrunc = "date-trunc",
+        /// The start of the bin of a stride (an interval without months) that
+        /// a time is in, of the bins from an origin (PostgreSQL's `date_bin`).
+        DateBin = "date-bin",
+        /// The start of the bucket of a width that a time or an integer is
+        /// in, of the buckets from an origin or offset: TimescaleDB's
+        /// `time_bucket`, whose origin is 2000-01-03, a Monday, or for
+        /// widths in months 2000-01-01.
+        TimeBucket = "time-bucket",
         /// The date of a year, month and day.
         MakeDate = "make-date",
         /// The time of an hour, minute and second.
@@ -424,6 +432,8 @@ impl Op {
             Self::Like | Self::ILike | Self::Substring | Self::Lpad | Self::Rpad => (2, 3),
             Self::ArrayToString => (2, 3),
             Self::Replace | Self::SplitPart | Self::MakeDate | Self::MakeTime => (3, 3),
+            Self::DateBin => (3, 3),
+            Self::TimeBucket => (2, 3),
             Self::MakeTimestamp => (6, 6),
             Self::IsJson => (3, 3),
             Self::JsonParse | Self::JsonField | Self::JsonFieldText => (2, 2),
@@ -499,6 +509,15 @@ named! {
         LastValue = "last-value",
         /// The value for the nth row of the frame, from 1.
         NthValue = "nth-value",
+        /// In a row that gap filling added (the second argument is true),
+        /// the first argument's value in the row before that it did not;
+        /// in others, the value (TimescaleDB's `locf`).
+        Locf = "locf",
+        /// In a row that gap filling added, the first argument's value on
+        /// the line between those of the rows around it that it did not, by
+        /// the third argument, their bucket; in others, the value
+        /// (TimescaleDB's `interpolate`).
+        Interpolate = "interpolate",
     }
 }
 
@@ -518,6 +537,8 @@ impl Fold {
                 | Self::FirstValue
                 | Self::LastValue
                 | Self::NthValue
+                | Self::Locf
+                | Self::Interpolate
         )
     }
 
@@ -532,6 +553,7 @@ impl Fold {
                 (0, 0)
             }
             Self::Lag | Self::Lead => (1, 3),
+            Self::Locf | Self::Interpolate => (3, 3),
             _ => (1, 1),
         }
     }
@@ -1088,6 +1110,13 @@ pub enum Step {
     Except(Box<Query>, bool),
     /// Gives the first columns these names.
     Rename(Vec<String>),
+    /// Adds a row for each bucket, from the bucket `start` is in to before
+    /// `finish`, that the rows of a partition do not have, after grouping
+    /// (TimescaleDB's `time_bucket_gapfill`). Its column has the buckets of
+    /// `width`; the partitions are those of the other columns named, and
+    /// columns not named are null in the rows it adds. Each row gets one
+    /// more column, `$gap`, which says whether it added the row.
+    GapFill(Box<GapFill>),
     /// The rows of `GRAPH_TABLE`, under a name. Only first.
     Graph(Box<GraphTable>, String),
     /// Pairs each row with the rows `JSON_TABLE` makes from it, under a
@@ -1099,6 +1128,21 @@ pub enum Step {
     /// The rows that the recursive query of the first name found in its last
     /// round, under the second. Only first, and only in its step.
     Work(String, String),
+}
+
+/// What gap filling fills.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GapFill {
+    /// The column of the buckets.
+    pub bucket: String,
+    /// The columns that say which partition a row is in.
+    pub partition: Vec<String>,
+    /// The width of a bucket: an interval or an integer.
+    pub width: Expr,
+    /// A time in the first bucket.
+    pub start: Expr,
+    /// The end of the last bucket's range, which it is not in.
+    pub finish: Expr,
 }
 
 /// A query: its steps, in order.
@@ -2275,6 +2319,16 @@ impl Ir for Step {
                 call("group", core::iter::once(list(nodes(keys))).chain(folds))
             }
             Self::Window(w) => call("window", w.iter().map(|(name, w)| w.node(name))),
+            Self::GapFill(f) => call(
+                "gap-fill",
+                [
+                    f.bucket.node(),
+                    list(nodes(&f.partition)),
+                    f.width.node(),
+                    f.start.node(),
+                    f.finish.node(),
+                ],
+            ),
             Self::Project(items) => call("project", nodes(items)),
             Self::Distinct => call("distinct", []),
             Self::Sort(by) => call("sort", by.iter().map(Order::node)),
@@ -2345,6 +2399,15 @@ impl Ir for Step {
                 Self::Group(all(items(keys)?)?, folds.collect::<Result<_, _>>()?)
             }
             ("window", w) => Self::Window(w.iter().map(Window::read).collect::<Result<_, _>>()?),
+            ("gap-fill", [bucket, partition, width, start, finish]) => {
+                Self::GapFill(Box::new(GapFill {
+                    bucket: String::read(bucket)?,
+                    partition: all(items(partition)?)?,
+                    width: Expr::read(width)?,
+                    start: Expr::read(start)?,
+                    finish: Expr::read(finish)?,
+                }))
+            }
             ("project", list) => Self::Project(all(list)?),
             ("distinct", []) => Self::Distinct,
             ("sort", by) => Self::Sort(by.iter().map(Order::read).collect::<Result<_, _>>()?),

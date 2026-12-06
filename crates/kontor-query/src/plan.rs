@@ -1189,6 +1189,33 @@ impl Planner<'_> {
                 }
                 Step::Group(keys, of)
             }
+            IrStep::GapFill(f) => {
+                let mut at = |name: &str| -> Result<usize, QueryError> {
+                    match self.resolve(name, &scope)? {
+                        (0, i) => Ok(i),
+                        _ => Err(QueryError::Shape),
+                    }
+                };
+                let bucket = at(&f.bucket)?;
+                let partition = f
+                    .partition
+                    .iter()
+                    .map(|n| at(n))
+                    .collect::<Result<_, _>>()?;
+                // The range is the same for every row.
+                let none = Scope::new(&[], outer);
+                let fill = crate::fold::Fill {
+                    bucket,
+                    partition,
+                    columns: before.len(),
+                    width: self.expr(&f.width, &none)?,
+                    start: self.expr(&f.start, &none)?,
+                    finish: self.expr(&f.finish, &none)?,
+                };
+                out.columns.clone_from(&before);
+                out.columns.push("$gap".into());
+                Step::GapFill(Box::new(fill))
+            }
             IrStep::Window(ws) => {
                 out.columns.clone_from(&before);
                 let mut wins = Vec::new();
