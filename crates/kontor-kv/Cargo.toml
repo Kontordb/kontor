@@ -26,6 +26,7 @@ kontor-query = { path = "../kontor-query" }
 kontor-sql = { path = "../kontor-sql" }
 kontor-wire = { path = "../kontor-wire" }
 kontor-witness = { path = "../kontor-witness" }
+wat = "=1.243.0"
 
 [lints]
 workspace = true

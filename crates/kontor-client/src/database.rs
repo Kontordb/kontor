@@ -5,27 +5,31 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::String;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString as _};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::{CipherSuite, CryptoError, Label, hash};
+use kontor_ext::{Limits, Module, Request, Step};
 use kontor_ir::version::Versioned;
-use kontor_ir::{Ir as _, RefAction, Statement, Table, Type, Value};
+use kontor_ir::{Action, Capabilities, Ir as _, Node, RefAction, Statement, Table, Type, Value};
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Mode, Schema};
 use kontor_log::log::NodeApi;
 use kontor_query::page;
 use kontor_query::{
-    Catalog, Change, Chunks, Place, Plan, QueryError, Row, Scan, TableInfo, Target,
+    Catalog, Change, Chunks, Place, Plan, QueryError, Row, Scan, TableInfo, Target, Udf,
 };
 use kontor_query::{index_entry, index_key, index_target, index_values, key, read_row, write_row};
 use kontor_types::{AuthorId, DomainId, KeyspaceId, PartitionId};
 
 use crate::client::Value as Stored;
+use crate::extension::{ExtFn, Fetch, check_extension, extension_hash};
 use crate::retention::{chunk, name, over, pair, period, roster, roster_entry};
 use crate::{Client, Op, Signer, Txn};
 
@@ -108,6 +112,18 @@ pub struct Database<S: CipherSuite, N, B, E> {
     open: Option<Open>,
     /// While offline, the device's time: writes are queued (D-12).
     offline: Option<u64>,
+    /// Extensions that may run, by name, with their hash (D-35).
+    modules: BTreeMap<Table, (Vec<u8>, Rc<Module>)>,
+    /// Modules checked and compiled, by their hash and signature.
+    compiled: BTreeMap<Vec<u8>, Rc<Module>>,
+    /// What each call of an extension may use.
+    limits: Limits,
+    /// How triggers reach hosts.
+    fetch: Option<Box<dyn Fetch>>,
+    /// How many triggers are running, each in the one before.
+    depth: u32,
+    /// Whom the statement that runs is for.
+    user: Option<AuthorId>,
 }
 
 /// A schema statement as it is stored: random bytes that hide it from the
@@ -178,6 +194,9 @@ type Entry = (Option<Place>, (Vec<u8>, Vec<u8>), Option<Vec<u8>>, bool);
 
 /// Foreign keys act on rows that act on others at most this deep.
 const CASCADE: u32 = 32;
+
+/// Triggers run statements that fire triggers at most this deep.
+const TRIGGERS: u32 = 8;
 
 /// Index entries written in one transaction when an index is made.
 const FILL: usize = 256;
@@ -271,6 +290,12 @@ where
             from: None,
             open: None,
             offline: None,
+            modules: BTreeMap::new(),
+            compiled: BTreeMap::new(),
+            limits: Limits::default(),
+            fetch: None,
+            depth: 0,
+            user: None,
         })
     }
 
@@ -324,6 +349,7 @@ where
         let home = self.home;
         let now = self.client(home)?.control().schema().copied();
         if now == self.from {
+            self.bind(false);
             return Ok(());
         }
         let mut made = Vec::new();
@@ -353,7 +379,71 @@ where
         self.catalog = catalog;
         self.made = made;
         self.from = now;
+        self.bind(true);
         Ok(())
+    }
+
+    /// Has the functions of extensions that may run computed by them
+    /// (D-35): as many admins as re-certification needs approved each, and
+    /// its author signed it. On a `fresh` catalog, or when that changes.
+    fn bind(&mut self, fresh: bool) {
+        let Some(c) = self.clients.get(&self.home) else {
+            return;
+        };
+        let control = c.control();
+        let mut modules = BTreeMap::new();
+        for e in self.catalog.extensions() {
+            let h = extension_hash::<S>(e);
+            if !control.approved(&h) {
+                continue;
+            }
+            // The signature is part of what was checked.
+            let key = [h.as_ref(), &e.signature].concat();
+            let m = if let Some(m) = self.compiled.get(&key) {
+                Rc::clone(m)
+            } else {
+                if check_extension::<S>(e).is_err() {
+                    continue;
+                }
+                let Ok(m) = Module::new(&e.module, &e.may) else {
+                    continue;
+                };
+                let m = Rc::new(m);
+                self.compiled.insert(key.clone(), Rc::clone(&m));
+                m
+            };
+            modules.insert(e.name.clone(), (key, m));
+        }
+        let hashes = |m: &BTreeMap<Table, (Vec<u8>, Rc<Module>)>| -> Vec<(Table, Vec<u8>)> {
+            m.iter().map(|(n, (h, _))| (n.clone(), h.clone())).collect()
+        };
+        if !fresh && hashes(&modules) == hashes(&self.modules) {
+            return;
+        }
+        self.modules = modules;
+        let functions: Vec<_> = self.catalog.functions().map(|f| f.def.clone()).collect();
+        for f in functions {
+            let imp = self.modules.get(&f.extension).map(|(_, m)| {
+                let f: Rc<dyn Udf> = Rc::new(ExtFn {
+                    module: Rc::clone(m),
+                    export: f.export.clone(),
+                    limits: self.limits,
+                });
+                f
+            });
+            self.catalog.bind(&f.name, imp);
+        }
+    }
+
+    /// Sets what each call of an extension may use.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+        self.bind(true);
+    }
+
+    /// Lets triggers reach the hosts they may reach (D-39), through `fetch`.
+    pub fn set_fetch(&mut self, fetch: Box<dyn Fetch>) {
+        self.fetch = Some(fetch);
     }
 
     /// Runs a schema statement. The rebuilders check new partitions.
@@ -471,7 +561,7 @@ where
             let subject = sealed_for(moved, kept, row);
             let mut writes = vec![write_row(moved, row)];
             for ix in &moved.indexes {
-                writes.push(index_entry(moved, ix, row)?);
+                writes.push(index_entry(&self.catalog, moved, ix, row)?);
             }
             let there = ops.entry(q).or_default();
             for (key, value) in writes {
@@ -575,7 +665,7 @@ where
                 let row = read_row(&t, &rk, &rv)?;
                 let subject = sealed_for(&t, kept, &row);
                 for ix in &t.indexes {
-                    let (key, _) = index_entry(&t, ix, &row)?;
+                    let (key, _) = index_entry(&self.catalog, &t, ix, &row)?;
                     let subject = subject.clone();
                     ops.push(Op::Delete { key, subject });
                 }
@@ -1030,7 +1120,9 @@ where
             Some(Open::In(_, txn)) => txn.ops.len(),
             _ => 0,
         };
+        self.user = Some(user);
         let out = Box::pin(self.execute(&plan, reads)).await;
+        self.user = None;
         if out.is_err()
             && let Some(Open::In(_, txn)) = &mut self.open
         {
@@ -1066,6 +1158,7 @@ where
             changes
         };
         Box::pin(self.foreign(&table, &written, CASCADE)).await?;
+        Box::pin(self.fire(&table, &written)).await?;
         let rows = if plan.returns() {
             let rows = written.iter().map(|c| plan.returned(c, &loaded));
             rows.collect::<Result<_, _>>()?
@@ -1077,6 +1170,156 @@ where
             rows,
             changed: written.len(),
         })
+    }
+
+    /// Runs a table's triggers for what changed (D-34).
+    async fn fire(&mut self, table: &Table, changes: &[Change]) -> Result<(), DbError> {
+        let info = self.catalog.table(table)?;
+        if info.triggers.is_empty() {
+            return Ok(());
+        }
+        let triggers = info.triggers.clone();
+        let columns: Vec<Node> = info
+            .schema
+            .columns
+            .iter()
+            .map(|c| Node::Text(c.name.clone()))
+            .collect();
+        let depth = self.depth;
+        if depth >= TRIGGERS {
+            return Err(QueryError::Depth.into());
+        }
+        self.depth = depth.saturating_add(1);
+        let out = Box::pin(self.fire_all(table, &triggers, &columns, changes)).await;
+        self.depth = depth;
+        out
+    }
+
+    async fn fire_all(
+        &mut self,
+        table: &Table,
+        triggers: &[kontor_ir::Trigger],
+        columns: &[Node],
+        changes: &[Change],
+    ) -> Result<(), DbError> {
+        let failed = |e: kontor_ext::ExtError| QueryError::Extension(e.to_string());
+        for g in triggers {
+            let Some((_, m)) = self.modules.get(&g.extension) else {
+                let why = format!(
+                    "trigger {} cannot run: its extension is not approved",
+                    g.name
+                );
+                return Err(QueryError::Extension(why).into());
+            };
+            let m = Rc::clone(m);
+            for c in changes {
+                let event = match (&c.old, &c.new) {
+                    (None, Some(_)) => Action::Insert,
+                    (Some(_), Some(_)) => Action::Update,
+                    (Some(_), None) => Action::Delete,
+                    (None, None) => continue,
+                };
+                if !g.on.contains(&event) {
+                    continue;
+                }
+                let row = |r: &Option<Row>| {
+                    r.as_ref().map_or(Node::Null, |r| {
+                        Node::List(r.iter().map(Value::node).collect())
+                    })
+                };
+                let args = Node::List(vec![
+                    Node::Text(event.name().into()),
+                    Node::List(columns.to_vec()),
+                    row(&c.old),
+                    row(&c.new),
+                ]);
+                let mut step = m
+                    .start_with(&g.export, &args, self.limits)
+                    .map_err(failed)?;
+                loop {
+                    match step {
+                        Step::Done(Value::Null | Value::Bool(true)) => break,
+                        Step::Done(Value::Text(why)) => {
+                            return Err(QueryError::Extension(why).into());
+                        }
+                        Step::Done(_) => {
+                            let why = "a trigger gives null, true, or why it refuses";
+                            return Err(QueryError::Extension(why.into()).into());
+                        }
+                        Step::Asks(run, request) => {
+                            let reply = Box::pin(self.ask(table, m.may(), request)).await;
+                            step = run.answer(reply).map_err(failed)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Does what a trigger on `own` asks, if it may (D-39).
+    async fn ask(
+        &mut self,
+        own: &Table,
+        may: &Capabilities,
+        request: Request,
+    ) -> Result<Vec<u8>, String> {
+        let (s, params) = match request {
+            Request::Fetch(url, body) => {
+                return match &self.fetch {
+                    Some(f) => f.fetch(&url, &body).await,
+                    None => Err("no network here".into()),
+                };
+            }
+            Request::Run(s, params) => (s, params),
+        };
+        let user = self.user.ok_or("no principal")?;
+        let plan = Plan::new(&self.catalog, &s, &params, &user.to_bytes());
+        drop(s);
+        let plan = plan.map_err(|e| e.to_string())?;
+        let mut elsewhere = false;
+        for scan in &plan.scans {
+            let k = &scan.table.keyspace;
+            if *k != own.keyspace {
+                if !may.read.contains(k) {
+                    return Err(format!("may not read {k}"));
+                }
+                elsewhere = true;
+            }
+        }
+        if let Some(t) = plan.table()
+            && !may.write.contains(&t.keyspace)
+        {
+            return Err(format!("may not write in {}", t.keyspace));
+        }
+        let before = match &self.open {
+            Some(Open::In(_, txn)) => txn.ops.len(),
+            _ => 0,
+        };
+        // A transaction is in one partition: what a trigger reads of other
+        // keyspaces, it reads as of now, outside the transaction.
+        let reads = elsewhere && plan.table().is_none();
+        let out = Box::pin(self.execute(&plan, reads)).await;
+        let a = match out {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(Open::In(_, txn)) = &mut self.open {
+                    txn.ops.truncate(before);
+                }
+                return Err(e.to_string());
+            }
+        };
+        let rows = a
+            .rows
+            .iter()
+            .map(|r| Node::List(r.iter().map(Value::node).collect()));
+        let changed = i64::try_from(a.changed).unwrap_or(i64::MAX);
+        Ok(Node::List(vec![
+            Node::List(a.columns.into_iter().map(Node::Text).collect()),
+            Node::List(rows.collect()),
+            Node::Int(changed),
+        ])
+        .encode())
     }
 
     /// The value at `key` in the transaction, which is in `place` from now.
@@ -1171,7 +1414,7 @@ where
                 .indexes
                 .iter()
                 .filter(|ix| ix.unique && (target == Target::Any || target == Target::Index(ix.id)))
-                .map(|ix| Ok((ix.id, index_values(t, ix, &new)?)))
+                .map(|ix| Ok((ix.id, index_values(&self.catalog, t, ix, &new)?)))
                 .collect::<Result<_, QueryError>>()?;
             for (id, values) in unique {
                 if there.is_some() {
@@ -1605,7 +1848,7 @@ where
                         subject: Some(sealed.clone()),
                     });
                 }
-                let (key, value) = index_entry(t, ix, &row)?;
+                let (key, value) = index_entry(&self.catalog, t, ix, &row)?;
                 // Only a unique index's entries without nulls collide.
                 if !seen.insert(key.clone()) {
                     return Err(DbError::Duplicate);
@@ -1869,7 +2112,7 @@ where
                 };
                 let ix = t.indexes.iter();
                 ix.map(|ix| {
-                    let (key, value) = index_entry(t, ix, row)?;
+                    let (key, value) = index_entry(&self.catalog, t, ix, row)?;
                     let collides = !value.is_empty();
                     Ok((t.place(row), (key, value), subject(row), collides))
                 })

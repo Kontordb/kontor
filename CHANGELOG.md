@@ -70,6 +70,19 @@ Decision IDs (`D-n`) refer to the specification,
   epoch, where they commit or abort like any late write; a 7-day window
   and `Client::resolve_tentative` for older ones; `Database::work_offline`
   for SQL; `kontor` works offline on its own, with `queued` and `resolve`.
+- Extensions (W10, D-34, D-35, D-39): WebAssembly modules compute
+  functions in queries, policies, checks and index keys, and run as
+  triggers after rows change. They run in an interpreter (wasmi) that is
+  the same on every platform, with fuel and memory limits, each call in an
+  instance of its own. An extension is signed by its author, stored with
+  the tables, and runs only once as many admins as re-certification needs
+  have approved its hash in the control log (`Client::approve_extension`,
+  `withdraw_extension`). By default it only computes; a trigger may also
+  read other keyspaces, write, and reach hosts, each as granted. SQL gains
+  `CREATE EXTENSION`, `CREATE FUNCTION ... LANGUAGE WASM`, `CREATE TRIGGER`
+  and their `DROP`s, and calls `keyspace.function(...)`; the IR gains their
+  forms. `kontor extension` and `kontor approve` do it from the command
+  line. New crate `kontor-ext`.
 - Delegation (W9, D-7, D-86, D-126): entries are sealed under hourly
   window keys `N_e,w`, and the log manifest names the window; nodes refuse a
   transaction built for another hour, and clients build it again. Admins

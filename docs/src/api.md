@@ -32,6 +32,7 @@ Each crate's own documentation says which parts of the
 | `kontor-ir` | The query representation, with its binary and text forms. Draft. |
 | `kontor-sql` | The SQL front end, compiled to the query representation. |
 | `kontor-query` | Plans and runs queries over rows that a client has decrypted. |
+| `kontor-ext` | Runs WebAssembly extensions with capabilities, fuel and memory limits. |
 | `kontor-client` | The client: keys, encryption, verified reads, rebuilds and re-keying against an untrusted storage node, and the database on top. |
 | `kontor-mls` | Group key management for a domain's members: MLS (RFC 9420) through OpenMLS, with Kontor's own cryptography. |
 | `kontor-exec` | A deterministic single-threaded executor. |
@@ -91,6 +92,13 @@ let s = Statement::Select(
 **Signed statements (D-86).** `SignedIr` signs a versioned statement with
 the author's hybrid key, for a delegate or validator to check before it runs
 it; `SignedIr::hash` is what the audit log records.
+
+**Extensions (D-34, D-35, D-39).** `extension::sign_extension` signs a
+module as its author; `Statement::CreateExtension` stores it; and
+`Client::approve_extension` records an admin's approval. `kontor-ext` runs
+modules: its crate documentation is the interface a module implements.
+`Database::set_limits` sets fuel and memory for each call, and
+`Database::set_fetch` gives triggers a way to reach the hosts they may.
 
 **Delegation (D-7, D-126).** `Client::delegate` gives a delegate the keys
 of some hours of a partition, sealed to its KEM key, and records the

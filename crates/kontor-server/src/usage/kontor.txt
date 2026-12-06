@@ -23,6 +23,9 @@ kontor delegate --dir <directory> <keyspace.table> <hours back> <hours ahead>
 kontor accept  --dir <directory> < <keys>
 kontor serve   --dir <directory> --listen <address>
 kontor sql     --dir <directory> --delegate <identity>@<address> <statement>
+kontor extension --dir <directory> <keyspace.name> <module.wasm>
+               [read <keyspace> | write <keyspace> | net <host>]...
+kontor approve --dir <directory> <keyspace.name>
 
 If the node cannot be reached, kontor reads what the device kept and queues
 writes, which it sends the next time it reaches the node.

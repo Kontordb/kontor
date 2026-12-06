@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -29,6 +30,17 @@ pub(crate) enum Expr {
     Within(Box<Self>, Sub),
     Cast(Box<Self>, Type),
     Json(Box<JsonCall>),
+    /// A function that an extension computes.
+    Udf(Rc<Udf>, Vec<Self>),
+}
+
+/// A function that an extension computes, as a plan calls it.
+#[derive(Debug)]
+pub(crate) struct Udf {
+    pub(crate) name: String,
+    pub(crate) params: Vec<Type>,
+    pub(crate) returns: Type,
+    pub(crate) bound: Option<crate::Bound>,
 }
 
 impl Expr {
@@ -42,6 +54,7 @@ impl Expr {
             (Self::Cell(a, b), Self::Cell(c, d)) => a == c && b == d,
             (Self::Call(o, a), Self::Call(p, b)) => o == p && all(a, b),
             (Self::Cast(a, t), Self::Cast(b, u)) => t == u && a.same(b),
+            (Self::Udf(f, a), Self::Udf(g, b)) => f.name == g.name && all(a, b),
             (Self::Json(a), Self::Json(b)) => {
                 a.of.same(&b.of)
                     && a.passing.len() == b.passing.len()
@@ -482,6 +495,17 @@ pub(crate) fn eval(e: &Expr, env: &Env<'_>) -> Result<Value, QueryError> {
         }
         Expr::Cast(e, ty) => value::cast(eval(e, env)?, ty, true).map_err(QueryError::from),
         Expr::Json(q) => crate::json::query(q, env),
+        Expr::Udf(f, args) => {
+            let mut values = Vec::new();
+            for (a, ty) in args.iter().zip(&f.params) {
+                values.push(value::cast(eval(a, env)?, ty, true)?);
+            }
+            let Some(bound) = &f.bound else {
+                return Err(QueryError::Extension(format!("{} cannot run", f.name)));
+            };
+            let out = bound.0.call(&values).map_err(QueryError::Extension)?;
+            Ok(value::cast(out, &f.returns, true)?)
+        }
     }
 }
 

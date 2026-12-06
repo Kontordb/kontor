@@ -207,6 +207,12 @@ criteria = "no-ambient-authority"
 version = "0.9.0"
 notes = "Mechanical check only, not a review: on 2026-12-05 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
 
+[[audits.wasmi_collections]]
+who = "supply-chain/ambient-scan.sh (a script, not a person)"
+criteria = "no-ambient-authority"
+version = "2.0.5"
+notes = "Mechanical check only, not a review: on 2026-12-06 the script found none of its patterns for files, sockets, processes, the environment, threads, clocks, randomness, global mutable state, foreign functions or inline assembly in this version's sources."
+
 [[trusted.aho-corasick]]
 criteria = "safe-to-deploy"
 user-id = 189 # Andrew Gallant (BurntSushi)

@@ -962,6 +962,8 @@ pub enum Expr {
     Cast(Box<Self>, Type),
     /// `JSON_EXISTS`, `JSON_VALUE` or `JSON_QUERY`.
     Json(Box<JsonQuery>),
+    /// A function that an extension computes, by its name.
+    Function(Table, Vec<Self>),
 }
 
 /// A SQL/JSON query function: what it applies a path to, and what it gives.
@@ -1510,6 +1512,65 @@ pub struct Policy {
     pub enforced: Enforced,
 }
 
+/// What an extension may do besides compute (D-39). Each part is a grant;
+/// none means pure computation.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Capabilities {
+    /// Keyspaces it may read besides its trigger's own, with the keys of
+    /// the principal it runs for.
+    pub read: Vec<String>,
+    /// Keyspaces it may write in, as the principal it runs for.
+    pub write: Vec<String>,
+    /// Hosts it may reach over the network.
+    pub net: Vec<String>,
+}
+
+/// A WebAssembly module that functions and triggers run (D-34). Its author
+/// signs it, and an admin approves it in the domain's log (D-35).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Extension {
+    /// Its name.
+    pub name: Table,
+    /// The module.
+    pub module: Vec<u8>,
+    /// Its author's verifying key.
+    pub author: Vec<u8>,
+    /// The author's signature over the rest.
+    pub signature: Vec<u8>,
+    /// What it may do.
+    pub may: Capabilities,
+}
+
+/// A function that an extension computes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Function {
+    /// Its name.
+    pub name: Table,
+    /// The types of its arguments.
+    pub params: Vec<Type>,
+    /// The type of its result.
+    pub returns: Type,
+    /// The extension.
+    pub extension: Table,
+    /// The function the extension exports.
+    pub export: String,
+}
+
+/// An extension's function that runs after rows of a table change.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Trigger {
+    /// Its name, one of the table's.
+    pub name: String,
+    /// The table.
+    pub table: Table,
+    /// The changes it runs after: inserts, updates and deletes.
+    pub on: Vec<Action>,
+    /// The extension.
+    pub extension: Table,
+    /// The function the extension exports.
+    pub export: String,
+}
+
 /// An index over columns of a table, or values computed from them, for
 /// finding its rows by their values.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1690,6 +1751,18 @@ pub enum Statement {
     /// Ends resealing a table: its rows were moved, and it is sealed as
     /// it was to be.
     Resealed(Table),
+    /// Adds an extension (D-34).
+    CreateExtension(Extension),
+    /// Removes an extension that no function or trigger uses.
+    DropExtension(Table),
+    /// Creates a function that an extension computes.
+    CreateFunction(Function),
+    /// Removes a function that nothing uses.
+    DropFunction(Table),
+    /// Creates a trigger.
+    CreateTrigger(Trigger),
+    /// Removes a trigger from a table.
+    DropTrigger(String, Table),
 }
 
 impl Statement {
@@ -1956,6 +2029,7 @@ impl Ir for Expr {
             Self::Within(e, q) => call("within", [e.node(), q.node()]),
             Self::Cast(e, t) => call("cast", [e.node(), t.node()]),
             Self::Json(j) => j.node(),
+            Self::Function(f, args) => call("function", [f.node(), list(nodes(args))]),
         }
     }
 
@@ -1977,6 +2051,7 @@ impl Ir for Expr {
             ("json-exists" | "json-value" | "json-query", _) => {
                 Self::Json(Box::new(JsonQuery::read(n)?))
             }
+            ("function", [f, args]) => Self::Function(Table::read(f)?, all(items(args)?)?),
             (op, args) => Self::Call(Op::named(op).ok_or(IrError::Shape)?, all(args)?),
         })
     }
@@ -2880,6 +2955,141 @@ impl Ir for Schema {
     }
 }
 
+fn texts(l: &[String]) -> Node {
+    list(l.iter().map(|s| Node::Text(s.clone())))
+}
+
+fn read_texts(n: &Node) -> Result<Vec<String>, IrError> {
+    let read = |n: &Node| match n {
+        Node::Text(s) => Ok(s.clone()),
+        _ => Err(IrError::Shape),
+    };
+    items(n)?.iter().map(read).collect()
+}
+
+impl Ir for Capabilities {
+    fn node(&self) -> Node {
+        call(
+            "may",
+            [texts(&self.read), texts(&self.write), texts(&self.net)],
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("may", [read, write, net]) = head(n)? else {
+            return Err(IrError::Shape);
+        };
+        Ok(Self {
+            read: read_texts(read)?,
+            write: read_texts(write)?,
+            net: read_texts(net)?,
+        })
+    }
+}
+
+impl Ir for Extension {
+    fn node(&self) -> Node {
+        call(
+            "create-extension",
+            [
+                self.name.node(),
+                Node::Bytes(self.module.clone()),
+                Node::Bytes(self.author.clone()),
+                Node::Bytes(self.signature.clone()),
+                self.may.node(),
+            ],
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let (
+            "create-extension",
+            [
+                name,
+                Node::Bytes(module),
+                Node::Bytes(author),
+                Node::Bytes(signature),
+                may,
+            ],
+        ) = head(n)?
+        else {
+            return Err(IrError::Shape);
+        };
+        Ok(Self {
+            name: Table::read(name)?,
+            module: module.clone(),
+            author: author.clone(),
+            signature: signature.clone(),
+            may: Capabilities::read(may)?,
+        })
+    }
+}
+
+impl Ir for Function {
+    fn node(&self) -> Node {
+        call(
+            "create-function",
+            [
+                self.name.node(),
+                list(nodes(&self.params)),
+                self.returns.node(),
+                self.extension.node(),
+                Node::Text(self.export.clone()),
+            ],
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("create-function", [name, params, returns, extension, Node::Text(export)]) = head(n)?
+        else {
+            return Err(IrError::Shape);
+        };
+        Ok(Self {
+            name: Table::read(name)?,
+            params: all(items(params)?)?,
+            returns: Type::read(returns)?,
+            extension: Table::read(extension)?,
+            export: export.clone(),
+        })
+    }
+}
+
+impl Ir for Trigger {
+    fn node(&self) -> Node {
+        call(
+            "create-trigger",
+            [
+                self.name.node(),
+                self.table.node(),
+                list(self.on.iter().map(|a| Node::name(a.name()))),
+                self.extension.node(),
+                Node::Text(self.export.clone()),
+            ],
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("create-trigger", [name, table, on, extension, Node::Text(export)]) = head(n)? else {
+            return Err(IrError::Shape);
+        };
+        let on: Vec<Action> = items(on)?
+            .iter()
+            .map(|a| one_of(a, Action::named))
+            .collect::<Result<_, _>>()?;
+        let fits = |a: &Action| matches!(a, Action::Insert | Action::Update | Action::Delete);
+        if on.is_empty() || !on.iter().all(fits) {
+            return Err(IrError::Shape);
+        }
+        Ok(Self {
+            name: String::read(name)?,
+            table: Table::read(table)?,
+            on,
+            extension: Table::read(extension)?,
+            export: export.clone(),
+        })
+    }
+}
+
 impl Ir for Policy {
     fn node(&self) -> Node {
         let parts = [
@@ -2949,6 +3159,12 @@ impl Ir for Statement {
             Self::Quietly(s) => call("quietly", [s.node()]),
             Self::Seal(t, seal) => call("seal", [t.node(), seal.node()]),
             Self::Resealed(t) => call("resealed", [t.node()]),
+            Self::CreateExtension(e) => e.node(),
+            Self::DropExtension(t) => call("drop-extension", [t.node()]),
+            Self::CreateFunction(f) => f.node(),
+            Self::DropFunction(t) => call("drop-function", [t.node()]),
+            Self::CreateTrigger(t) => t.node(),
+            Self::DropTrigger(name, t) => call("drop-trigger", [name.node(), t.node()]),
         }
     }
 
@@ -3029,6 +3245,11 @@ impl Ir for Statement {
                         | Self::DropKeyspace(_)
                         | Self::DropIndex(_)
                         | Self::DropPolicy(..)
+                        | Self::CreateFunction(_)
+                        | Self::CreateTrigger(_)
+                        | Self::DropExtension(_)
+                        | Self::DropFunction(_)
+                        | Self::DropTrigger(..)
                 );
                 if !fits {
                     return Err(IrError::Shape);
@@ -3037,6 +3258,12 @@ impl Ir for Statement {
             }
             ("seal", [t, seal]) => Self::Seal(Table::read(t)?, Seal::read(seal)?),
             ("resealed", [t]) => Self::Resealed(Table::read(t)?),
+            ("create-extension", _) => Self::CreateExtension(Extension::read(n)?),
+            ("drop-extension", [t]) => Self::DropExtension(Table::read(t)?),
+            ("create-function", _) => Self::CreateFunction(Function::read(n)?),
+            ("drop-function", [t]) => Self::DropFunction(Table::read(t)?),
+            ("create-trigger", _) => Self::CreateTrigger(Trigger::read(n)?),
+            ("drop-trigger", [name, t]) => Self::DropTrigger(String::read(name)?, Table::read(t)?),
             _ => return Err(IrError::Shape),
         })
     }

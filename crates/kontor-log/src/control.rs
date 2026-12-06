@@ -155,6 +155,12 @@ pub enum Body<S: CipherSuite> {
     /// Ends a delegation early. Its keys open what was written in its
     /// windows until the epoch rotates, so the client rotates it too.
     EndDelegation(AuthorId, PartitionId),
+    /// An admin approves an extension, by the hash of its module, author,
+    /// signature, name and capabilities (D-35). It runs once as many
+    /// admins as re-certification needs have approved it.
+    Approve(S::Digest),
+    /// Withdraws every approval of an extension.
+    Withdraw(S::Digest),
 }
 
 /// The most windows a delegation reaches ahead of the time it is made: 31
@@ -442,6 +448,12 @@ impl<S: CipherSuite> Body<S> {
             Self::EndDelegation(id, p) => {
                 w.u8(25).put(&id.to_bytes()).put(&p.to_bytes());
             }
+            Self::Approve(h) => {
+                w.u8(26).put(h.as_ref());
+            }
+            Self::Withdraw(h) => {
+                w.u8(27).put(h.as_ref());
+            }
         }
         Ok(())
     }
@@ -564,6 +576,15 @@ impl<S: CipherSuite> Body<S> {
                 AuthorId::from_bytes(r.array()?),
                 PartitionId::from_bytes(r.array()?),
             ),
+            tag @ (26 | 27) => {
+                let h = S::Digest::from_slice(r.take(<S::Digest as DigestBytes>::LEN)?)
+                    .ok_or(KvError::Corrupt)?;
+                if tag == 26 {
+                    Self::Approve(h)
+                } else {
+                    Self::Withdraw(h)
+                }
+            }
             _ => return Err(KvError::Corrupt),
         })
     }
@@ -676,6 +697,8 @@ pub struct Control<S: CipherSuite> {
     passes: BTreeMap<S::Digest, LogTime>,
     schema: Option<Schema<S::Digest>>,
     delegations: BTreeMap<(AuthorId, PartitionId), Delegation<S::Digest>>,
+    /// Extensions, by their hash, and the admins that approved each.
+    approvals: BTreeMap<S::Digest, BTreeSet<AuthorId>>,
 }
 
 /// A principal's ID: its key ID.
@@ -715,6 +738,7 @@ impl<S: CipherSuite> Control<S> {
             passes: BTreeMap::new(),
             schema: None,
             delegations: BTreeMap::new(),
+            approvals: BTreeMap::new(),
         }
     }
 
@@ -860,6 +884,18 @@ impl<S: CipherSuite> Control<S> {
         p: &PartitionId,
     ) -> Option<&Delegation<S::Digest>> {
         self.delegations.get(&(*delegate, *p))
+    }
+
+    /// Whether an extension, by its hash, is approved (D-35): as many
+    /// admins as re-certification needs approved it and are admins still.
+    pub fn approved(&self, extension: &S::Digest) -> bool {
+        let Some(admins) = self.approvals.get(extension) else {
+            return false;
+        };
+        let active = admins
+            .iter()
+            .filter(|a| self.active(a, &[Role::Admin]).is_some());
+        active.count() >= usize::from(self.threshold.max(1))
     }
 
     /// Every delegation in effect.
@@ -1025,6 +1061,13 @@ impl<S: CipherSuite> Control<S> {
                     .is_some_and(|c| !c.retired)
             }
             Body::EndDelegation(id, p) => self.delegations.contains_key(&(*id, *p)),
+            Body::Approve(h) => {
+                if self.approvals.get(h).is_some_and(|a| a.contains(&e.signer)) {
+                    return Err(KvError::Exists);
+                }
+                true
+            }
+            Body::Withdraw(h) => self.approvals.contains_key(h),
             Body::ShredComplete { partition, .. } | Body::Schema(Schema { partition, .. }) => {
                 self.partitions.contains_key(partition)
             }
@@ -1242,6 +1285,12 @@ impl<S: CipherSuite> Control<S> {
             }
             Body::EndDelegation(id, p) => {
                 self.delegations.remove(&(*id, *p));
+            }
+            Body::Approve(h) => {
+                self.approvals.entry(*h).or_default().insert(e.signer);
+            }
+            Body::Withdraw(h) => {
+                self.approvals.remove(h);
             }
             Body::Request(m) => {
                 self.requests.insert(e.signer, m.clone());

@@ -267,6 +267,7 @@ fn map(e: &Expr, f: &mut dyn FnMut(&str) -> Result<Expr, QueryError>) -> Result<
         Expr::Value(_) | Expr::Param(_) => e.clone(),
         Expr::Column(c) => f(c)?,
         Expr::Call(op, args) => Expr::Call(*op, all(args, f)?),
+        Expr::Function(name, args) => Expr::Function(name.clone(), all(args, f)?),
         Expr::Cast(e, ty) => Expr::Cast(Box::new(map(e, f)?), ty.clone()),
         Expr::Json(j) => {
             let mut j = j.clone();

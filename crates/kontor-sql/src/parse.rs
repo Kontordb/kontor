@@ -10,12 +10,12 @@ use core::mem;
 use kontor_ir::path::Path;
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
-    Action, Aggregate, Alter, Bound, Column, Conflict, Direction, ElementPattern, ElementTable,
-    End, Enforced, Expr, Fold, Frame, GapFill, Graph, GraphTable, Hnsw, Index, Ir as _, Join,
-    JsonKind, JsonQuery, JsonSpec, JsonTable, Label, LabelExpr, MAX_REPEAT, Metric, Named, Node,
-    OnFail, Op, Order, PathMode, PathPattern, Policy, Query, Recursive, RefAction, Reference,
-    Schema, Seal, Statement, Step, Table, TableColumn, TimeSeries, Type, Unit, Value, View, Window,
-    Wrapper,
+    Action, Aggregate, Alter, Bound, Capabilities, Column, Conflict, Direction, ElementPattern,
+    ElementTable, End, Enforced, Expr, Extension, Fold, Frame, Function, GapFill, Graph,
+    GraphTable, Hnsw, Index, Ir as _, Join, JsonKind, JsonQuery, JsonSpec, JsonTable, Label,
+    LabelExpr, MAX_REPEAT, Metric, Named, Node, OnFail, Op, Order, PathMode, PathPattern, Policy,
+    Query, Recursive, RefAction, Reference, Schema, Seal, Statement, Step, Table, TableColumn,
+    TimeSeries, Trigger, Type, Unit, Value, View, Window, Wrapper,
 };
 
 use crate::SqlError;
@@ -387,6 +387,19 @@ impl Parser {
             });
             return Ok(quiet(quietly, s));
         }
+        if self.word("extension") {
+            return self.extension().map(Statement::CreateExtension);
+        }
+        if self.word("function") {
+            let quietly = self.if_not_exists()?;
+            let s = self.function().map(Statement::CreateFunction)?;
+            return Ok(quiet(quietly, s));
+        }
+        if self.word("trigger") {
+            let quietly = self.if_not_exists()?;
+            let s = self.trigger().map(Statement::CreateTrigger)?;
+            return Ok(quiet(quietly, s));
+        }
         if self.word("view") {
             let quietly = self.if_not_exists()?;
             let table = self.table()?;
@@ -535,7 +548,9 @@ impl Parser {
 
     /// What follows `DROP`.
     fn drop(&mut self) -> Result<Statement, SqlError> {
-        let what = self.error("table, view, property graph, keyspace, index or policy");
+        let what = self.error(
+            "table, view, property graph, keyspace, index, policy, extension, function or trigger",
+        );
         let Token::Word(kind) = self.peek().clone() else {
             return Err(what);
         };
@@ -559,6 +574,13 @@ impl Parser {
                 let name = self.name()?;
                 self.need("on")?;
                 Statement::DropPolicy(name, self.table()?)
+            }
+            "extension" => Statement::DropExtension(self.table()?),
+            "function" => Statement::DropFunction(self.table()?),
+            "trigger" => {
+                let name = self.name()?;
+                self.need("on")?;
+                Statement::DropTrigger(name, self.table()?)
             }
             _ => return Err(what),
         };
@@ -2183,10 +2205,145 @@ impl Parser {
     fn column(&mut self) -> Result<Expr, SqlError> {
         let mut name = self.name()?;
         if self.symbol(".") {
+            let second = self.name()?;
+            // `keyspace.function(...)`: a function an extension computes.
+            if self.symbol("(") {
+                let mut args = Vec::new();
+                if !self.symbol(")") {
+                    args = self.list(|p| p.expr(0))?;
+                    self.expect(")")?;
+                }
+                let f = Table {
+                    keyspace: name,
+                    name: second,
+                };
+                return Ok(Expr::Function(f, args));
+            }
             name.push('.');
-            name.push_str(&self.name()?);
+            name.push_str(&second);
         }
         Ok(Expr::Column(name))
+    }
+
+    /// What follows `CREATE EXTENSION`.
+    fn extension(&mut self) -> Result<Extension, SqlError> {
+        let name = self.table()?;
+        let bytes = |p: &mut Self, word: &'static str| -> Result<Vec<u8>, SqlError> {
+            p.need(word)?;
+            let e = p.error("bytes");
+            match p.value()? {
+                Value::Bytes(b) => Ok(b),
+                _ => Err(e),
+            }
+        };
+        let module = bytes(self, "from")?;
+        let author = bytes(self, "author")?;
+        let signature = bytes(self, "signature")?;
+        let mut may = Capabilities::default();
+        loop {
+            let grant = if self.word("read") {
+                &mut may.read
+            } else if self.word("write") {
+                &mut may.write
+            } else if self.word("net") {
+                &mut may.net
+            } else {
+                break;
+            };
+            let more = self.parens(|p| {
+                p.list(|p| match p.peek().clone() {
+                    Token::Text(s) => {
+                        p.skip();
+                        Ok(s)
+                    }
+                    _ => p.name(),
+                })
+            })?;
+            grant.extend(more);
+        }
+        Ok(Extension {
+            name,
+            module,
+            author,
+            signature,
+            may,
+        })
+    }
+
+    /// The extension and export that a function or a trigger names:
+    /// `keyspace.extension ['export']`, by default the export `default`.
+    fn export(&mut self, default: &str) -> Result<(Table, String), SqlError> {
+        let extension = self.table()?;
+        let export = match self.peek().clone() {
+            Token::Text(s) => {
+                self.skip();
+                s
+            }
+            _ => default.into(),
+        };
+        Ok((extension, export))
+    }
+
+    /// What follows `CREATE FUNCTION`.
+    fn function(&mut self) -> Result<Function, SqlError> {
+        let name = self.table()?;
+        self.expect("(")?;
+        let mut params = Vec::new();
+        if !self.symbol(")") {
+            params = self.list(Self::ty)?;
+            self.expect(")")?;
+        }
+        self.need("returns")?;
+        let returns = self.ty()?;
+        self.need("language")?;
+        self.need("wasm")?;
+        self.need("as")?;
+        let (extension, export) = self.export(&name.name.clone())?;
+        Ok(Function {
+            name,
+            params,
+            returns,
+            extension,
+            export,
+        })
+    }
+
+    /// What follows `CREATE TRIGGER`.
+    fn trigger(&mut self) -> Result<Trigger, SqlError> {
+        let name = self.name()?;
+        self.need("after")?;
+        let event = |p: &mut Self| {
+            let e = p.error("INSERT, UPDATE or DELETE");
+            if p.word("insert") {
+                Ok(Action::Insert)
+            } else if p.word("update") {
+                Ok(Action::Update)
+            } else if p.word("delete") {
+                Ok(Action::Delete)
+            } else {
+                Err(e)
+            }
+        };
+        let mut on = vec![event(self)?];
+        while self.word("or") {
+            on.push(event(self)?);
+        }
+        self.need("on")?;
+        let table = self.table()?;
+        if self.word("for") {
+            self.need("each")?;
+            self.need("row")?;
+        }
+        self.need("execute")?;
+        self.need("extension")?;
+        let (extension, export) = self.export(&name)?;
+        Ok(Trigger {
+            name,
+            table,
+            on,
+            extension,
+            export,
+        })
     }
 
     fn case(&mut self) -> Result<Expr, SqlError> {
@@ -3118,7 +3275,9 @@ fn replace(e: &mut Expr, keys: &[Named]) {
         return;
     }
     match e {
-        Expr::Call(_, args) => args.iter_mut().for_each(|e| replace(e, keys)),
+        Expr::Call(_, args) | Expr::Function(_, args) => {
+            args.iter_mut().for_each(|e| replace(e, keys));
+        }
         Expr::Within(e, _) | Expr::Cast(e, _) => replace(e, keys),
         Expr::Json(j) => {
             replace(&mut j.of, keys);

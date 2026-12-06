@@ -124,6 +124,24 @@ ran is kept by the delegate, so it is only as honest as the delegate. A
 delegate keeps what it read (D-119). Binding its key to attested code is
 optional and depends on the host's attestation checks (D-5).
 
+## Extensions
+
+An extension (D-34) runs in the client, where the plaintext is, so the
+domain decides which ones run: each is signed by its author and runs only
+once as many admins as re-certification needs approved it in the control
+log, which records who approved what (D-35). The approval covers the
+module, its author, its name and its grants together, and a client checks
+the author's signature again before it runs one.
+
+It runs in an interpreter, not as native code: each call has its own
+instance, fuel and memory limits, and no clock, randomness, files or
+network. By default it only computes (D-39). A trigger may be granted
+reading other keyspaces, with the keys of the principal whose write fired
+it and no others; writing, as that principal, in the same transaction; and
+reaching named hosts. An extension can still leak what it is given to a
+host it may reach, or compute wrong answers: approval is a decision to
+trust its author with the rows it sees.
+
 ## What a breach of the node yields
 
 An attacker who copies everything on the node gets encrypted pages and log

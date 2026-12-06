@@ -8,7 +8,7 @@ use kontor_ir::{Decimal, Float, Interval, Type, Value};
 
 use crate::catalog::IndexKey;
 use crate::plan::row_value;
-use crate::{IndexInfo, QueryError, Row, TableInfo};
+use crate::{Catalog, IndexInfo, QueryError, Row, TableInfo};
 
 /// What `v` becomes in a column of type `ty`, if it can go there.
 pub(crate) fn fit(ty: &Type, v: Value) -> Result<Value, QueryError> {
@@ -330,11 +330,12 @@ pub fn read_row(t: &TableInfo, key: &[u8], value: &[u8]) -> Result<Row, QueryErr
 ///
 /// An index that computes values fails where computing them does.
 pub fn index_entry(
+    catalog: &Catalog,
     t: &TableInfo,
     ix: &IndexInfo,
     row: &[Value],
 ) -> Result<(Vec<u8>, Vec<u8>), QueryError> {
-    let values = index_values(t, ix, row)?;
+    let values = index_values(catalog, t, ix, row)?;
     let mut out = index_key(ix, &values);
     let pk = t.key.iter().filter_map(|i| row.get(*i));
     if ix.unique && !values.contains(&Value::Null) {
@@ -346,13 +347,19 @@ pub fn index_entry(
     Ok((out, Vec::new()))
 }
 
-/// The values a row has in an index, in order.
-pub fn index_values(t: &TableInfo, ix: &IndexInfo, row: &[Value]) -> Result<Row, QueryError> {
+/// The values a row has in an index, in order. `catalog` has the functions
+/// it computes values with.
+pub fn index_values(
+    catalog: &Catalog,
+    t: &TableInfo,
+    ix: &IndexInfo,
+    row: &[Value],
+) -> Result<Row, QueryError> {
     ix.keys
         .iter()
         .map(|k| match k {
             IndexKey::Column(i) => row.get(*i).cloned().ok_or(QueryError::Corrupt),
-            IndexKey::Expr(e, ty) => fit(ty, row_value(t, e, row)?),
+            IndexKey::Expr(e, ty) => fit(ty, row_value(catalog, t, e, row)?),
         })
         .collect()
 }

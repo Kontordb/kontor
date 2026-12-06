@@ -1178,6 +1178,48 @@ the versions before stay in its history, under the old subjects' keys. A
 table that leaves its keyspace's partition has its rows deleted there, but
 the partition is not retired: other tables use it.
 
+### Extensions
+
+Functions and triggers can be WebAssembly modules (D-34). An extension is
+signed by its author, and it runs only once as many admins as
+re-certification needs have approved it in the domain's log (D-35):
+until then, its functions fail, and so does every write to a table with
+one of its triggers. Changing its module, its author or what it may do
+needs approving again. `kontor extension` adds one from a file and signs
+it; in SQL it is
+
+```sql
+CREATE EXTENSION shop.maths FROM X'0061736d...' AUTHOR X'...' SIGNATURE X'...'
+  WRITE (shop) NET ('hooks.example.com');
+CREATE FUNCTION shop.score(INT, TEXT) RETURNS INT LANGUAGE WASM AS shop.maths 'score';
+SELECT id FROM shop.orders WHERE shop.score(amount, region) > 10;
+CREATE INDEX by_score ON shop.orders (shop.score(amount, region));
+CREATE TRIGGER notify AFTER INSERT OR UPDATE ON shop.orders FOR EACH ROW
+  EXECUTE EXTENSION shop.maths 'notify';
+```
+
+A function is called by its keyspace and name; the export defaults to its
+name, and a trigger's to the trigger's. A function only computes: it gets
+its arguments and gives a value. It can be used wherever an expression of
+the row can, in indexes too, where it computes the keys.
+
+A trigger runs after each row it is for changes, in the same transaction.
+It gets the change, the column names, and the row before and after, and
+gives null to let the change stand or text to refuse it with that reason.
+It may run statements, as the principal whose write fired it: reading its
+table's keyspace and those granted with `READ`, and writing in those
+granted with `WRITE`. What it reads of other keyspaces it reads as of now,
+outside the transaction, since a transaction is in one partition. It may
+reach the hosts granted with `NET`, through what the application gives the
+client (`Database::set_fetch`). Triggers that fire triggers go at most 8
+deep.
+
+Each call runs in a fresh instance of the module, with no clock and no
+randomness, and with limits on fuel (100 million instructions by default)
+and memory (16 MiB). The interface a module implements is in the
+documentation of the `kontor-ext` crate: numbers go in and out as `i64`
+and `f64`, anything else in the IR's binary form.
+
 ### DROP
 
 ```sql
@@ -1186,16 +1228,21 @@ DROP VIEW shop.big_orders;
 DROP PROPERTY GRAPH social.g;
 DROP INDEX shop.by_customer;
 DROP POLICY own ON shop.orders;
+DROP TRIGGER notify ON shop.orders;
+DROP FUNCTION shop.score;
+DROP EXTENSION shop.maths;
 DROP KEYSPACE shop;
 ```
 
 `DROP TABLE` removes a table from the schema; its rows can no longer be
 queried. A table that another's foreign key refers to, or that a view or
-property graph reads, stays. A keyspace must be empty to go. Only `RESTRICT` is supported, and is
+property graph reads, stays, and so does a function that an index, check,
+policy or view uses, and an extension that a function or trigger uses. A
+keyspace must be empty to go. Only `RESTRICT` is supported, and is
 the default.
 
 `IF NOT EXISTS` after `CREATE KEYSPACE`, `CREATE TABLE`, `CREATE INDEX`,
-`CREATE VIEW` and `CREATE PROPERTY GRAPH`, and `IF EXISTS` after `DROP`, make a statement do nothing when
+`CREATE VIEW`, `CREATE PROPERTY GRAPH`, `CREATE FUNCTION` and `CREATE TRIGGER`, and `IF EXISTS` after `DROP`, make a statement do nothing when
 what it would create is there, or what it would remove is not.
 
 ## Not supported yet

@@ -14,9 +14,12 @@ schema-statement = create-keyspace / create-table / create-partition
           / create-policy / create-index / create-view / create-graph
           / alter-table / drop-table / drop-view / drop-graph / drop-keyspace
           / drop-index / drop-policy / seal / resealed
+          / create-extension / drop-extension / create-function
+          / drop-function / create-trigger / drop-trigger
 quiet-statement = create-keyspace / create-table / create-index / create-view
           / create-graph / drop-table / drop-view / drop-graph / drop-keyspace
-          / drop-index / drop-policy
+          / drop-index / drop-policy / create-function / create-trigger
+          / drop-extension / drop-function / drop-trigger
 
 name  = #6.39(tstr)                 ; an identifier
 table = name                        ; "keyspace.name"
@@ -96,6 +99,16 @@ type             = h<"bool"> / h<"smallint"> / h<"int"> / h<"decimal"> / h<"floa
                  / [h<"array">, type] / h<"json">
                  / h<"vector"> / [h<"vector">, 1..16000]
 create-policy    = [h<"create-policy">, name, table, action, expr, enforced]
+; Extensions (D-34, D-35, D-39): a WebAssembly module, its author's
+; verifying key and signature, and what it may do besides compute.
+create-extension = [h<"create-extension">, table, bstr, bstr, bstr, may]
+may              = [h<"may">, [* tstr], [* tstr], [* tstr]]  ; read, write, net
+drop-extension   = [h<"drop-extension">, table]
+create-function  = [h<"create-function">, table, [* type], type, table, tstr]
+drop-function    = [h<"drop-function">, table]
+create-trigger   = [h<"create-trigger">, name, table,
+                    [+ (h<"insert"> / h<"update"> / h<"delete">)], table, tstr]
+drop-trigger     = [h<"drop-trigger">, name, table]
 action           = h<"all"> / h<"select"> / h<"insert"> / h<"update">
                  / h<"delete">
 enforced         = h<"advisory"> / h<"delegated">
@@ -152,6 +165,7 @@ expr = value
      / [h<"exists">, query]
      / [h<"within">, expr, query]
      / [h<"cast">, expr, type]
+     / [h<"function">, table, [* expr]]   ; an extension's function
      / [h<"json-exists">, expr, path, passing, json-exists]
      / [h<"json-value">, expr, path, passing, json-value]
      / [h<"json-query">, expr, path, passing, json-query]

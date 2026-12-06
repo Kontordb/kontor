@@ -1,0 +1,21 @@
+[package]
+name = "kontor-ext"
+description = "Runs WebAssembly extensions with capabilities, fuel and memory limits (spec doc 05 §4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-ir = { path = "../kontor-ir" }
+# The portable loop dispatch: tail-call dispatch keeps its stack only in
+# optimized builds, and debug builds overflow it on long loops.
+wasmi = { version = "=2.0.5", default-features = false, features = ["libm", "prefer-btree-collections", "deterministic", "validate", "portable-dispatch"] }
+
+[dev-dependencies]
+wat = "=1.243.0"
+
+[lints]
+workspace = true

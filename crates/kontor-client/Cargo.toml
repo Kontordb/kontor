@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 kontor-caps = { path = "../kontor-caps" }
 kontor-crypto = { path = "../kontor-crypto" }
+kontor-ext = { path = "../kontor-ext" }
 kontor-ir = { path = "../kontor-ir" }
 kontor-log = { path = "../kontor-log" }
 kontor-page = { path = "../kontor-page" }

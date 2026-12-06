@@ -265,6 +265,28 @@ const GOOD: &[(&str, &str)] = &[
         "SELECT * FROM s.x, GRAPH_TABLE (s.g MATCH (a)<-[e]->?(b)-[f]-{2}(c)<-[]-{,3}(d) COLUMNS (a.id)) t",
         "(select (scan s.x x) (join inner (select (graph-table t (s.g ((path walk (vertex a null true) (edge e null true any 0 1) (vertex b null true) (edge f null true any 2 2) (vertex c null true) (edge null null true left 0 3) (vertex d null true))) true ((id a.id))))) true))",
     ),
+    (
+        "SELECT s.double(n), s.f() FROM s.t WHERE s.same(name) = 'a'",
+        "(select (scan s.t t) (filter (= (function s.same (name)) \"a\")) (project (column1 (function s.double (n))) (column2 (function s.f ()))))",
+    ),
+    (
+        "CREATE EXTENSION s.e FROM X'0061736d' AUTHOR X'01' SIGNATURE X'02' READ (o, p) WRITE (s) NET ('api.example.com')",
+        "(create-extension s.e #0061736d #01 #02 (may (\"o\" \"p\") (\"s\") (\"api.example.com\")))",
+    ),
+    (
+        "CREATE FUNCTION IF NOT EXISTS s.f(INT, TEXT) RETURNS TEXT LANGUAGE WASM AS s.e 'go'",
+        "(quietly (create-function s.f (int text) text s.e \"go\"))",
+    ),
+    (
+        "CREATE TRIGGER audit AFTER INSERT OR DELETE ON s.t FOR EACH ROW EXECUTE EXTENSION s.e",
+        "(create-trigger audit s.t (insert delete) s.e \"audit\")",
+    ),
+    (
+        "DROP FUNCTION IF EXISTS s.f",
+        "(quietly (drop-function s.f))",
+    ),
+    ("DROP TRIGGER audit ON s.t", "(drop-trigger audit s.t)"),
+    ("DROP EXTENSION s.e", "(drop-extension s.e)"),
 ];
 
 #[test]

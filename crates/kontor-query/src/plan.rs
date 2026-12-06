@@ -19,8 +19,8 @@ use kontor_ir::{
 
 use crate::catalog::IndexKey;
 use crate::eval::{
-    Env, Expr, Fail, JsonCall, Sorted, Spec, Step, Sub, Table as JsonRows, TableColumn, Work, eval,
-    holds, parts, run, truth,
+    Env, Expr, Fail, JsonCall, Sorted, Spec, Step, Sub, Table as JsonRows, TableColumn, Udf, Work,
+    eval, holds, parts, run, truth,
 };
 use crate::fold::{Agg, Edge, Win};
 use crate::row::{fit, key, write};
@@ -495,11 +495,14 @@ pub(crate) fn check_row_expr(catalog: &Catalog, t: &TableInfo, e: &Ir) -> Result
 }
 
 /// What `e`, which reads only the row, is for a row of `t`.
-pub(crate) fn row_value(t: &TableInfo, e: &Ir, row: &[Value]) -> Result<Value, QueryError> {
-    // It has no queries in it, so it needs no other tables.
-    let catalog = Catalog::default();
+pub(crate) fn row_value(
+    catalog: &Catalog,
+    t: &TableInfo,
+    e: &Ir,
+    row: &[Value],
+) -> Result<Value, QueryError> {
     let mut p = Planner {
-        catalog: &catalog,
+        catalog,
         params: &[],
         principal: &[],
         scans: Vec::new(),
@@ -1525,6 +1528,20 @@ impl Planner<'_> {
                     Expr::Within(e, p.sub(q, scope, Some(1))?)
                 }
                 Ir::Cast(e, ty) => Expr::Cast(Box::new(p.expr(e, scope)?), ty.clone()),
+                Ir::Function(name, args) => {
+                    let f = p.catalog.function(name);
+                    let f = f.ok_or_else(|| QueryError::Unknown(name.name.clone()))?;
+                    if f.def.params.len() != args.len() {
+                        return Err(QueryError::Type);
+                    }
+                    let udf = Udf {
+                        name: format!("{}.{}", name.keyspace, name.name),
+                        params: f.def.params.clone(),
+                        returns: f.def.returns.clone(),
+                        bound: f.bound.clone(),
+                    };
+                    Expr::Udf(Rc::new(udf), p.exprs(args, scope)?)
+                }
                 Ir::Json(j) => {
                     let passing = p.passing(&j.passing, scope)?;
                     Expr::Json(Box::new(JsonCall {

@@ -73,11 +73,13 @@ pub enum Label {
     /// What a delegation binds: its sealed keys, the delegate's key, an
     /// enclave's measurement (D-7).
     Delegation,
+    /// What an admin approves of an extension (D-35).
+    Extension,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -112,6 +114,7 @@ impl Label {
         Self::Ir,
         Self::Window,
         Self::Delegation,
+        Self::Extension,
     ];
 
     /// The label's registered string.
@@ -151,6 +154,7 @@ impl Label {
             Self::Ir => "kontor/v1/ir",
             Self::Window => "kontor/v1/window",
             Self::Delegation => "kontor/v1/delegation",
+            Self::Extension => "kontor/v1/extension",
         }
     }
 }
@@ -186,11 +190,13 @@ pub enum SigContext {
     Reclaim,
     /// A device's application to join a domain's group.
     Apply,
+    /// An extension's author over what it wrote (D-35).
+    Extension,
 }
 
 impl SigContext {
     /// Every context, for registry checks.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Txn,
         Self::Submit,
         Self::Grant,
@@ -204,6 +210,7 @@ impl SigContext {
         Self::Recovery,
         Self::Reclaim,
         Self::Apply,
+        Self::Extension,
     ];
 
     /// The context's registered string.
@@ -222,6 +229,7 @@ impl SigContext {
             Self::Recovery => "recovery",
             Self::Reclaim => "reclaim",
             Self::Apply => "apply",
+            Self::Extension => "extension",
         }
     }
 }

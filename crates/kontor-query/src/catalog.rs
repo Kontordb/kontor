@@ -3,20 +3,43 @@
 use alloc::borrow::ToOwned as _;
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use kontor_ir::{
-    Action, Alter, Column, Expr, Graph, OnFail, Op, Policy, Query, RefAction, Schema, Seal,
-    Statement, Step, Table, Type, Value, View,
+    Action, Alter, Column, Expr, Extension, Function, Graph, OnFail, Op, Policy, Query, RefAction,
+    Schema, Seal, Statement, Step, Table, Trigger, Type, Value, View,
 };
 use kontor_types::{DomainId, PartitionId};
 
 use crate::graph;
 use crate::plan::{Plan, check_row_expr};
 use crate::row::{fit, fits};
-use crate::{QueryError, Row};
+use crate::{QueryError, Row, Udf};
+
+/// The largest module an extension can have.
+pub const MODULE: usize = 4 << 20;
+
+/// A function's implementation, as a client binds it.
+#[derive(Clone)]
+pub struct Bound(pub Rc<dyn Udf>);
+
+impl core::fmt::Debug for Bound {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Bound")
+    }
+}
+
+/// A function that an extension computes.
+#[derive(Clone, Debug)]
+pub struct FunctionInfo {
+    /// Its definition.
+    pub def: Function,
+    /// What computes it, once the client has checked its extension.
+    pub bound: Option<Bound>,
+}
 
 /// Where rows are kept. Who can read them depends on the domain (D-46).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -64,6 +87,8 @@ pub struct TableInfo {
     pub chunks: Option<Chunks>,
     /// Its indexes of near vectors, which are graphs, not orders.
     pub vectors: Vec<VectorIndex>,
+    /// Its triggers.
+    pub triggers: Vec<Trigger>,
 }
 
 /// An index of a vector column for finding the rows nearest a vector.
@@ -216,7 +241,7 @@ fn pure(e: &Expr) -> bool {
     match e {
         Expr::Value(_) | Expr::Column(_) => true,
         Expr::Param(_) | Expr::Scalar(_) | Expr::Exists(_) | Expr::Within(..) => false,
-        Expr::Call(_, args) => args.iter().all(pure),
+        Expr::Call(_, args) | Expr::Function(_, args) => args.iter().all(pure),
         Expr::Cast(e, _) => pure(e),
         Expr::Json(j) => {
             let fails = [&j.spec.empty, &j.spec.error];
@@ -344,6 +369,8 @@ pub struct Catalog {
     tables: BTreeMap<Table, TableInfo>,
     views: BTreeMap<Table, View>,
     graphs: BTreeMap<Table, Graph>,
+    extensions: BTreeMap<Table, Extension>,
+    functions: BTreeMap<Table, FunctionInfo>,
     next: u32,
 }
 
@@ -435,7 +462,54 @@ impl Catalog {
                 .tables
                 .get(t)
                 .is_some_and(|t| t.policies.iter().any(|p| p.name == *n)),
+            Statement::CreateFunction(f) => !self.functions.contains_key(&f.name),
+            Statement::CreateTrigger(t) => !self.trigger_exists(&t.name, &t.table),
+            Statement::DropExtension(t) => self.extensions.contains_key(t),
+            Statement::DropFunction(t) => self.functions.contains_key(t),
+            Statement::DropTrigger(n, t) => self.trigger_exists(n, t),
             _ => true,
+        }
+    }
+
+    /// Whether something new can be named `name`: its keyspace exists, and
+    /// the name is one a user can give.
+    fn named(&self, name: &Table) -> Result<(), QueryError> {
+        if !self.keyspaces.contains_key(&name.keyspace) {
+            return Err(QueryError::Unknown(name.keyspace.clone()));
+        }
+        plain(&name.name)
+    }
+
+    fn trigger_exists(&self, name: &str, table: &Table) -> bool {
+        let info = self.tables.get(table);
+        info.is_some_and(|t| t.triggers.iter().any(|g| g.name == name))
+    }
+
+    /// The extensions.
+    pub fn extensions(&self) -> impl Iterator<Item = &Extension> {
+        self.extensions.values()
+    }
+
+    /// An extension.
+    pub fn extension(&self, name: &Table) -> Option<&Extension> {
+        self.extensions.get(name)
+    }
+
+    /// The functions that extensions compute.
+    pub fn functions(&self) -> impl Iterator<Item = &FunctionInfo> {
+        self.functions.values()
+    }
+
+    /// A function that an extension computes.
+    pub fn function(&self, name: &Table) -> Option<&FunctionInfo> {
+        self.functions.get(name)
+    }
+
+    /// Has `f` compute a function, or nothing. Until it is bound, the
+    /// function fails.
+    pub fn bind(&mut self, name: &Table, f: Option<Rc<dyn Udf>>) {
+        if let Some(info) = self.functions.get_mut(name) {
+            info.bound = f.map(Bound);
         }
     }
 
@@ -483,6 +557,7 @@ impl Catalog {
                 | Statement::DropView(_)
                 | Statement::DropIndex(_)
                 | Statement::AlterTable(..)
+                | Statement::DropFunction(_)
         ) {
             next.validate()?;
         }
@@ -724,6 +799,83 @@ impl Catalog {
                 info.places = next.places;
                 self.number()?;
             }
+            Statement::CreateExtension(e) => {
+                if self.extensions.contains_key(&e.name) {
+                    return Err(QueryError::Exists(e.name.name.clone()));
+                }
+                self.named(&e.name)?;
+                if e.module.is_empty() || e.module.len() > MODULE {
+                    return Err(QueryError::Range);
+                }
+                self.extensions.insert(e.name.clone(), e.clone());
+                self.number()?;
+            }
+            Statement::DropExtension(name) => {
+                if !self.extensions.contains_key(name) {
+                    return Err(QueryError::Unknown(name.name.clone()));
+                }
+                let f = self
+                    .functions
+                    .values()
+                    .map(|f| (&f.def.extension, &f.def.name));
+                let t = self.tables.values().flat_map(|t| &t.triggers);
+                let mut users = f.chain(t.map(|t| (&t.extension, &t.table)));
+                if let Some((_, user)) = users.find(|(e, _)| *e == name) {
+                    return Err(QueryError::InUse(user.name.clone()));
+                }
+                self.extensions.remove(name);
+                self.number()?;
+            }
+            Statement::CreateFunction(f) => {
+                if self.functions.contains_key(&f.name) {
+                    return Err(QueryError::Exists(f.name.name.clone()));
+                }
+                self.named(&f.name)?;
+                if !self.extensions.contains_key(&f.extension) {
+                    return Err(QueryError::Unknown(f.extension.name.clone()));
+                }
+                if f.export.is_empty() {
+                    return Err(QueryError::Shape);
+                }
+                let info = FunctionInfo {
+                    def: f.clone(),
+                    bound: None,
+                };
+                self.functions.insert(f.name.clone(), info);
+                self.number()?;
+            }
+            Statement::DropFunction(name) => {
+                if self.functions.remove(name).is_none() {
+                    return Err(QueryError::Unknown(name.name.clone()));
+                }
+                self.number()?;
+            }
+            Statement::CreateTrigger(g) => {
+                self.table(&g.table)?.writable()?;
+                plain(&g.name)?;
+                if !self.extensions.contains_key(&g.extension) {
+                    return Err(QueryError::Unknown(g.extension.name.clone()));
+                }
+                if g.export.is_empty() {
+                    return Err(QueryError::Shape);
+                }
+                if self.trigger_exists(&g.name, &g.table) {
+                    return Err(QueryError::Exists(g.name.clone()));
+                }
+                if let Some(t) = self.tables.get_mut(&g.table) {
+                    t.triggers.push(g.clone());
+                }
+                self.number()?;
+            }
+            Statement::DropTrigger(name, table) => {
+                if !self.trigger_exists(name, table) {
+                    return Err(QueryError::Unknown(name.clone()));
+                }
+                if let Some(t) = self.tables.get_mut(table) {
+                    t.triggers.retain(|g| g.name != *name);
+                }
+                self.number()?;
+            }
             Statement::Quietly(s) => self.change(s, place)?,
             Statement::Select(_)
             | Statement::Insert(..)
@@ -827,7 +979,13 @@ impl Catalog {
                     if !pure(e) {
                         return Err(QueryError::Shape);
                     }
-                    match key_type(e) {
+                    let returns = match e {
+                        Expr::Function(f, _) => {
+                            self.functions.get(f).map(|f| f.def.returns.clone())
+                        }
+                        e => key_type(e),
+                    };
+                    match returns {
                         Some(ty) if keyable(&ty) => IndexKey::Expr(e.clone(), ty),
                         _ => return Err(QueryError::Type),
                     }
@@ -1217,6 +1375,7 @@ impl Catalog {
             former: Vec::new(),
             chunks,
             vectors: Vec::new(),
+            triggers: Vec::new(),
             schema,
         })
     }

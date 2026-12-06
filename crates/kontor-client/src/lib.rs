@@ -15,6 +15,7 @@ mod client;
 pub mod database;
 pub mod delegation;
 mod domains;
+pub mod extension;
 pub mod group;
 mod keys;
 pub mod keytree;

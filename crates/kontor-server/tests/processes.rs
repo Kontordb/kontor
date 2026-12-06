@@ -714,3 +714,41 @@ fn a_delegate_answers_for_members() {
     assert_eq!(audit.lines().count(), 2);
     drop(server);
 }
+
+/// `(module (func (export "double") (param i64) (result i64)
+///   local.get 0 local.get 0 i64.add))`
+const DOUBLE: &[u8] = b"\0asm\x01\0\0\0\
+    \x01\x06\x01\x60\x01\x7e\x01\x7e\
+    \x03\x02\x01\x00\
+    \x07\x0a\x01\x06double\x00\x00\
+    \x0a\x09\x01\x07\x00\x20\x00\x20\x00\x7c\x0b";
+
+#[test]
+fn extensions_are_added_and_approved() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor-extension");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let device = dir.join("device");
+    let (id, _) = new_device(&device);
+    let server = node(&dir, "127.0.0.1:0", &[id]);
+    let init = ["init", "--node", &at(&server), "--no-witness"];
+    kontor(&device, &init, "").unwrap();
+    kontor(&device, &["sql", "CREATE KEYSPACE app"], "").unwrap();
+    let module = dir.join("double.wasm");
+    std::fs::write(&module, DOUBLE).unwrap();
+    let module = module.to_str().unwrap();
+    let add = ["extension", "app.maths", module];
+    assert_eq!(
+        kontor(&device, &add, "").unwrap(),
+        "added app.maths, and approved it\n"
+    );
+    let f = "CREATE FUNCTION app.double(INT) RETURNS INT LANGUAGE WASM AS app.maths";
+    kontor(&device, &["sql", f], "").unwrap();
+    let q = ["sql", "SELECT app.double(21) AS n"];
+    assert_eq!(kontor(&device, &q, "").unwrap(), "n\n42\n");
+    // Approving twice is refused.
+    assert!(kontor(&device, &["approve", "app.maths"], "").is_err());
+    assert!(kontor(&device, &["approve", "app.none"], "").is_err());
+    let bad = ["extension", "app.other", module, "read"];
+    assert!(kontor(&device, &bad, "").is_err());
+}

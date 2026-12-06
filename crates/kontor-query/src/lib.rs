@@ -25,7 +25,8 @@ mod plan;
 mod row;
 
 pub use catalog::{
-    Catalog, Chunks, IndexInfo, IndexKey, Place, RefInfo, Sealing, TableInfo, VectorIndex, instant,
+    Bound, Catalog, Chunks, FunctionInfo, IndexInfo, IndexKey, Place, RefInfo, Sealing, TableInfo,
+    VectorIndex, instant,
 };
 pub use func::measure;
 pub use plan::{Change, Near, Plan, Scan, Target};
@@ -77,6 +78,18 @@ pub enum QueryError {
     /// A conflict that `ON CONFLICT` cannot resolve: it would change a row
     /// twice, or another constraint conflicts.
     Conflict,
+    /// An extension's function failed, or cannot run: why (D-34).
+    Extension(String),
+}
+
+/// A function that an extension computes, as a client runs it (D-34).
+pub trait Udf {
+    /// Its value for these arguments, or why there is none.
+    ///
+    /// # Errors
+    ///
+    /// Why the extension gave no value.
+    fn call(&self, args: &[Value]) -> Result<Value, String>;
 }
 
 impl fmt::Display for QueryError {

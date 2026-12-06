@@ -50,6 +50,7 @@ use kontor_caps::{Entropy as _, IoError, PeerIdentity, SecretStore as _, WallClo
 use kontor_client::SignedIr;
 use kontor_client::database::{Answer, Database};
 use kontor_client::delegation::{Grant, ask, read_answer};
+use kontor_client::extension::sign_extension;
 use kontor_client::group::sign_application;
 use kontor_client::keytree::Custody;
 use kontor_client::offline::{Outcome, Resolution, WINDOW};
@@ -62,7 +63,7 @@ use kontor_host_std::{
     TlsServer, TransportKey,
 };
 use kontor_ir::version::Versioned;
-use kontor_ir::{Column, Statement, Table, Type, Value};
+use kontor_ir::{Capabilities, Column, Statement, Table, Type, Value};
 use kontor_log::KvError;
 use kontor_log::check::PageSource as _;
 use kontor_log::codec::{Reader, Writer};
@@ -845,6 +846,60 @@ impl Device {
         Ok(())
     }
 
+    /// Adds an extension that this device wrote, as its author, and
+    /// approves it (D-34, D-35). Other admins whose approval it needs run
+    /// `approve`.
+    async fn extension(&self, name: &str, file: &str, grants: &[String]) -> Result<(), Failure> {
+        let (keyspace, short) = name
+            .split_once('.')
+            .ok_or("name the extension as keyspace.name")?;
+        let mut may = Capabilities::default();
+        for pair in grants.chunks(2) {
+            let (what, to) = match pair {
+                [what, to] => (what.as_str(), to.clone()),
+                _ => return Err("grant read <keyspace>, write <keyspace> or net <host>".into()),
+            };
+            match what {
+                "read" => may.read.push(to),
+                "write" => may.write.push(to),
+                "net" => may.net.push(to),
+                _ => return Err("grant read <keyspace>, write <keyspace> or net <host>".into()),
+            }
+        }
+        let module = std::fs::read(file)?;
+        let mut e = OsEntropy::open()?;
+        let ext = sign_extension(&self.me, Table::new(keyspace, short), module, may, &mut e)?;
+        let c = Box::pin(self.open()).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let mut db = Database::new(c)?;
+        let s = Statement::CreateExtension(ext.clone());
+        Box::pin(db.define(&self.me, [&self.me, &self.second], &s)).await?;
+        db.client(domain)?.approve_extension(&self.me, &ext).await?;
+        let mut c = db.detach(domain).ok_or(KvError::Missing)?;
+        self.attest(&mut c).await?;
+        say(&format!("added {name}, and approved it"))
+    }
+
+    /// Approves an extension that another admin added.
+    async fn approve(&self, name: &str) -> Result<(), Failure> {
+        let (keyspace, short) = name
+            .split_once('.')
+            .ok_or("name the extension as keyspace.name")?;
+        let c = Box::pin(self.open()).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let mut db = Database::new(c)?;
+        Box::pin(db.refresh()).await?;
+        let ext = db
+            .catalog()
+            .extension(&Table::new(keyspace, short))
+            .cloned();
+        let ext = ext.ok_or_else(|| format!("no extension {name}"))?;
+        db.client(domain)?.approve_extension(&self.me, &ext).await?;
+        let mut c = db.detach(domain).ok_or(KvError::Missing)?;
+        self.attest(&mut c).await?;
+        say(&format!("approved {name}"))
+    }
+
     async fn forget(&self, kind: &str, who: &str) -> Result<(), Failure> {
         let c = Box::pin(self.open()).await?;
         let domain = c.control().domain().ok_or(KvError::Missing)?;
@@ -1237,6 +1292,11 @@ async fn run(o: Options) -> Result<(), Failure> {
             let at = o.import.get("listen").ok_or("--listen is required")?;
             d.serve(at).await
         }
+        (Some("extension"), Some(name)) => match rest {
+            [_, file, grants @ ..] => d.extension(name, file, grants).await,
+            _ => Err("use: extension <keyspace.name> <module.wasm> [read|write|net <to>]...".into()),
+        },
+        (Some("approve"), Some(name)) if rest.len() == 1 => d.approve(name).await,
         (Some("queued"), None) => d.queued().await,
         (Some("resolve"), Some(id)) => match rest {
             [_, how] => d.resolve(id, how).await,
@@ -1248,7 +1308,7 @@ async fn run(o: Options) -> Result<(), Failure> {
             d.import(table, sqlite).await
         }
         _ => {
-            Err("use: key, init, sql, import, queued, resolve, forget, reseal, tend, recover, apply, add, members, remove, offer, delegate, accept or serve (see --help)".into())
+            Err("use: key, init, sql, import, queued, resolve, forget, reseal, tend, recover, apply, add, members, remove, offer, delegate, accept, serve, extension or approve (see --help)".into())
         }
     }
 }

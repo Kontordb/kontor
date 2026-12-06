@@ -35,6 +35,8 @@ node, the witness and the log are kept there, so later commands need only
 | `delegate` | Gives a delegate a table's rows written from `<hours back>` hours before this one to `<hours ahead>` hours after it, and the tables' definitions. With `write`, it may also write in those hours. Writes the sealed keys, for the delegate. |
 | `accept` | Takes the keys of delegations, on a delegate. |
 | `serve` | Runs statements that members sign, on a delegate, and prints its identity and address. It keeps the time, the member and the hash of each statement it runs in `audit` in its directory, before it answers. |
+| `extension` | Adds a WebAssembly module as an extension, signed by this device as its author, and approves it. After the module come its grants: `read <keyspace>`, `write <keyspace>`, `net <host>`. See [extensions](sql.md#extensions). |
+| `approve` | Approves an extension that another admin added, where a domain needs more than one admin's approval. |
 
 ### Working offline
 
