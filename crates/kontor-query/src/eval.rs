@@ -31,6 +31,46 @@ pub(crate) enum Expr {
     Json(Box<JsonCall>),
 }
 
+impl Expr {
+    /// Whether two expressions are the same, where neither has a query in
+    /// it: a query is never the same.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let all =
+            |a: &[Self], b: &[Self]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y));
+        match (self, other) {
+            (Self::Value(a), Self::Value(b)) => a == b,
+            (Self::Cell(a, b), Self::Cell(c, d)) => a == c && b == d,
+            (Self::Call(o, a), Self::Call(p, b)) => o == p && all(a, b),
+            (Self::Cast(a, t), Self::Cast(b, u)) => t == u && a.same(b),
+            (Self::Json(a), Self::Json(b)) => {
+                a.of.same(&b.of)
+                    && a.passing.len() == b.passing.len()
+                    && a.passing
+                        .iter()
+                        .zip(&b.passing)
+                        .all(|((m, x), (n, y))| m == n && x.same(y))
+                    && a.spec.same(&b.spec)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Spec {
+    fn same(&self, other: &Self) -> bool {
+        let fail = |a: &Fail, b: &Fail| match (a, b) {
+            (Fail::Default(x), Fail::Default(y)) => x.same(y),
+            (Fail::Default(_), _) | (_, Fail::Default(_)) => false,
+            _ => core::mem::discriminant(a) == core::mem::discriminant(b),
+        };
+        self.kind == other.kind
+            && self.path == other.path
+            && self.returning == other.returning
+            && fail(&self.empty, &other.empty)
+            && fail(&self.error, &other.error)
+    }
+}
+
 /// `JSON_EXISTS`, `JSON_VALUE` or `JSON_QUERY`, with names resolved.
 #[derive(Debug)]
 pub(crate) struct JsonCall {

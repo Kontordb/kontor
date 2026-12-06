@@ -17,6 +17,7 @@ use kontor_ir::{
     Window,
 };
 
+use crate::catalog::IndexKey;
 use crate::eval::{
     Env, Expr, Fail, JsonCall, Sorted, Spec, Step, Sub, Table as JsonRows, TableColumn, Work, eval,
     holds, parts, run, truth,
@@ -41,7 +42,8 @@ pub struct Scan {
     pub hi: Option<Vec<u8>>,
     /// The index that `lo` and `hi` are in, if not the table.
     pub via: Option<u32>,
-    /// Columns that are compared with values.
+    /// Columns, and values indexes compute, that are compared with values:
+    /// by their slots.
     bounds: Vec<(usize, Op, Value)>,
 }
 
@@ -329,6 +331,28 @@ impl Write {
     }
 }
 
+/// Where a scan notes bounds on the keys of each of a table's indexes: a
+/// column's place, or past the columns for a value an index computes.
+fn slots(t: &TableInfo) -> Vec<Vec<usize>> {
+    let mut next = t.schema.columns.len();
+    let mut out = Vec::new();
+    for ix in &t.indexes {
+        let mut one = Vec::new();
+        for k in &ix.keys {
+            one.push(match k {
+                IndexKey::Column(i) => *i,
+                IndexKey::Expr(..) => {
+                    let slot = next;
+                    next = next.saturating_add(1);
+                    slot
+                }
+            });
+        }
+        out.push(one);
+    }
+    out
+}
+
 impl Scan {
     /// Finds where the rows are: by primary key, or through the index that
     /// narrows them down most.
@@ -336,8 +360,8 @@ impl Scan {
         self.sealed = t.sealed.iter().map(|i| self.is(*i, &[Op::Eq])).collect();
         let (mut best, lo, hi) = self.range(&t.key, key(t, []), true);
         (self.lo, self.hi, self.via) = (lo, hi, None);
-        for ix in &t.indexes {
-            let (score, lo, hi) = self.range(&ix.columns, ix.id.to_be_bytes().to_vec(), false);
+        for (ix, slots) in t.indexes.iter().zip(slots(t)) {
+            let (score, lo, hi) = self.range(&slots, ix.id.to_be_bytes().to_vec(), false);
             if score > best {
                 best = score;
                 (self.lo, self.hi, self.via) = (lo, hi, Some(ix.id));
@@ -414,6 +438,31 @@ pub(crate) fn check_row_expr(catalog: &Catalog, t: &TableInfo, e: &Ir) -> Result
     };
     let columns = columns(t, &t.schema.table.name);
     p.expr(e, &Scope::new(&columns, None)).map(drop)
+}
+
+/// What `e`, which reads only the row, is for a row of `t`.
+pub(crate) fn row_value(t: &TableInfo, e: &Ir, row: &[Value]) -> Result<Value, QueryError> {
+    // It has no queries in it, so it needs no other tables.
+    let catalog = Catalog::default();
+    let mut p = Planner {
+        catalog: &catalog,
+        params: &[],
+        principal: &[],
+        scans: Vec::new(),
+        depth: DEPTH,
+        reach: usize::MAX,
+        work: Vec::new(),
+    };
+    let columns = columns(t, &t.schema.table.name);
+    let e = p.expr(e, &Scope::new(&columns, None))?;
+    eval(
+        &e,
+        &Env {
+            row,
+            outer: None,
+            loaded: &[],
+        },
+    )
 }
 
 /// The columns that names can refer to, from the inside out.
@@ -567,7 +616,10 @@ impl Planner<'_> {
             if same(&t.key) {
                 Target::Key
             } else {
-                let ix = t.indexes.iter().find(|ix| ix.unique && same(&ix.columns));
+                let ix = t
+                    .indexes
+                    .iter()
+                    .find(|ix| ix.unique && ix.columns().is_some_and(|c| same(&c)));
                 let ix = ix.ok_or_else(|| QueryError::Unknown(c.target.join(", ")))?;
                 Target::Index(ix.id)
             }
@@ -679,9 +731,9 @@ impl Planner<'_> {
     fn narrow(&mut self, e: &Expr, open: &[(usize, usize)]) {
         for part in parts(e) {
             let Expr::Call(op, args) = part else { continue };
-            let (op, cell, v) = match args.as_slice() {
-                [Expr::Cell(0, i), Expr::Value(v)] => (*op, *i, v),
-                [Expr::Value(v), Expr::Cell(0, i)] => {
+            let (op, side, v) = match args.as_slice() {
+                [side, Expr::Value(v)] => (*op, side, v),
+                [Expr::Value(v), side] => {
                     let op = match op {
                         Op::Lt => Op::Gt,
                         Op::Le => Op::Ge,
@@ -689,11 +741,18 @@ impl Planner<'_> {
                         Op::Ge => Op::Le,
                         op => *op,
                     };
-                    (op, *i, v)
+                    (op, side, v)
                 }
                 _ => continue,
             };
             let known = matches!(op, Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge);
+            let Expr::Cell(0, cell) = side else {
+                if known {
+                    self.narrow_keys(side, op, v, open);
+                }
+                continue;
+            };
+            let cell = *cell;
             let from = open.iter().filter(|(_, start)| *start <= cell);
             let Some((scan, start)) = from.max_by_key(|(_, start)| *start) else {
                 continue;
@@ -713,6 +772,44 @@ impl Planner<'_> {
                 .filter(|v| *v != Value::Null);
             if let (true, Some(v)) = (known, stored) {
                 scan.bounds.push((i, op, v));
+            }
+        }
+    }
+
+    /// Notes, for each index that computes `side` from a scan's row, that
+    /// it is compared with `v`.
+    fn narrow_keys(&mut self, side: &Expr, op: Op, v: &Value, open: &[(usize, usize)]) {
+        for &(scan, start) in open {
+            let Some(table) = self.scans.get(scan).map(|s| s.table.clone()) else {
+                continue;
+            };
+            let Ok(t) = self.catalog.table(&table) else {
+                continue;
+            };
+            // The names the scan's columns have where `side` was planned.
+            let mut names = vec![String::new(); start];
+            names.extend(t.schema.columns.iter().map(|c| c.name.clone()));
+            let mut found = Vec::new();
+            for (ix, slots) in t.indexes.iter().zip(slots(t)) {
+                for (k, slot) in ix.keys.iter().zip(slots) {
+                    let IndexKey::Expr(e, ty) = k else { continue };
+                    // Planning it says nothing of what the query reads.
+                    let reach = self.reach;
+                    let same = self
+                        .expr(e, &Scope::new(&names, None))
+                        .is_ok_and(|e| e.same(side));
+                    self.reach = reach;
+                    // As the index stores it, as for columns.
+                    let stored = fit(ty, v.clone()).ok().filter(|v| *v != Value::Null);
+                    if let (true, false, Some(v)) =
+                        (same, matches!(ty, Type::Interval | Type::Array(_)), stored)
+                    {
+                        found.push((slot, op, v));
+                    }
+                }
+            }
+            if let Some(scan) = self.scans.get_mut(scan) {
+                scan.bounds.extend(found);
             }
         }
     }

@@ -47,6 +47,7 @@ impl Db {
                 | Statement::CreatePartition(..)
                 | Statement::CreatePolicy(_)
                 | Statement::CreateIndex(_)
+                | Statement::AlterTable(..)
         );
         if ddl {
             let place = Place {
@@ -1257,7 +1258,38 @@ fn json_values() {
         // Equal JSON can be written in more than one way.
         ("CREATE TABLE f.bad (j JSON PRIMARY KEY)", QueryError::Type),
         ("CREATE INDEX by_doc ON f.docs (k, doc)", QueryError::Type),
+        // An index's values say their type, and come from the row alone.
+        ("CREATE INDEX i ON f.docs ((doc -> 'a'))", QueryError::Type),
+        ("CREATE INDEX i ON f.docs ((k || 'x'))", QueryError::Type),
+        (
+            "CREATE INDEX i ON f.docs (JSON_QUERY(doc, '$.a'))",
+            QueryError::Type,
+        ),
+        (
+            "CREATE INDEX i ON f.docs ((CAST((SELECT 1) AS INT)))",
+            QueryError::Shape,
+        ),
+        (
+            "CREATE INDEX i ON f.docs (JSON_VALUE(body, '$.a'))",
+            QueryError::Unknown("body".into()),
+        ),
+        (
+            "CREATE INDEX i ON f.docs (JSON_VALUE(doc, '$.a'), JSON_VALUE(doc, '$.a'))",
+            QueryError::Ambiguous("i".into()),
+        ),
     ] {
         assert_eq!(db.fails(sql), error, "{sql}");
     }
+    db.run(
+        "CREATE INDEX by_a ON f.docs (JSON_VALUE(doc, '$.a' RETURNING INT))",
+        &[],
+    )
+    .unwrap();
+    for sql in [
+        "ALTER TABLE f.docs RENAME COLUMN doc TO body",
+        "ALTER TABLE f.docs DROP COLUMN doc",
+    ] {
+        assert_eq!(db.fails(sql), QueryError::InUse("docs".into()), "{sql}");
+    }
+    db.run("ALTER TABLE f.docs DROP COLUMN k", &[]).unwrap();
 }

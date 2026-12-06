@@ -540,6 +540,144 @@ fn indexes_find_rows() {
 }
 
 #[test]
+fn json_paths_are_indexed() {
+    run(14, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.d (id INT PRIMARY KEY, x INT, doc JSON)")
+            .await
+            .unwrap();
+        for i in 0..30 {
+            let doc = match i % 6 {
+                0 => "NULL".to_owned(),
+                1 => "'{\"n\": 1}'".to_owned(),
+                _ => format!("'{{\"sku\": \"a{}\", \"n\": {i}}}'", i % 4),
+            };
+            db.run(&format!("INSERT INTO s.d VALUES ({i}, {i}, {doc})"))
+                .await
+                .unwrap();
+        }
+        let plan = |db: &Db, sql: &str| {
+            let s = kontor_sql::parse(sql).unwrap();
+            let p = Plan::new(db.db.catalog(), &s, &[], &[]).unwrap();
+            p.scans.first().unwrap().via.is_some()
+        };
+        let sku = "SELECT id FROM s.d WHERE JSON_VALUE(doc, '$.sku') = 'a2' ORDER BY id";
+        let n = "SELECT id FROM s.d d WHERE CAST(d.doc ->> 'n' AS INT) >= 20 ORDER BY id";
+        let (sku_before, n_before) = (db.rows(sku).await, db.rows(n).await);
+        assert_eq!(sku_before.len(), 5);
+        db.define("CREATE INDEX by_sku ON s.d (JSON_VALUE(doc, '$.sku'))")
+            .await
+            .unwrap();
+        db.define("CREATE INDEX by_n ON s.d ((CAST(doc ->> 'n' AS INT)), id)")
+            .await
+            .unwrap();
+        assert!(plan(&db, sku));
+        assert!(plan(&db, n));
+        // Not the same path, nor the same expression.
+        assert!(!plan(
+            &db,
+            "SELECT id FROM s.d WHERE JSON_VALUE(doc, '$.n') = '2'"
+        ));
+        assert!(!plan(
+            &db,
+            "SELECT id FROM s.d WHERE CAST(doc ->> 'x' AS INT) = 2"
+        ));
+        assert_eq!(db.rows(sku).await, sku_before);
+        assert_eq!(db.rows(n).await, n_before);
+
+        // Entries change with their rows' JSON.
+        db.run("UPDATE s.d SET doc = '{\"sku\": \"a2\", \"n\": 99}' WHERE id = 0")
+            .await
+            .unwrap();
+        db.run("UPDATE s.d SET doc = NULL WHERE id = 26")
+            .await
+            .unwrap();
+        db.run("DELETE FROM s.d WHERE id = 10").await.unwrap();
+        let scanned = |q: &str| {
+            q.replace("WHERE ", "WHERE id + 0 >= 0 AND (")
+                .replace(" ORDER", ") ORDER")
+        };
+        for q in [sku, n] {
+            assert_eq!(db.rows(q).await, db.rows(&scanned(q)).await, "{q}");
+        }
+        assert_eq!(
+            db.rows(sku).await,
+            [[Int(0)], [Int(2)], [Int(14)], [Int(22)]]
+        );
+        // An index's expressions name the columns, which can move.
+        db.define("ALTER TABLE s.d DROP COLUMN x").await.unwrap();
+        db.run("INSERT INTO s.d VALUES (30, '{\"sku\": \"a2\", \"n\": 30}')")
+            .await
+            .unwrap();
+        db.run("UPDATE s.d SET doc = '{\"n\": 31}' WHERE id = 2")
+            .await
+            .unwrap();
+        for q in [sku, n] {
+            assert!(plan(&db, q));
+            assert_eq!(db.rows(q).await, db.rows(&scanned(q)).await, "{q}");
+        }
+        assert_eq!(
+            db.rows(sku).await,
+            [[Int(0)], [Int(14)], [Int(22)], [Int(30)]]
+        );
+        // Bounds of other types, and ranges, find what a scan finds.
+        for q in [
+            "SELECT id FROM s.d d WHERE CAST(d.doc ->> 'n' AS INT) > 19.5 ORDER BY id",
+            "SELECT id FROM s.d d WHERE CAST(d.doc ->> 'n' AS INT) <= 20.5 ORDER BY id",
+            "SELECT id FROM s.d d WHERE CAST(d.doc ->> 'n' AS INT) = 21.0 ORDER BY id",
+            "SELECT id FROM s.d d WHERE 22 < CAST(d.doc ->> 'n' AS INT) ORDER BY id",
+            "SELECT id FROM s.d WHERE JSON_VALUE(doc, '$.sku') > 'a1' AND JSON_VALUE(doc, '$.sku') <= 'a2' ORDER BY id",
+            "SELECT id FROM s.d WHERE JSON_VALUE(doc, '$.sku') = 'a' ORDER BY id",
+        ] {
+            assert!(plan(&db, q), "{q}");
+            assert_eq!(db.rows(q).await, db.rows(&scanned(q)).await, "{q}");
+            assert!(!db.rows(q).await.is_empty() || q.contains("= 'a'"), "{q}");
+        }
+        let r = db.define("ALTER TABLE s.d RENAME COLUMN doc TO body").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::InUse("d".into()))));
+
+        // A value an index cannot compute fails the statement.
+        let r = db
+            .run("INSERT INTO s.d VALUES (40, '{\"n\": \"x\"}')")
+            .await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Format)));
+        // As it fails an index over rows there are, which is not made.
+        let r = db
+            .define("CREATE INDEX bad ON s.d ((CAST(doc ->> 'sku' AS INT)))")
+            .await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Format)));
+        db.run("INSERT INTO s.d VALUES (41, '{\"sku\": \"b\"}')")
+            .await
+            .unwrap();
+
+        // Unique values computed from JSON.
+        db.define("CREATE UNIQUE INDEX by_code ON s.d (JSON_VALUE(doc, '$.code'))")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.d VALUES (50, '{\"code\": \"x\"}')")
+            .await
+            .unwrap();
+        let r = db
+            .run("INSERT INTO s.d VALUES (51, '{\"code\": \"x\"}')")
+            .await;
+        assert_eq!(r, Err(DbError::Duplicate));
+        db.run("INSERT INTO s.d VALUES (51, '{\"code\": \"x\"}') ON CONFLICT DO NOTHING")
+            .await
+            .unwrap();
+        let r = db
+            .define("CREATE UNIQUE INDEX by_sku2 ON s.d (JSON_VALUE(doc, '$.sku'))")
+            .await;
+        assert_eq!(r, Err(DbError::Duplicate));
+        assert_eq!(
+            db.rows("SELECT id FROM s.d WHERE JSON_VALUE(doc, '$.code') = 'x'")
+                .await,
+            [[Int(50)]]
+        );
+    });
+}
+
+#[test]
 fn defaults_returning_and_conflicts() {
     run(11, |w| async move {
         let mut db = Db::new(w).await;

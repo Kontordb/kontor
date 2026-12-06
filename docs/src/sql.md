@@ -831,6 +831,26 @@ when it is created. Index names are unique per keyspace.
 `CREATE UNIQUE INDEX` also keeps two rows from having the same values there,
 but for nulls; it fails, and is not made, if rows there have them already.
 
+An index can also sort by values computed from each row, such as a path into
+JSON. Then a query that compares the same expression with a value uses it:
+
+```sql
+CREATE INDEX by_sku ON shop.events (JSON_VALUE(body, '$.sku'));
+CREATE UNIQUE INDEX by_ref ON shop.events ((CAST(body ->> 'ref' AS INT)));
+SELECT id FROM shop.events WHERE JSON_VALUE(body, '$.sku') = 'A-7';
+```
+
+The expression goes in parentheses unless it is a call. It reads only the
+row's columns: no subqueries and no parameters. It says the type of its
+value, which has to be one an index can sort: `CAST(... AS type)`,
+`JSON_VALUE` (text unless it says `RETURNING`), `JSON_EXISTS`, or `->>`
+(text). JSON itself cannot be a key, since equal JSON can be written in more
+than one way. A row for which the expression fails, as a `CAST` of text that
+is not a number does, cannot be written; an index that fails for a row that
+exists already is not made. A column that an index's expression reads cannot
+be dropped or renamed. A query uses the index only for the same expression:
+`JSON_VALUE(body, '$.sku')` does not match `body ->> 'sku'`.
+
 ### CREATE PARTITION
 
 ```sql

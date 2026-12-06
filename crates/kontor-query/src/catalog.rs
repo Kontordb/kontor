@@ -8,8 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use kontor_ir::{
-    Action, Alter, Column, Expr, Op, Policy, Query, RefAction, Schema, Seal, Statement, Step,
-    Table, Type, Value, View,
+    Action, Alter, Column, Expr, OnFail, Op, Policy, Query, RefAction, Schema, Seal, Statement,
+    Step, Table, Type, Value, View,
 };
 use kontor_types::{DomainId, PartitionId};
 
@@ -81,10 +81,63 @@ pub struct IndexInfo {
     pub name: String,
     /// Its number, never used again, from the same series as tables'.
     pub id: u32,
-    /// Where its columns are in the table's rows.
-    pub columns: Vec<usize>,
+    /// What it sorts by, in order.
+    pub keys: Vec<IndexKey>,
     /// Whether no two rows have the same values there, but for nulls.
     pub unique: bool,
+}
+
+/// What an index sorts by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexKey {
+    /// A column, by where it is in the table's rows.
+    Column(usize),
+    /// A value computed from the row's columns, which names them, and its
+    /// type.
+    Expr(Expr, Type),
+}
+
+impl IndexInfo {
+    /// Where its columns are, if it has only columns.
+    pub fn columns(&self) -> Option<Vec<usize>> {
+        self.keys
+            .iter()
+            .map(|k| match k {
+                IndexKey::Column(i) => Some(*i),
+                IndexKey::Expr(..) => None,
+            })
+            .collect()
+    }
+}
+
+/// Whether an index can compute `e` for each row: it reads the row and
+/// nothing else.
+fn pure(e: &Expr) -> bool {
+    match e {
+        Expr::Value(_) | Expr::Column(_) => true,
+        Expr::Param(_) | Expr::Scalar(_) | Expr::Exists(_) | Expr::Within(..) => false,
+        Expr::Call(_, args) => args.iter().all(pure),
+        Expr::Cast(e, _) => pure(e),
+        Expr::Json(j) => {
+            let fails = [&j.spec.empty, &j.spec.error];
+            pure(&j.of)
+                && j.passing.iter().all(|(_, e)| pure(e))
+                && fails.iter().all(|f| match f {
+                    OnFail::Default(e) => pure(e),
+                    _ => true,
+                })
+        }
+    }
+}
+
+/// The type of what an index computes, where the expression says it.
+fn key_type(e: &Expr) -> Option<Type> {
+    match e {
+        Expr::Cast(_, ty) => Some(ty.clone()),
+        Expr::Json(j) => Some(j.spec.returning.clone()),
+        Expr::Call(Op::JsonFieldText, _) => Some(Type::Text),
+        _ => None,
+    }
 }
 
 /// A foreign key.
@@ -162,7 +215,11 @@ impl TableInfo {
         self.sealed.iter_mut().for_each(down);
         self.subject.iter_mut().for_each(down);
         for ix in &mut self.indexes {
-            ix.columns.iter_mut().for_each(down);
+            for k in &mut ix.keys {
+                if let IndexKey::Column(i) = k {
+                    down(i);
+                }
+            }
         }
         for r in &mut self.references {
             r.columns.iter_mut().for_each(down);
@@ -355,7 +412,8 @@ impl Catalog {
                         continue;
                     }
                     let name = format!("{}_{}_key", s.table.name, u.join("_"));
-                    self.add_index(&s.table, &name, u, true)?;
+                    let keys: Vec<Expr> = u.iter().map(|c| Expr::Column(c.clone())).collect();
+                    self.add_index(&s.table, &name, &keys, true)?;
                 }
                 for r in &s.references {
                     self.add_reference(&s.table, r)?;
@@ -411,7 +469,7 @@ impl Catalog {
             }
             Statement::CreateIndex(ix) => {
                 self.table(&ix.table)?.writable()?;
-                self.add_index(&ix.table, &ix.name, &ix.columns, ix.unique)?;
+                self.add_index(&ix.table, &ix.name, &ix.keys, ix.unique)?;
             }
             Statement::CreateView(v) => {
                 if self.taken(&v.table) {
@@ -569,10 +627,11 @@ impl Catalog {
                 // As for a new table: each partition has its own rows, and a
                 // transaction is in one.
                 let ix = t.indexes.iter().filter(|i| i.unique);
-                if let Some(ix) = ix
-                    .into_iter()
-                    .find(|i| !sealed.iter().all(|s| i.columns.contains(s)))
-                {
+                if let Some(ix) = ix.into_iter().find(|i| {
+                    !sealed
+                        .iter()
+                        .all(|s| i.keys.contains(&IndexKey::Column(*s)))
+                }) {
                     return Err(QueryError::Partitioned(ix.name.clone()));
                 }
                 let refers = !t.references.is_empty()
@@ -600,7 +659,7 @@ impl Catalog {
         &mut self,
         table: &Table,
         name: &str,
-        columns: &[String],
+        keys: &[Expr],
         unique: bool,
     ) -> Result<(), QueryError> {
         plain(name)?;
@@ -609,22 +668,39 @@ impl Catalog {
         }
         let t = self.table(table)?;
         let mut at = Vec::new();
-        for c in columns {
-            let i = t.column(c)?;
-            if at.contains(&i) {
-                return Err(QueryError::Ambiguous(c.clone()));
+        for k in keys {
+            let key = match k {
+                Expr::Column(c) if t.column(c).is_ok() => {
+                    let i = t.column(c)?;
+                    if !t.schema.columns.get(i).is_some_and(|c| keyable(&c.ty)) {
+                        return Err(QueryError::Type);
+                    }
+                    IndexKey::Column(i)
+                }
+                // A value the row's columns give, of a type the expression
+                // says.
+                e => {
+                    check_row_expr(self, t, e)?;
+                    if !pure(e) {
+                        return Err(QueryError::Shape);
+                    }
+                    match key_type(e) {
+                        Some(ty) if keyable(&ty) => IndexKey::Expr(e.clone(), ty),
+                        _ => return Err(QueryError::Type),
+                    }
+                }
+            };
+            if at.contains(&key) {
+                return Err(QueryError::Ambiguous(name.to_owned()));
             }
-            if !t.schema.columns.get(i).is_some_and(|c| keyable(&c.ty)) {
-                return Err(QueryError::Type);
-            }
-            at.push(i);
+            at.push(key);
         }
         if at.is_empty() {
             return Err(QueryError::Shape);
         }
         // Each partition has its own rows, so only values that include the
         // sealed columns are unique in all of them.
-        if unique && !t.sealed.iter().all(|s| at.contains(s)) {
+        if unique && !t.sealed.iter().all(|s| at.contains(&IndexKey::Column(*s))) {
             return Err(QueryError::Partitioned(name.to_owned()));
         }
         let id = self.number()?;
@@ -632,7 +708,7 @@ impl Catalog {
             t.indexes.push(IndexInfo {
                 name: name.to_owned(),
                 id,
-                columns: at,
+                keys: at,
                 unique,
             });
         }
@@ -665,7 +741,10 @@ impl Catalog {
         let via = if to == parent.key {
             None
         } else {
-            let ix = parent.indexes.iter().find(|i| i.unique && i.columns == to);
+            let ix = parent
+                .indexes
+                .iter()
+                .find(|i| i.unique && i.columns().as_ref() == Some(&to));
             Some(
                 ix.ok_or_else(|| QueryError::Unknown(r.table.name.clone()))?
                     .id,
@@ -759,7 +838,9 @@ impl Catalog {
                 let in_use = t.key.contains(&i)
                     || t.sealed.contains(&i)
                     || t.subject == Some(i)
-                    || t.indexes.iter().any(|ix| ix.columns.contains(&i))
+                    || t.indexes
+                        .iter()
+                        .any(|ix| ix.keys.contains(&IndexKey::Column(i)))
                     || t.references.iter().any(|r| r.columns.contains(&i))
                     || self.tables.values().any(|other| {
                         other
@@ -864,6 +945,14 @@ impl Catalog {
             }
             for p in &t.policies {
                 check_row_expr(self, t, &p.using).map_err(name)?;
+            }
+            // An index's expressions name the columns they read.
+            for ix in &t.indexes {
+                for k in &ix.keys {
+                    if let IndexKey::Expr(e, _) = k {
+                        check_row_expr(self, t, e).map_err(name)?;
+                    }
+                }
             }
             for c in &t.schema.columns {
                 self.default(c, false).map_err(name)?;

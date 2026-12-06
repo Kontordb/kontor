@@ -51,7 +51,8 @@ column           = [name, type, ? h<"nullable">, ? [h<"default">, expr]]
 reference        = [h<"references">, [+ name], table, [* name],
                     ref-action, ref-action]          ; on delete, on update
 ref-action       = h<"no-action"> / h<"cascade"> / h<"set-null">
-create-index     = [h<"create-index">, name, table, [+ name], ? h<"unique">]
+; Columns, or expressions over the row's columns.
+create-index     = [h<"create-index">, name, table, [+ expr], ? h<"unique">]
 create-view      = [h<"create-view">, table, [* name], query]
 alter-table      = [h<"alter-table">, table, alter]
 seal             = [h<"seal">, table, [h<"by">, * name]

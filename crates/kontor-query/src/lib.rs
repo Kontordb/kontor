@@ -22,9 +22,9 @@ mod json;
 mod plan;
 mod row;
 
-pub use catalog::{Catalog, IndexInfo, Place, RefInfo, Sealing, TableInfo};
+pub use catalog::{Catalog, IndexInfo, IndexKey, Place, RefInfo, Sealing, TableInfo};
 pub use plan::{Change, Plan, Scan, Target};
-pub use row::{index_entry, index_target, key, read_row, write_row};
+pub use row::{index_entry, index_key, index_target, index_values, key, read_row, write_row};
 
 /// A row's values.
 pub type Row = Vec<Value>;

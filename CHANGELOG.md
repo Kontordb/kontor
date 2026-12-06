@@ -24,6 +24,11 @@ Decision IDs (`D-n`) refer to the specification,
   arithmetic and the item methods of SQL:2023 other than those of dates and
   times. Paths are read and printed as PostgreSQL 17 reads and prints them,
   and the differential tests generate them.
+- Indexes over expressions, such as paths into JSON: `CREATE [UNIQUE] INDEX
+  ... (JSON_VALUE(doc, '$.sku'), (CAST(doc ->> 'n' AS INT)))`. A query that
+  compares the same expression with a value reads only the index's range.
+  The IR's `create-index` takes expressions; a column is its name, as
+  before.
 - `JSON_TABLE`, with `FOR ORDINALITY`, value, query and `EXISTS` columns,
   `NESTED` paths, `PASSING` and `ON ERROR`. It can use the columns before
   it in `FROM` (after a comma, `CROSS JOIN`, `JOIN ... ON` or `LEFT JOIN

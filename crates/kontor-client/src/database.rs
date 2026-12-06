@@ -18,7 +18,7 @@ use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Mode, Schema};
 use kontor_log::log::NodeApi;
 use kontor_query::{Catalog, Change, Place, Plan, QueryError, Row, Scan, TableInfo, Target};
-use kontor_query::{index_entry, index_target, key, read_row, write_row};
+use kontor_query::{index_entry, index_key, index_target, index_values, key, read_row, write_row};
 use kontor_types::{DomainId, KeyspaceId, PartitionId};
 
 use crate::client::Value as Stored;
@@ -413,7 +413,9 @@ where
             let q = moved.place(row).ok_or(DbError::NoPlace)?;
             let subject = sealed_for(moved, kept, row);
             let mut writes = vec![write_row(moved, row)];
-            writes.extend(moved.indexes.iter().map(|ix| index_entry(moved, ix, row)));
+            for ix in &moved.indexes {
+                writes.push(index_entry(moved, ix, row)?);
+            }
             let there = ops.entry(q).or_default();
             for (key, value) in writes {
                 if there.contains_key(&key) {
@@ -499,7 +501,7 @@ where
             let row = read_row(&t, &k, &v)?;
             let subject = sealed_for(&t, kept, &row);
             for ix in &t.indexes {
-                let (key, _) = index_entry(&t, ix, &row);
+                let (key, _) = index_entry(&t, ix, &row)?;
                 let subject = subject.clone();
                 ops.push(Op::Delete { key, subject });
             }
@@ -579,8 +581,9 @@ where
         if let Statement::CreateIndex(index) = s
             && let Err(e) = self.fill(admin, index).await
         {
-            // Rows there have the same values: the index cannot be unique.
-            if e == DbError::Duplicate {
+            // Rows there have the same values, so the index cannot be
+            // unique, or a value it computes fails for one of them.
+            if matches!(e, DbError::Duplicate | DbError::Query(_)) {
                 let name = Table {
                     keyspace: index.table.keyspace.clone(),
                     name: index.name.clone(),
@@ -885,11 +888,8 @@ where
             .iter()
             .find(|i| i.id == id)
             .ok_or(KvError::Corrupt)?;
-        let mut row = vec![Value::Null; t.schema.columns.len()];
-        for (i, v) in ix.columns.iter().zip(values) {
-            *row.get_mut(*i).ok_or(KvError::Corrupt)? = v.clone();
-        }
-        let (entry, _) = index_entry(t, ix, &row);
+        // The values have no nulls, so they are the entry's whole key.
+        let entry = index_key(ix, values);
         let Some(target) = self.get_in(place, &entry).await? else {
             return Ok(None);
         };
@@ -925,21 +925,16 @@ where
                 there = self.row_at(table, place, &k).await?;
             }
             let t = self.catalog.table(table)?;
-            let unique: Vec<(u32, Vec<usize>)> = t
+            let unique: Vec<(u32, Vec<Value>)> = t
                 .indexes
                 .iter()
                 .filter(|ix| ix.unique && (target == Target::Any || target == Target::Index(ix.id)))
-                .map(|ix| (ix.id, ix.columns.clone()))
-                .collect();
-            for (id, columns) in unique {
+                .map(|ix| Ok((ix.id, index_values(t, ix, &new)?)))
+                .collect::<Result<_, QueryError>>()?;
+            for (id, values) in unique {
                 if there.is_some() {
                     break;
                 }
-                let values: Vec<Value> = columns
-                    .iter()
-                    .filter_map(|i| new.get(*i))
-                    .cloned()
-                    .collect();
                 if values.contains(&Value::Null) {
                     continue;
                 }
@@ -1289,7 +1284,7 @@ where
                         subject: Some(sealed.clone()),
                     });
                 }
-                let (key, value) = index_entry(t, ix, &row);
+                let (key, value) = index_entry(t, ix, &row)?;
                 // Only a unique index's entries without nulls collide.
                 if !seen.insert(key.clone()) {
                     return Err(DbError::Duplicate);
@@ -1359,17 +1354,19 @@ where
         }
         // Index entries, which go with their rows.
         for c in changes {
-            let entries = |row: &Option<Row>| -> Vec<Entry> {
-                let Some(row) = row else { return Vec::new() };
+            let entries = |row: &Option<Row>| -> Result<Vec<Entry>, QueryError> {
+                let Some(row) = row else {
+                    return Ok(Vec::new());
+                };
                 let ix = t.indexes.iter();
                 ix.map(|ix| {
-                    let (key, value) = index_entry(t, ix, row);
+                    let (key, value) = index_entry(t, ix, row)?;
                     let collides = !value.is_empty();
-                    (t.place(row), (key, value), subject(row), collides)
+                    Ok((t.place(row), (key, value), subject(row), collides))
                 })
                 .collect()
             };
-            let (old, new) = (entries(&c.old), entries(&c.new));
+            let (old, new) = (entries(&c.old)?, entries(&c.new)?);
             for (place, (key, value), subject, _) in &old {
                 if !new
                     .iter()

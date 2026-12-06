@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 use kontor_ir::value;
 use kontor_ir::{Decimal, Float, Interval, Type, Value};
 
+use crate::catalog::IndexKey;
+use crate::plan::row_value;
 use crate::{IndexInfo, QueryError, Row, TableInfo};
 
 /// What `v` becomes in a column of type `ty`, if it can go there.
@@ -308,21 +310,44 @@ pub fn read_row(t: &TableInfo, key: &[u8], value: &[u8]) -> Result<Row, QueryErr
 /// values have entries of their own. In a unique index, where none of the
 /// values is null, the key has only the values, so that a second row with
 /// them collides with the first, and the value has the row's key.
-pub fn index_entry(t: &TableInfo, ix: &IndexInfo, row: &[Value]) -> (Vec<u8>, Vec<u8>) {
-    let mut out = ix.id.to_be_bytes().to_vec();
-    let values = ix.columns.iter().filter_map(|i| row.get(*i));
-    let whole = ix.unique && values.clone().all(|v| *v != Value::Null);
-    for v in values {
-        write(&mut out, v);
-    }
+///
+/// An index that computes values fails where computing them does.
+pub fn index_entry(
+    t: &TableInfo,
+    ix: &IndexInfo,
+    row: &[Value],
+) -> Result<(Vec<u8>, Vec<u8>), QueryError> {
+    let values = index_values(t, ix, row)?;
+    let mut out = index_key(ix, &values);
     let pk = t.key.iter().filter_map(|i| row.get(*i));
-    if whole {
-        return (out, key(t, pk));
+    if ix.unique && !values.contains(&Value::Null) {
+        return Ok((out, key(t, pk)));
     }
     for v in pk {
         write(&mut out, v);
     }
-    (out, Vec::new())
+    Ok((out, Vec::new()))
+}
+
+/// The values a row has in an index, in order.
+pub fn index_values(t: &TableInfo, ix: &IndexInfo, row: &[Value]) -> Result<Row, QueryError> {
+    ix.keys
+        .iter()
+        .map(|k| match k {
+            IndexKey::Column(i) => row.get(*i).cloned().ok_or(QueryError::Corrupt),
+            IndexKey::Expr(e, ty) => fit(ty, row_value(t, e, row)?),
+        })
+        .collect()
+}
+
+/// Where entries with these values in an index begin; for a unique index's
+/// values without nulls, the entry's whole key.
+pub fn index_key(ix: &IndexInfo, values: &[Value]) -> Vec<u8> {
+    let mut out = ix.id.to_be_bytes().to_vec();
+    for v in values {
+        write(&mut out, v);
+    }
+    out
 }
 
 /// Where the row is that an index entry is for.
@@ -336,7 +361,7 @@ pub fn index_target(
         .strip_prefix(&ix.id.to_be_bytes())
         .ok_or(QueryError::Corrupt)?;
     let mut null = false;
-    for _ in &ix.columns {
+    for _ in &ix.keys {
         null |= read(&mut r).ok_or(QueryError::Corrupt)? == Value::Null;
     }
     if ix.unique && !null {

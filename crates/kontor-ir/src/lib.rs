@@ -1245,15 +1245,17 @@ pub struct Policy {
     pub enforced: Enforced,
 }
 
-/// An index over columns of a table, for finding its rows by their values.
+/// An index over columns of a table, or values computed from them, for
+/// finding its rows by their values.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Index {
     /// Its name.
     pub name: String,
     /// The table.
     pub table: Table,
-    /// The columns, in the order the index sorts by.
-    pub columns: Vec<String>,
+    /// What it sorts by, in order: columns, or expressions over the row's
+    /// columns, such as a path into JSON.
+    pub keys: Vec<Expr>,
     /// Whether no two rows have the same values there, but for nulls.
     pub unique: bool,
 }
@@ -2207,7 +2209,7 @@ impl Ir for Statement {
             Self::CreatePolicy(p) => p.node(),
             Self::CreateIndex(i) => {
                 let unique = i.unique.then(|| Node::name("unique"));
-                let parts = [i.name.node(), i.table.node(), list(nodes(&i.columns))];
+                let parts = [i.name.node(), i.table.node(), list(nodes(&i.keys))];
                 call("create-index", parts.into_iter().chain(unique))
             }
             Self::Returning(s, items) => call("returning", [s.node(), list(nodes(items))]),
@@ -2257,7 +2259,7 @@ impl Ir for Statement {
             ("create-index", [name, t, columns, unique @ ..]) => Self::CreateIndex(Index {
                 name: String::read(name)?,
                 table: Table::read(t)?,
-                columns: all(items(columns)?)?,
+                keys: all(items(columns)?)?,
                 unique: match unique {
                     [] => false,
                     [Node::Name(u)] if u == "unique" => true,

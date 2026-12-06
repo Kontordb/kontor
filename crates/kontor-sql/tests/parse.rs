@@ -234,6 +234,10 @@ const GOOD: &[(&str, &str)] = &[
         "(select (scan a.b b) (project (column1 (json-query j \"$.\\\"a\\\"\" (passing) text without omit null null)) (column2 (json \"[1]\"))))",
     ),
     (
+        "CREATE UNIQUE INDEX i ON a.b (x, JSON_VALUE(j, '$.k' RETURNING INT), (CAST(j ->> 'n' AS TEXT)))",
+        r#"(create-index i a.b (x (json-value j "$.\"k\"" (passing) int null null) (cast (json-field-text j "n") text)) unique)"#,
+    ),
+    (
         "SELECT * FROM a.b t LEFT JOIN JSON_TABLE(t.j, '$[*]' AS p PASSING 1 AS x COLUMNS (n FOR ORDINALITY, v INT PATH '$.v' DEFAULT 0 ON EMPTY, w JSON PATH '$.w' WITH WRAPPER, e BOOL EXISTS, NESTED PATH '$.c[*]' COLUMNS (c TEXT)) ERROR ON ERROR) jt (m) ON TRUE",
         r#"(select (scan a.b t) (json-table jt left t.j "$[*]" (passing (x 1)) error (ordinality m) (column v json-value "$.\"v\"" int (default 0) null) (column w json-query "$.\"w\"" json unconditional keep null null) (column e json-exists "$.\"e\"" bool false) (nested "$.\"c\"[*]" (column c json-value "$.\"c\"" text null null))))"#,
     ),

@@ -326,11 +326,15 @@ impl Parser {
             let name = self.name()?;
             self.need("on")?;
             let table = self.table()?;
-            let columns = self.names()?;
+            // Columns, or expressions, which PostgreSQL has in parentheses
+            // unless they are calls.
+            self.expect("(")?;
+            let keys = self.list(|p| p.expr(0))?;
+            self.expect(")")?;
             let s = Statement::CreateIndex(Index {
                 name,
                 table,
-                columns,
+                keys,
                 unique,
             });
             return Ok(quiet(quietly, s));
