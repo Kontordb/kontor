@@ -9,8 +9,8 @@ use core::mem;
 
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
-    Action, Column, Enforced, Expr, Fold, Index, Join, Named, Op, Policy, Query, Schema, Statement,
-    Step, Table, Type, Value,
+    Action, Column, Enforced, Expr, Fold, Index, Ir as _, Join, Named, Node, Op, Order, Policy,
+    Query, Recursive, Schema, Statement, Step, Table, Type, Value,
 };
 
 use crate::SqlError;
@@ -40,10 +40,12 @@ const RESERVED: &[&str] = &[
     "except",
     "exists",
     "false",
+    "fetch",
     "from",
     "full",
     "group",
     "having",
+    "ilike",
     "in",
     "inner",
     "insert",
@@ -88,6 +90,24 @@ pub(crate) struct Parser {
     folds: Vec<Folded>,
     /// Whether it can have aggregates here.
     folding: bool,
+    /// The common table expressions in scope, innermost last.
+    ctes: Vec<(String, Cte)>,
+}
+
+/// What a name from `WITH` stands for.
+#[derive(Clone)]
+enum Cte {
+    Plain(Query),
+    Recursive(Box<Recursive>),
+    /// A recursive one, inside itself.
+    Working,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetOp {
+    Union,
+    Intersect,
+    Except,
 }
 
 /// One `SELECT`, before its aggregates and its order are known.
@@ -110,6 +130,7 @@ impl Parser {
             depth: DEPTH,
             folds: Vec::new(),
             folding: false,
+            ctes: Vec::new(),
         })
     }
 
@@ -239,7 +260,11 @@ impl Parser {
     }
 
     pub(crate) fn statement(&mut self) -> Result<Statement, SqlError> {
-        if self.is("select") || self.is("values") || matches!(self.peek(), Token::Symbol("(")) {
+        if self.is("select")
+            || self.is("values")
+            || self.is("with")
+            || matches!(self.peek(), Token::Symbol("("))
+        {
             return self.query().map(Statement::Select);
         }
         if self.word("insert") {
@@ -577,20 +602,77 @@ impl Parser {
     }
 
     fn ordered(&mut self) -> Result<Query, SqlError> {
+        if !self.word("with") {
+            return self.set_query();
+        }
+        let recursive = self.word("recursive");
+        let outer = self.ctes.len();
+        loop {
+            let name = self.name()?;
+            let columns = if matches!(self.peek(), Token::Symbol("(")) {
+                self.names()?
+            } else {
+                Vec::new()
+            };
+            self.need("as")?;
+            if recursive {
+                self.ctes.push((name.clone(), Cte::Working));
+            }
+            let at = self.error("a recursive query of the form base UNION [ALL] step");
+            let body = self.parens(Self::query);
+            if recursive {
+                self.ctes.pop();
+            }
+            let cte = cte(&name, columns, body?).ok_or(at)?;
+            self.ctes.push((name, cte));
+            if !self.symbol(",") {
+                break;
+            }
+        }
+        let q = self.set_query();
+        self.ctes.truncate(outer);
+        q
+    }
+
+    /// Selects joined by `UNION`, `INTERSECT` and `EXCEPT`, then their order
+    /// and limit.
+    fn set_query(&mut self) -> Result<Query, SqlError> {
         let mut core = self.core()?;
         let mut steps = None;
-        while self.word("union") {
-            let all = self.word("all");
+        loop {
+            let op = if self.word("union") {
+                SetOp::Union
+            } else if self.word("except") {
+                SetOp::Except
+            } else if self.word("intersect") {
+                SetOp::Intersect
+            } else {
+                break;
+            };
+            let all = self.all();
             let mut s = match steps.take() {
                 Some(s) => s,
                 None => self.finish(&mut core, Vec::new()),
             };
             let mut other = self.core()?;
-            s.push(Step::Union(Box::new(Query(
-                self.finish(&mut other, Vec::new()),
-            ))));
-            if !all {
-                s.push(Step::Distinct);
+            let mut other = self.finish(&mut other, Vec::new());
+            // INTERSECT binds more tightly.
+            while op != SetOp::Intersect && self.word("intersect") {
+                let all = self.all();
+                let mut next = self.core()?;
+                let next = self.finish(&mut next, Vec::new());
+                other.push(Step::Intersect(Box::new(Query(next)), all));
+            }
+            let other = Box::new(Query(other));
+            match op {
+                SetOp::Union => {
+                    s.push(Step::Union(other));
+                    if !all {
+                        s.push(Step::Distinct);
+                    }
+                }
+                SetOp::Intersect => s.push(Step::Intersect(other, all)),
+                SetOp::Except => s.push(Step::Except(other, all)),
             }
             steps = Some(s);
         }
@@ -598,17 +680,31 @@ impl Parser {
         if self.word("order") {
             self.need("by")?;
             order = self.list(|p| {
-                let e = p.expr(0)?;
+                let by = p.expr(0)?;
                 let descending = p.word("desc");
                 if !descending {
                     p.word("asc");
                 }
-                Ok((e, descending))
+                let mut nulls_first = !descending;
+                if p.word("nulls") {
+                    nulls_first = if p.word("first") {
+                        true
+                    } else {
+                        p.need("last")?;
+                        false
+                    };
+                }
+                Ok(Order {
+                    by,
+                    descending,
+                    nulls_first,
+                })
             })?;
         }
         // The order can name results, by their place too.
         let direct = steps.is_none() && !core.distinct && !core.done;
-        for (e, _) in &mut order {
+        for o in &mut order {
+            let e = &mut o.by;
             let Some(items) = &core.items else {
                 if matches!(e, Expr::Value(_)) {
                     return Err(self.error("a column's name"));
@@ -649,20 +745,56 @@ impl Parser {
         if !order.is_empty() {
             steps.push(Step::Sort(order));
         }
-        let limit = if self.word("limit") {
-            Some(self.count()?)
-        } else {
-            None
-        };
-        let skip = if self.word("offset") {
-            self.count()?
-        } else {
-            0
-        };
+        let (limit, skip) = self.limit()?;
         if limit.is_some() || skip > 0 {
             steps.push(Step::Limit(limit, skip));
         }
         Ok(Query(steps))
+    }
+
+    /// `ALL`, or `DISTINCT` or nothing.
+    fn all(&mut self) -> bool {
+        let all = self.word("all");
+        if !all {
+            self.word("distinct");
+        }
+        all
+    }
+
+    /// `LIMIT n | ALL`, `OFFSET n [ROWS]` and `FETCH {FIRST | NEXT} [n] {ROW |
+    /// ROWS} ONLY`, in any order.
+    fn limit(&mut self) -> Result<(Option<u64>, u64), SqlError> {
+        let (mut limit, mut skip, mut seen) = (None, 0, [false; 2]);
+        loop {
+            if !seen[0] && self.word("limit") {
+                seen[0] = true;
+                if !self.word("all") {
+                    limit = Some(self.count()?);
+                }
+            } else if !seen[0] && self.word("fetch") {
+                seen[0] = true;
+                if !self.word("first") {
+                    self.need("next")?;
+                }
+                limit = Some(if matches!(self.peek(), Token::Int(_)) {
+                    self.count()?
+                } else {
+                    1
+                });
+                if !self.word("rows") {
+                    self.need("row")?;
+                }
+                self.need("only")?;
+            } else if !seen[1] && self.word("offset") {
+                seen[1] = true;
+                skip = self.count()?;
+                if !self.word("rows") {
+                    self.word("row");
+                }
+            } else {
+                return Ok((limit, skip));
+            }
+        }
     }
 
     fn count(&mut self) -> Result<u64, SqlError> {
@@ -743,54 +875,110 @@ impl Parser {
     fn from(&mut self) -> Result<Vec<Step>, SqlError> {
         let mut steps = vec![self.source()?];
         loop {
-            let kind = if self.symbol(",") {
-                None
-            } else if self.word("cross") {
+            if self.symbol(",") {
+                let other = Box::new(Query(vec![self.source()?]));
+                steps.push(Step::Join(
+                    Join::Inner,
+                    other,
+                    Expr::Value(Value::Bool(true)),
+                ));
+                continue;
+            }
+            if self.word("cross") {
                 self.need("join")?;
-                None
-            } else if self.word("left") {
-                self.word("outer");
-                self.need("join")?;
-                Some(Join::Left)
-            } else if self.word("inner") {
-                self.need("join")?;
-                Some(Join::Inner)
-            } else if self.word("join") {
-                Some(Join::Inner)
+                let other = Box::new(Query(vec![self.source()?]));
+                steps.push(Step::Join(
+                    Join::Inner,
+                    other,
+                    Expr::Value(Value::Bool(true)),
+                ));
+                continue;
+            }
+            let natural = self.word("natural");
+            let kind = if self.word("left") {
+                Join::Left
+            } else if self.word("right") {
+                Join::Right
+            } else if self.word("full") {
+                Join::Full
             } else {
-                return Ok(steps);
+                self.word("inner");
+                Join::Inner
             };
-            let other = Box::new(Query(vec![self.source()?]));
-            let (kind, on) = match kind {
-                None => (Join::Inner, Expr::Value(Value::Bool(true))),
-                Some(kind) => {
-                    self.need("on")?;
-                    (kind, self.row_expr()?)
+            if kind != Join::Inner {
+                self.word("outer");
+            }
+            if !self.word("join") {
+                if natural || kind != Join::Inner {
+                    return Err(self.error("join"));
                 }
-            };
-            steps.push(Step::Join(kind, other, on));
+                return Ok(steps);
+            }
+            let other = Box::new(Query(vec![self.source()?]));
+            steps.push(if natural {
+                Step::JoinNatural(kind, other)
+            } else if self.word("using") {
+                Step::JoinUsing(kind, other, self.names()?)
+            } else {
+                self.need("on")?;
+                Step::Join(kind, other, self.row_expr()?)
+            });
         }
     }
 
     fn source(&mut self) -> Result<Step, SqlError> {
-        if self.symbol("(") {
+        let (step, name) = if self.symbol("(") {
             let q = self.query()?;
             self.expect(")")?;
             self.word("as");
-            return Ok(Step::From(Box::new(q), self.name()?));
-        }
-        let table = self.table()?;
-        let name = if self.word("as") {
-            Some(self.name()?)
+            let name = self.name()?;
+            (Step::From(Box::new(q), name.clone()), name)
+        } else if let Some(cte) = self.cte() {
+            let (of, cte) = cte;
+            let name = self.alias()?.unwrap_or_else(|| of.clone());
+            let step = match cte {
+                Cte::Plain(q) => Step::From(Box::new(q), name.clone()),
+                Cte::Recursive(r) => Step::Recursive(r, name.clone()),
+                Cte::Working => Step::Work(of, name.clone()),
+            };
+            (step, name)
         } else {
-            self.maybe_name()
+            let table = self.table()?;
+            let name = self.alias()?.unwrap_or_else(|| table.name.clone());
+            (Step::Scan(table, name.clone()), name)
         };
-        let name = name.unwrap_or_else(|| table.name.clone());
-        Ok(Step::Scan(table, name))
+        // Names for its columns.
+        if matches!(self.peek(), Token::Symbol("(")) {
+            let columns = self.names()?;
+            let q = Query(vec![step, Step::Rename(columns)]);
+            return Ok(Step::From(Box::new(q), name));
+        }
+        Ok(step)
+    }
+
+    fn alias(&mut self) -> Result<Option<String>, SqlError> {
+        if self.word("as") {
+            return self.name().map(Some);
+        }
+        Ok(self.maybe_name())
+    }
+
+    /// A name from `WITH`, if the next word is one and not a keyspace.
+    fn cte(&mut self) -> Option<(String, Cte)> {
+        if matches!(self.ahead(1), Token::Symbol(".")) {
+            return None;
+        }
+        let name = match self.peek() {
+            Token::Word(w) | Token::Quoted(w) => w.clone(),
+            _ => return None,
+        };
+        let found = self.ctes.iter().rev().find(|(n, _)| *n == name)?.clone();
+        self.skip();
+        Some(found)
     }
 
     /// The steps of one `SELECT`, now that all its aggregates are known.
-    fn finish(&mut self, core: &mut Core, mut order: Vec<(Expr, bool)>) -> Vec<Step> {
+    fn finish(&mut self, core: &mut Core, mut order: Vec<Order>) -> Vec<Step> {
         let mut steps = mem::take(&mut core.steps);
         if core.done {
             return steps;
@@ -803,7 +991,7 @@ impl Parser {
             };
             let keys: Vec<Named> = core.keys.iter().enumerate().map(named).collect();
             let items = core.items.iter_mut().flatten().map(|(_, e)| e);
-            let order = order.iter_mut().map(|(e, _)| e);
+            let order = order.iter_mut().map(|o| &mut o.by);
             for e in items.chain(order).chain(&mut core.having) {
                 replace(e, &keys);
             }
@@ -950,18 +1138,29 @@ impl Parser {
         }
         if self.word("is") {
             let not = self.word("not");
-            self.need("null")?;
-            let e = Expr::Call(Op::IsNull, vec![take(left)]);
-            return Ok(Some(negate(not, e)));
+            let differs = |left: Expr, right: Expr| Expr::Call(Op::Distinct, vec![left, right]);
+            let e = if self.word("null") || self.word("unknown") {
+                negate(not, Expr::Call(Op::IsNull, vec![take(left)]))
+            } else if self.word("distinct") {
+                self.need("from")?;
+                negate(not, differs(take(left), self.expr(5)?))
+            } else if self.word("true") {
+                negate(!not, differs(take(left), Expr::Value(Value::Bool(true))))
+            } else if self.word("false") {
+                negate(!not, differs(take(left), Expr::Value(Value::Bool(false))))
+            } else {
+                return Err(self.error("null, true, false, unknown or distinct from"));
+            };
+            return Ok(Some(e));
         }
         let not = self.is("not")
-            && matches!(self.ahead(1), Token::Word(w) if ["in", "like", "between"].contains(&w.as_str()));
+            && matches!(self.ahead(1), Token::Word(w) if ["in", "like", "ilike", "between"].contains(&w.as_str()));
         if not {
             self.skip();
         }
         let e = if self.word("in") {
             self.parens(|p| {
-                if p.is("select") || p.is("values") {
+                if p.is("select") || p.is("values") || p.is("with") {
                     let q = Box::new(p.query()?);
                     return Ok(Expr::Within(Box::new(take(left)), q));
                 }
@@ -969,8 +1168,18 @@ impl Parser {
                 args.extend(p.list(|p| p.expr(0))?);
                 Ok(Expr::Call(Op::In, args))
             })?
-        } else if self.word("like") {
-            Expr::Call(Op::Like, vec![take(left), self.expr(5)?])
+        } else if self.is("like") || self.is("ilike") {
+            let op = if self.word("like") {
+                Op::Like
+            } else {
+                self.skip();
+                Op::ILike
+            };
+            let mut args = vec![take(left), self.expr(5)?];
+            if self.word("escape") {
+                args.push(self.expr(5)?);
+            }
+            Expr::Call(op, args)
         } else if self.word("between") {
             let low = self.expr(5)?;
             self.need("and")?;
@@ -1039,7 +1248,7 @@ impl Parser {
             Token::Quoted(_) => return self.column(),
             Token::Symbol("(") => {
                 return self.parens(|p| {
-                    if p.is("select") || p.is("values") {
+                    if p.is("select") || p.is("values") || p.is("with") {
                         Ok(Expr::Scalar(Box::new(p.query()?)))
                     } else {
                         p.expr(0)
@@ -1134,6 +1343,50 @@ impl Parser {
             return Err(self.error("another number of arguments"));
         }
         Ok(Expr::Call(op, given))
+    }
+}
+
+/// What a `WITH` query stands for. A recursive one must be `base UNION
+/// [ALL] step`, where only the step names it.
+fn cte(name: &str, columns: Vec<String>, body: Query) -> Option<Cte> {
+    let renamed = |mut q: Query| {
+        if !columns.is_empty() {
+            q.0.push(Step::Rename(columns.clone()));
+        }
+        q
+    };
+    if !mentions(&body.node(), name) {
+        return Some(Cte::Plain(renamed(body)));
+    }
+    let mut steps = body.0;
+    let all = !matches!(steps.last(), Some(Step::Distinct));
+    if !all {
+        steps.pop();
+    }
+    let Some(Step::Union(step)) = steps.pop() else {
+        return None;
+    };
+    let base = Query(steps);
+    if mentions(&base.node(), name) {
+        return None;
+    }
+    Some(Cte::Recursive(Box::new(Recursive {
+        name: name.into(),
+        columns,
+        base,
+        step: *step,
+        all,
+    })))
+}
+
+/// Whether a query uses the rows of the recursive query `name`.
+fn mentions(n: &Node, name: &str) -> bool {
+    match n {
+        Node::List(l) => match l.as_slice() {
+            [Node::Name(h), Node::Name(of), _] if h == "work" && of == name => true,
+            l => l.iter().any(|n| mentions(n, name)),
+        },
+        _ => false,
     }
 }
 

@@ -204,8 +204,13 @@ named! {
         In = "in",
         /// Joined text.
         Concat = "concat",
-        /// Whether text matches a pattern with `%` and `_`.
+        /// Whether text matches a pattern with `%` and `_`, and an optional
+        /// character that makes the next one plain.
         Like = "like",
+        /// The same, ignoring case.
+        ILike = "ilike",
+        /// Whether two values differ, where null is a value.
+        Distinct = "is-distinct",
         /// Lower case, for ASCII.
         Lower = "lower",
         /// Upper case, for ASCII.
@@ -250,6 +255,10 @@ named! {
         Inner = "inner",
         /// Those, and the left rows without one.
         Left = "left",
+        /// Those, and the right rows without one.
+        Right = "right",
+        /// Those, and the rows of both sides without one.
+        Full = "full",
     }
 }
 
@@ -303,6 +312,33 @@ pub enum Expr {
 /// An expression and the name of its result.
 pub type Named = (String, Expr);
 
+/// How rows are sorted by one value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Order {
+    /// The value.
+    pub by: Expr,
+    /// Largest first.
+    pub descending: bool,
+    /// Nulls before other values. By default they come first when ascending
+    /// and last when descending, since null is the least value.
+    pub nulls_first: bool,
+}
+
+/// A query that refers to its own rows (`WITH RECURSIVE`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Recursive {
+    /// The name its step uses for the rows found in the last round.
+    pub name: String,
+    /// The names of its columns.
+    pub columns: Vec<String>,
+    /// The first rows.
+    pub base: Query,
+    /// Rows made from the last round's, until a round adds none.
+    pub step: Query,
+    /// Whether rows that were found already are kept again (`UNION ALL`).
+    pub all: bool,
+}
+
 /// A step of a query. Each works on the rows of the one before.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Step {
@@ -323,12 +359,30 @@ pub enum Step {
     Project(Vec<Named>),
     /// Every different row once.
     Distinct,
-    /// In order of these, each descending or not. Nulls are least.
-    Sort(Vec<(Expr, bool)>),
+    /// In order of these.
+    Sort(Vec<Order>),
     /// At most so many rows, after skipping some.
     Limit(Option<u64>, u64),
     /// Followed by another query's rows.
     Union(Box<Query>),
+    /// Pairs with another query's rows where the columns with these names
+    /// are equal; each of those columns appears once (`USING`).
+    JoinUsing(Join, Box<Query>, Vec<String>),
+    /// The same, for every column name the two sides share (`NATURAL`).
+    JoinNatural(Join, Box<Query>),
+    /// The rows that are also another query's, each once unless `ALL`: then
+    /// as often as in both.
+    Intersect(Box<Query>, bool),
+    /// The rows that are not another query's, each once unless `ALL`: then
+    /// as often as more here than there.
+    Except(Box<Query>, bool),
+    /// Gives the first columns these names.
+    Rename(Vec<String>),
+    /// A recursive query's rows, under a name. Only first.
+    Recursive(Box<Recursive>, String),
+    /// The rows that the recursive query of the first name found in its last
+    /// round, under the second. Only first, and only in its step.
+    Work(String, String),
 }
 
 /// A query: its steps, in order.
@@ -489,6 +543,19 @@ fn all<T: Ir>(l: &[Node]) -> Result<Vec<T>, IrError> {
 
 fn nodes<T: Ir>(l: &[T]) -> Vec<Node> {
     l.iter().map(T::node).collect()
+}
+
+/// `ALL` or not.
+const fn every(all: bool) -> &'static str {
+    if all { "all" } else { "distinct" }
+}
+
+fn every_named(s: &str) -> Option<bool> {
+    match s {
+        "all" => Some(true),
+        "distinct" => Some(false),
+        _ => None,
+    }
 }
 
 fn one_of<T>(n: &Node, f: impl Fn(&str) -> Option<T>) -> Result<T, IrError> {
@@ -736,14 +803,43 @@ impl Ir for Step {
             Self::Project(items) => call("project", nodes(items)),
             Self::Distinct => call("distinct", []),
             Self::Sort(by) => {
-                let by = by.iter().map(|(e, desc)| {
-                    let order = if *desc { "desc" } else { "asc" };
-                    list([e.node(), Node::name(order)])
+                let by = by.iter().map(|o| {
+                    let order = if o.descending { "desc" } else { "asc" };
+                    let nulls = match (o.descending, o.nulls_first) {
+                        (false, false) => Some("nulls-last"),
+                        (true, true) => Some("nulls-first"),
+                        _ => None,
+                    };
+                    list(
+                        [o.by.node(), Node::name(order)]
+                            .into_iter()
+                            .chain(nulls.map(Node::name)),
+                    )
                 });
                 call("sort", by)
             }
             Self::Limit(n, skip) => call("limit", [n.map_or(Node::Null, int), int(*skip)]),
             Self::Union(q) => call("union", [q.node()]),
+            Self::JoinUsing(kind, q, columns) => call(
+                "join-using",
+                [Node::name(kind.name()), q.node(), list(nodes(columns))],
+            ),
+            Self::JoinNatural(kind, q) => call("join-natural", [Node::name(kind.name()), q.node()]),
+            Self::Intersect(q, all) => call("intersect", [q.node(), Node::name(every(*all))]),
+            Self::Except(q, all) => call("except", [q.node(), Node::name(every(*all))]),
+            Self::Rename(names) => call("rename", nodes(names)),
+            Self::Recursive(r, name) => call(
+                "recursive",
+                [
+                    r.name.node(),
+                    list(nodes(&r.columns)),
+                    Node::name(every(r.all)),
+                    r.base.node(),
+                    r.step.node(),
+                    name.node(),
+                ],
+            ),
+            Self::Work(of, name) => call("work", [of.node(), name.node()]),
         }
     }
 
@@ -779,22 +875,65 @@ impl Ir for Step {
             ("project", list) => Self::Project(all(list)?),
             ("distinct", []) => Self::Distinct,
             ("sort", by) => {
-                let by = by.iter().map(|b| match items(b)? {
-                    [e, order] => Ok((
-                        Expr::read(e)?,
-                        one_of(order, |s| match s {
-                            "asc" => Some(false),
-                            "desc" => Some(true),
-                            _ => None,
-                        })?,
-                    )),
-                    _ => Err(IrError::Shape),
+                let order = |n: &Node| {
+                    one_of(n, |s| match s {
+                        "asc" => Some(false),
+                        "desc" => Some(true),
+                        _ => None,
+                    })
+                };
+                let nulls = |n: &Node| {
+                    one_of(n, |s| match s {
+                        "nulls-first" => Some(true),
+                        "nulls-last" => Some(false),
+                        _ => None,
+                    })
+                };
+                let by = by.iter().map(|b| {
+                    let (e, descending, nulls_first) = match items(b)? {
+                        [e, o] => {
+                            let d = order(o)?;
+                            (e, d, !d)
+                        }
+                        [e, o, n] => {
+                            let (d, first) = (order(o)?, nulls(n)?);
+                            // Only the form that is not the default.
+                            if first == !d {
+                                return Err(IrError::Shape);
+                            }
+                            (e, d, first)
+                        }
+                        _ => return Err(IrError::Shape),
+                    };
+                    Ok(Order {
+                        by: Expr::read(e)?,
+                        descending,
+                        nulls_first,
+                    })
                 });
                 Self::Sort(by.collect::<Result<_, _>>()?)
             }
             ("limit", [Node::Null, skip]) => Self::Limit(None, int(skip)?),
             ("limit", [n, skip]) => Self::Limit(Some(int(n)?), int(skip)?),
             ("union", [q]) => Self::Union(query(q)?),
+            ("join-using", [kind, q, columns]) => {
+                Self::JoinUsing(one_of(kind, Join::named)?, query(q)?, all(items(columns)?)?)
+            }
+            ("join-natural", [kind, q]) => Self::JoinNatural(one_of(kind, Join::named)?, query(q)?),
+            ("intersect", [q, a]) => Self::Intersect(query(q)?, one_of(a, every_named)?),
+            ("except", [q, a]) => Self::Except(query(q)?, one_of(a, every_named)?),
+            ("rename", names) => Self::Rename(all(names)?),
+            ("recursive", [name, columns, a, base, step, alias]) => Self::Recursive(
+                Box::new(Recursive {
+                    name: String::read(name)?,
+                    columns: all(items(columns)?)?,
+                    all: one_of(a, every_named)?,
+                    base: Query::read(base)?,
+                    step: Query::read(step)?,
+                }),
+                String::read(alias)?,
+            ),
+            ("work", [of, name]) => Self::Work(String::read(of)?, String::read(name)?),
             _ => return Err(IrError::Shape),
         })
     }

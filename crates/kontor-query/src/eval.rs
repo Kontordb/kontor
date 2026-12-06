@@ -6,8 +6,9 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::OnceCell;
+use core::cell::{OnceCell, RefCell};
 use core::cmp::Ordering;
+use core::mem;
 
 use kontor_ir::value::{self, DAY, Decimal, Float, Interval};
 use kontor_ir::{Fold, Op, Type, Value};
@@ -79,6 +80,10 @@ pub(crate) enum Step {
     Join {
         /// Whether to keep left rows without a match.
         left: bool,
+        /// Whether to keep right rows without a match.
+        right: bool,
+        /// The left rows' columns.
+        before: usize,
         other: Vec<Self>,
         /// The other rows' columns.
         width: usize,
@@ -90,9 +95,37 @@ pub(crate) enum Step {
     Group(Vec<Expr>, Vec<(Fold, Option<Expr>)>),
     Project(Vec<Expr>),
     Distinct,
-    Sort(Vec<(Expr, bool)>),
+    Sort(Vec<Sorted>),
     Limit(usize, usize),
     Union(Vec<Self>),
+    /// Rows also in the other query's, as a multiset when `all`.
+    Intersect(Vec<Self>, bool),
+    /// Rows not in the other query's, as a multiset when `all`.
+    Except(Vec<Self>, bool),
+    Recursive {
+        base: Vec<Self>,
+        step: Vec<Self>,
+        all: bool,
+        /// The last round's rows, which the step reads.
+        work: Work,
+    },
+    /// The rows of the last round of a recursive query.
+    Work(Work),
+}
+
+/// Where a recursive query keeps its last round's rows.
+pub(crate) type Work = Rc<RefCell<Vec<Row>>>;
+
+/// The most rows a recursive query can find, so that one that never ends
+/// fails instead.
+const RECURSIVE_ROWS: usize = 1_000_000;
+
+/// How rows are sorted by one value.
+#[derive(Debug)]
+pub(crate) struct Sorted {
+    pub(crate) by: Expr,
+    pub(crate) descending: bool,
+    pub(crate) nulls_first: bool,
 }
 
 /// The rows that an expression can use.
@@ -399,6 +432,13 @@ fn call(op: Op, args: &[Expr], env: &Env<'_>) -> Result<Value, QueryError> {
         .collect::<Result<_, _>>()?;
     match (op, args.as_slice()) {
         (Op::IsNull, [v]) => return Ok(Value::Bool(*v == Value::Null)),
+        (Op::Distinct, [a, b]) => {
+            return Ok(Value::Bool(match (a, b) {
+                (Value::Null, Value::Null) => false,
+                (Value::Null, _) | (_, Value::Null) => true,
+                _ => compare(a, b)?.is_none_or(Ordering::is_ne),
+            }));
+        }
         (Op::In, [v, others @ ..]) => return within(v, others.iter().map(Ok)),
         (Op::MakeArray, items) => {
             // Of one kind, as an array's elements are.
@@ -461,38 +501,87 @@ fn call(op: Op, args: &[Expr], env: &Env<'_>) -> Result<Value, QueryError> {
         (Op::Upper, [a]) => Ok(Value::Text(text(a)?.to_ascii_uppercase())),
         (Op::Length, [Value::Bytes(b)]) => len(b.len()),
         (Op::Length, [a]) => len(text(a)?.chars().count()),
-        (Op::Like, [a, pattern]) => Ok(Value::Bool(like(text(a)?, text(pattern)?))),
+        (Op::Like | Op::ILike, [a, pattern, rest @ ..]) => {
+            let escape = match rest {
+                [] => Some('\\'),
+                [e] => {
+                    let mut c = text(e)?.chars();
+                    match (c.next(), c.next()) {
+                        (None, _) => None,
+                        (Some(c), None) => Some(c),
+                        _ => return Err(QueryError::Format),
+                    }
+                }
+                _ => return Err(QueryError::Type),
+            };
+            let (a, pattern) = (text(a)?, text(pattern)?);
+            let fold = |s: &str| -> Vec<char> {
+                if op == Op::ILike {
+                    s.chars().flat_map(char::to_lowercase).collect()
+                } else {
+                    s.chars().collect()
+                }
+            };
+            let p = pattern_of(&fold(pattern), escape)?;
+            Ok(Value::Bool(like(&fold(a), &p)))
+        }
         _ => Err(QueryError::Type),
     }
 }
 
+/// One part of a `LIKE` pattern.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pat {
+    Any,
+    One,
+    Char(char),
+}
+
+/// A pattern's parts, where `escape` makes the next character plain.
+fn pattern_of(p: &[char], escape: Option<char>) -> Result<Vec<Pat>, QueryError> {
+    let mut out = Vec::new();
+    let mut p = p.iter();
+    while let Some(c) = p.next() {
+        out.push(match *c {
+            c if Some(c) == escape => Pat::Char(*p.next().ok_or(QueryError::Format)?),
+            '%' => Pat::Any,
+            '_' => Pat::One,
+            c => Pat::Char(c),
+        });
+    }
+    Ok(out)
+}
+
 /// Whether `s` matches, where `%` stands for anything and `_` for one
 /// character.
-fn like(s: &str, pattern: &str) -> bool {
-    let (mut s, mut p) = (s.chars(), pattern.chars());
+fn like(s: &[char], p: &[Pat]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
     // Where to go on after the last `%` if what follows does not match.
-    let mut retry: Option<(core::str::Chars<'_>, core::str::Chars<'_>)> = None;
+    let mut retry: Option<(usize, usize)> = None;
     loop {
-        let before = s.clone();
-        let matched = match (p.next(), s.next()) {
+        let matched = match (p.get(j), s.get(i)) {
             (None, None) => return true,
-            (Some('%'), _) => {
-                s = before.clone();
-                retry = Some((before, p.clone()));
-                true
+            (Some(Pat::Any), _) => {
+                j = j.saturating_add(1);
+                retry = Some((i, j));
+                continue;
             }
-            (Some('_'), Some(_)) => true,
-            (Some(a), Some(b)) => a == b,
+            (Some(Pat::One), Some(_)) => true,
+            (Some(Pat::Char(a)), Some(b)) => a == b,
             _ => false,
         };
-        if !matched {
+        if matched {
+            i = i.saturating_add(1);
+            j = j.saturating_add(1);
+        } else {
             let Some((from, after)) = &mut retry else {
                 return false;
             };
-            if from.next().is_none() {
+            if *from >= s.len() {
                 return false;
             }
-            (s, p) = (from.clone(), after.clone());
+            *from = from.saturating_add(1);
+            (i, j) = (*from, *after);
         }
     }
 }
@@ -553,26 +642,30 @@ pub(crate) fn run(
             }
             Step::Join {
                 left,
+                right,
+                before,
                 other,
                 width,
                 equal,
                 on,
             } => {
                 let other = run(other, outer, loaded)?;
-                let mut index: BTreeMap<Key, Vec<&Row>> = BTreeMap::new();
+                let mut index: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
                 // Text compares with dates and times by reading it as one, which
                 // the index does not, so such rows look at every other row.
                 let mut kinds = [false; 2];
-                for r in &other {
+                for (i, r) in other.iter().enumerate() {
                     let k: Row = equal
                         .iter()
                         .filter_map(|(_, b)| r.get(*b))
                         .cloned()
                         .collect();
                     mixes(&k, &mut kinds);
-                    index.entry(Key(k)).or_default().push(r);
+                    index.entry(Key(k)).or_default().push(i);
                 }
                 let mut out = Vec::new();
+                // Which right rows matched, by where they are.
+                let mut matched = BTreeSet::new();
                 for row in &rows {
                     let k: Row = equal
                         .iter()
@@ -582,21 +675,33 @@ pub(crate) fn run(
                     let mut mine = [false; 2];
                     mixes(&k, &mut mine);
                     let mixed = (mine[0] && kinds[1]) || (mine[1] && kinds[0]);
-                    let candidates: Vec<&Row> = if mixed {
-                        other.iter().collect()
+                    let candidates: Vec<usize> = if mixed {
+                        (0..other.len()).collect()
                     } else {
                         index.get(&Key(k)).cloned().unwrap_or_default()
                     };
-                    let before = out.len();
-                    for r in candidates {
+                    let start = out.len();
+                    for i in candidates {
+                        let r = other.get(i).ok_or(QueryError::Corrupt)?;
                         let pair: Row = row.iter().chain(r).cloned().collect();
                         if holds(on, &env(&pair, outer, loaded))? {
                             out.push(pair);
+                            if *right {
+                                matched.insert(i);
+                            }
                         }
                     }
-                    if *left && out.len() == before {
+                    if *left && out.len() == start {
                         let nulls = core::iter::repeat_n(Value::Null, *width);
                         out.push(row.iter().cloned().chain(nulls).collect());
+                    }
+                }
+                if *right {
+                    for (i, r) in other.iter().enumerate() {
+                        if !matched.contains(&i) {
+                            let nulls = core::iter::repeat_n(Value::Null, *before);
+                            out.push(nulls.chain(r.iter().cloned()).collect());
+                        }
                     }
                 }
                 rows = out;
@@ -642,16 +747,23 @@ pub(crate) fn run(
                 for row in rows {
                     let k: Row = by
                         .iter()
-                        .map(|(e, _)| eval(e, &env(&row, outer, loaded)))
+                        .map(|o| eval(&o.by, &env(&row, outer, loaded)))
                         .collect::<Result<_, _>>()?;
                     keyed.push((k, row));
                 }
                 // Stable, so equal rows keep their order.
                 keyed.sort_by(|(a, _), (b, _)| {
                     let pairs = a.iter().zip(b).zip(by);
-                    for ((x, y), (_, descending)) in pairs {
-                        let o = value::total(x, y);
-                        let o = if *descending { o.reverse() } else { o };
+                    for ((x, y), o) in pairs {
+                        let o = match (x, y) {
+                            (Value::Null, Value::Null) => Ordering::Equal,
+                            (Value::Null, _) if o.nulls_first => Ordering::Less,
+                            (Value::Null, _) => Ordering::Greater,
+                            (_, Value::Null) if o.nulls_first => Ordering::Greater,
+                            (_, Value::Null) => Ordering::Less,
+                            _ if o.descending => value::total(x, y).reverse(),
+                            _ => value::total(x, y),
+                        };
                         if o.is_ne() {
                             return o;
                         }
@@ -664,6 +776,64 @@ pub(crate) fn run(
                 rows = rows.into_iter().skip(*skip).take(*n).collect();
             }
             Step::Union(q) => rows.extend(run(q, outer, loaded)?),
+            Step::Intersect(q, all) | Step::Except(q, all) => {
+                let keep = matches!(step, Step::Intersect(..));
+                let mut there: BTreeMap<Key, usize> = BTreeMap::new();
+                for r in run(q, outer, loaded)? {
+                    let n = there.entry(Key(r)).or_default();
+                    *n = n.saturating_add(1);
+                }
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for r in rows {
+                    let k = Key(r);
+                    if !*all && !seen.insert(k.clone()) {
+                        continue;
+                    }
+                    let n = there.get_mut(&k);
+                    let found = match n {
+                        Some(n) if *n > 0 => {
+                            if *all {
+                                *n = n.saturating_sub(1);
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if found == keep {
+                        out.push(k.0);
+                    }
+                }
+                rows = out;
+            }
+            Step::Recursive {
+                base,
+                step,
+                all,
+                work,
+            } => {
+                let mut found = run(base, outer, loaded)?;
+                let mut seen = BTreeSet::new();
+                if !*all {
+                    found.retain(|r| seen.insert(Key(r.clone())));
+                }
+                let mut last = found.clone();
+                while !last.is_empty() {
+                    *work.borrow_mut() = mem::take(&mut last);
+                    let mut new = run(step, outer, loaded)?;
+                    if !*all {
+                        new.retain(|r| seen.insert(Key(r.clone())));
+                    }
+                    found.extend(new.iter().cloned());
+                    if found.len() > RECURSIVE_ROWS {
+                        return Err(QueryError::Range);
+                    }
+                    last = new;
+                }
+                work.borrow_mut().clear();
+                rows = found;
+            }
+            Step::Work(work) => rows = work.borrow().clone(),
         }
     }
     Ok(rows)

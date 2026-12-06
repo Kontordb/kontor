@@ -4,17 +4,18 @@
 use alloc::borrow::ToOwned as _;
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::OnceCell;
+use core::cell::{OnceCell, RefCell};
 use core::mem;
 
 use kontor_ir::{
     Action, Expr as Ir, Join, Op, Query, Statement, Step as IrStep, Table, Type, Value,
 };
 
-use crate::eval::{Env, Expr, Step, Sub, eval, holds, parts, run, truth};
+use crate::eval::{Env, Expr, Sorted, Step, Sub, Work, eval, holds, parts, run, truth};
 use crate::row::{fit, key, write};
 use crate::{Catalog, QueryError, Row, TableInfo};
 
@@ -92,6 +93,7 @@ impl Plan {
             scans: Vec::new(),
             depth: DEPTH,
             reach: usize::MAX,
+            work: Vec::new(),
         };
         let (steps, columns, write) = match s {
             Statement::Select(q) => {
@@ -326,6 +328,7 @@ pub(crate) fn check_row_expr(catalog: &Catalog, t: &TableInfo, e: &Ir) -> Result
         scans: Vec::new(),
         depth: DEPTH,
         reach: usize::MAX,
+        work: Vec::new(),
     };
     let columns = columns(t, &t.schema.table.name);
     p.expr(e, &Scope::new(&columns, None)).map(drop)
@@ -360,6 +363,8 @@ struct Planner<'a> {
     depth: u32,
     /// The outermost level that the current query uses.
     reach: usize,
+    /// The recursive queries being planned, with their columns.
+    work: Vec<(String, Vec<String>, Work)>,
 }
 
 /// A planned query.
@@ -544,8 +549,89 @@ impl Planner<'_> {
                     open: Vec::new(),
                 })
             }
+            IrStep::Recursive(r, name) => {
+                let base = self.query(&r.base, outer)?;
+                let columns: Vec<String> = if r.columns.is_empty() {
+                    base.columns.iter().map(|c| last(c).to_owned()).collect()
+                } else if r.columns.len() == base.columns.len() {
+                    r.columns.clone()
+                } else {
+                    return Err(QueryError::Shape);
+                };
+                let work: Work = Rc::new(RefCell::new(Vec::new()));
+                self.work
+                    .push((r.name.clone(), columns.clone(), Rc::clone(&work)));
+                let step = self.query(&r.step, outer);
+                self.work.pop();
+                let step = step?;
+                if step.columns.len() != columns.len() {
+                    return Err(QueryError::Shape);
+                }
+                Ok(Planned {
+                    steps: vec![Step::Recursive {
+                        base: base.steps,
+                        step: step.steps,
+                        all: r.all,
+                        work,
+                    }],
+                    columns: columns.iter().map(|c| format!("{name}.{c}")).collect(),
+                    open: Vec::new(),
+                })
+            }
+            IrStep::Work(of, name) => {
+                let found = self.work.iter().rev().find(|(n, ..)| n == of);
+                let (_, columns, work) = found.ok_or_else(|| QueryError::Unknown(of.clone()))?;
+                let columns = columns.iter().map(|c| format!("{name}.{c}")).collect();
+                let steps = vec![Step::Work(Rc::clone(work))];
+                // Its rows change from round to round.
+                self.reach = 0;
+                Ok(Planned {
+                    steps,
+                    columns,
+                    open: Vec::new(),
+                })
+            }
             _ => Err(QueryError::Shape),
         }
+    }
+
+    /// The pairs of columns that `USING` or `NATURAL` joins on, as places in
+    /// each side.
+    fn using(
+        left: &[String],
+        right: &[String],
+        names: Option<&[String]>,
+    ) -> Result<Vec<(String, usize, usize)>, QueryError> {
+        let find = |side: &[String], name: &str| {
+            let mut at = side.iter().enumerate().filter(|(_, c)| last(c) == name);
+            match (at.next(), at.next()) {
+                (Some((i, _)), None) => Ok(i),
+                (None, _) => Err(QueryError::Unknown(name.into())),
+                (Some(_), Some(_)) => Err(QueryError::Ambiguous(name.into())),
+            }
+        };
+        let names: Vec<String> = match names {
+            Some(names) => names.to_vec(),
+            None => {
+                let mut shared = Vec::new();
+                for c in left {
+                    let c = last(c);
+                    if right.iter().any(|r| last(r) == c) && !shared.iter().any(|s| s == c) {
+                        shared.push(c.to_owned());
+                    }
+                }
+                shared
+            }
+        };
+        let mut out: Vec<(String, usize, usize)> = Vec::new();
+        for n in names {
+            if out.iter().any(|(m, ..)| *m == n) {
+                return Err(QueryError::Ambiguous(n));
+            }
+            let (a, b) = (find(left, &n)?, find(right, &n)?);
+            out.push((n, a, b));
+        }
+        Ok(out)
     }
 
     fn step(
@@ -571,40 +657,81 @@ impl Planner<'_> {
             }
             IrStep::Join(kind, q, on) => {
                 let other = self.query(q, outer)?;
-                let start = before.len();
                 let mut both = before.clone();
                 both.extend(other.columns.iter().cloned());
                 let on = self.expr(on, &Scope::new(&both, outer))?;
-                let shifted = |(scan, at): &(usize, usize)| (*scan, at.saturating_add(start));
-                let right: Vec<_> = other.open.iter().map(shifted).collect();
-                // A left join keeps left rows that do not match.
-                open = mem::take(&mut out.open);
-                let left = *kind == Join::Left;
-                let mut can = if left { Vec::new() } else { open.clone() };
-                can.extend(right.iter().copied());
-                self.narrow(&on, &can);
-                let equal = parts(&on).into_iter().filter_map(|e| match e {
-                    Expr::Call(Op::Eq, args) => match args.as_slice() {
-                        [Expr::Cell(0, a), Expr::Cell(0, b)] => {
-                            let (a, b) = (*a.min(b), *a.max(b));
-                            let b = b.checked_sub(start)?;
-                            (a < start).then_some((a, b))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                });
-                let equal = equal.collect();
-                open.extend(right);
+                let step = self.join(*kind, other, &before, on, out);
                 out.columns = both;
-                Step::Join {
-                    left,
-                    width: other.columns.len(),
-                    other: other.steps,
-                    equal,
-                    on,
+                open = mem::take(&mut out.open);
+                step
+            }
+            IrStep::JoinUsing(kind, q, _) | IrStep::JoinNatural(kind, q) => {
+                let other = self.query(q, outer)?;
+                let names = match s {
+                    IrStep::JoinUsing(_, _, names) => Some(names.as_slice()),
+                    _ => None,
+                };
+                let pairs = Self::using(&before, &other.columns, names)?;
+                let start = before.len();
+                let width = other.columns.len();
+                let cell = |i: usize| Expr::Cell(0, i);
+                let at = |b: usize| start.saturating_add(b);
+                let equal = pairs
+                    .iter()
+                    .map(|(_, a, b)| Expr::Call(Op::Eq, vec![cell(*a), cell(at(*b))]));
+                let on = match equal.collect::<Vec<_>>() {
+                    e if e.is_empty() => Expr::Value(Value::Bool(true)),
+                    e => Expr::Call(Op::And, e),
+                };
+                let right_columns = other.columns.clone();
+                let join = self.join(*kind, other, &before, on, out);
+                out.steps.push(join);
+                out.open.clear();
+                // The shared columns once, first; then the others.
+                let mut items = Vec::new();
+                for (name, a, b) in &pairs {
+                    out.columns.push(name.clone());
+                    items.push(match kind {
+                        Join::Inner | Join::Left => cell(*a),
+                        Join::Right => cell(at(*b)),
+                        Join::Full => Expr::Call(Op::Coalesce, vec![cell(*a), cell(at(*b))]),
+                    });
+                }
+                for (i, c) in before.iter().enumerate() {
+                    if !pairs.iter().any(|(_, a, _)| *a == i) {
+                        out.columns.push(c.clone());
+                        items.push(cell(i));
+                    }
+                }
+                for (i, c) in right_columns.iter().enumerate().take(width) {
+                    if !pairs.iter().any(|(_, _, b)| *b == i) {
+                        out.columns.push(c.clone());
+                        items.push(cell(at(i)));
+                    }
+                }
+                Step::Project(items)
+            }
+            IrStep::Rename(names) => {
+                if names.len() > before.len() {
+                    return Err(QueryError::Shape);
+                }
+                out.columns = names.clone();
+                out.columns.extend(before.iter().skip(names.len()).cloned());
+                open = mem::take(&mut out.open);
+                Step::Project((0..before.len()).map(|i| Expr::Cell(0, i)).collect())
+            }
+            IrStep::Intersect(q, all) | IrStep::Except(q, all) => {
+                let other = self.query(q, outer)?;
+                if other.columns.len() != before.len() {
+                    return Err(QueryError::Shape);
+                }
+                if matches!(s, IrStep::Intersect(..)) {
+                    Step::Intersect(other.steps, *all)
+                } else {
+                    Step::Except(other.steps, *all)
                 }
             }
+            IrStep::Recursive(..) | IrStep::Work(..) => return Err(QueryError::Shape),
             IrStep::Group(keys, folds) => {
                 for (name, e) in keys {
                     // A column can still be called by its table.
@@ -633,7 +760,13 @@ impl Planner<'_> {
                 Step::Project(items.collect::<Result<_, _>>()?)
             }
             IrStep::Sort(by) => {
-                let by = by.iter().map(|(e, d)| Ok((self.expr(e, &scope)?, *d)));
+                let by = by.iter().map(|o| {
+                    Ok(Sorted {
+                        by: self.expr(&o.by, &scope)?,
+                        descending: o.descending,
+                        nulls_first: o.nulls_first,
+                    })
+                });
                 Step::Sort(by.collect::<Result<_, QueryError>>()?)
             }
             IrStep::Distinct => Step::Distinct,
@@ -655,6 +788,54 @@ impl Planner<'_> {
         }
         out.steps.push(step);
         Ok(())
+    }
+
+    /// A join of `out`, whose columns were `before`, with `other`.
+    fn join(
+        &mut self,
+        kind: Join,
+        other: Planned,
+        before: &[String],
+        on: Expr,
+        out: &mut Planned,
+    ) -> Step {
+        let start = before.len();
+        let shifted = |(scan, at): &(usize, usize)| (*scan, at.saturating_add(start));
+        let right: Vec<_> = other.open.iter().map(shifted).collect();
+        // ON narrows only the sides whose rows are not kept without a match.
+        let (left, keeps_right) = match kind {
+            Join::Inner => (false, false),
+            Join::Left => (true, false),
+            Join::Right => (false, true),
+            Join::Full => (true, true),
+        };
+        let mut can = if left { Vec::new() } else { out.open.clone() };
+        if !keeps_right {
+            can.extend(right.iter().copied());
+        }
+        self.narrow(&on, &can);
+        let equal = parts(&on).into_iter().filter_map(|e| match e {
+            Expr::Call(Op::Eq, args) => match args.as_slice() {
+                [Expr::Cell(0, a), Expr::Cell(0, b)] => {
+                    let (a, b) = (*a.min(b), *a.max(b));
+                    let b = b.checked_sub(start)?;
+                    (a < start).then_some((a, b))
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        let equal = equal.collect();
+        out.open.extend(right);
+        Step::Join {
+            left,
+            right: keeps_right,
+            before: start,
+            width: other.columns.len(),
+            other: other.steps,
+            equal,
+            on,
+        }
     }
 
     fn resolve(&mut self, name: &str, scope: &Scope<'_>) -> Result<(usize, usize), QueryError> {
@@ -714,6 +895,7 @@ impl Planner<'_> {
                         | Op::Abs
                         | Op::Plus => args.len() == 1,
                         Op::Sub => matches!(args.len(), 1 | 2),
+                        Op::Like | Op::ILike => matches!(args.len(), 2 | 3),
                         _ => args.len() == 2,
                     };
                     if !right {

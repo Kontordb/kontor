@@ -35,8 +35,8 @@ or `$`. Keywords are case-insensitive.
 
 These words are reserved and need quotes to be used as names: `all`, `and`,
 `array`, `as`, `asc`, `between`, `by`, `case`, `cast`, `check`, `cross`, `delete`, `desc`,
-`distinct`, `else`, `end`, `except`, `exists`, `false`, `from`, `full`, `group`,
-`having`, `in`, `inner`, `insert`, `intersect`, `into`, `is`, `join`, `left`,
+`distinct`, `else`, `end`, `except`, `exists`, `false`, `fetch`, `from`, `full`,
+`group`, `having`, `ilike`, `in`, `inner`, `insert`, `intersect`, `into`, `is`, `join`, `left`,
 `like`, `limit`, `natural`, `not`, `null`, `offset`, `on`, `or`, `order`,
 `outer`, `primary`, `right`, `select`, `set`, `table`, `then`, `true`, `union`,
 `update`, `using`, `values`, `when`, `where`, `with`.
@@ -176,7 +176,7 @@ From loosest to tightest binding:
 | 1 | `OR` |
 | 2 | `AND` |
 | 3 | `NOT` |
-| 4 | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `[NOT] IN`, `[NOT] LIKE`, `[NOT] BETWEEN ... AND ...` |
+| 4 | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL \| TRUE \| FALSE \| UNKNOWN`, `IS [NOT] DISTINCT FROM`, `[NOT] IN`, `[NOT] LIKE`, `[NOT] ILIKE`, `[NOT] BETWEEN ... AND ...` |
 | 5 | `\|\|` (text concatenation) |
 | 6 | `+`, `-` |
 | 7 | `*`, `/`, `%` |
@@ -185,11 +185,18 @@ From loosest to tightest binding:
 
 `/` divides integers towards zero. `%` gives the remainder, with the sign of
 the left operand. `LIKE` matches `%` to any run of characters and `_` to one
-character; it is case-sensitive and has no `ESCAPE`. `IN` takes a list of
-values or a subquery with one column.
+character, and is case-sensitive; `ILIKE` ignores case. A backslash makes the
+next character of the pattern plain, and `LIKE pattern ESCAPE 'c'` names
+another character, or none with `ESCAPE ''`. `IN` takes a list of values or a
+subquery with one column.
+
+`a IS DISTINCT FROM b` is like `a <> b`, but treats null as a value: it is
+never null itself, and two nulls are not distinct. `x IS TRUE` is
+`x IS NOT DISTINCT FROM TRUE`, so it is false for null; `IS UNKNOWN` is
+`IS NULL`.
 
 **NULL.** Null means unknown, as in standard SQL. An operator or function with
-a null argument gives null, except `IS NULL`, `AND`, `OR`, `IN`, `coalesce` and
+a null argument gives null, except the `IS` forms, `AND`, `OR`, `IN`, `coalesce` and
 `CASE`. `FALSE AND NULL` is false and `TRUE OR NULL` is true. `x IN (...)` is
 null when no value matches but one of them is null, so `NOT IN` over a list
 with a null is never true. `WHERE`, `ON`, `HAVING` and `CASE WHEN` keep a row
@@ -220,14 +227,16 @@ another aggregate.
 ## SELECT
 
 ```text
+[WITH [RECURSIVE] name [(column, ...)] AS (query), ...]
 SELECT [DISTINCT | ALL] * | expression [[AS] name], ...
   [FROM source [join ...]]
   [WHERE condition]
   [GROUP BY expression, ...]
   [HAVING condition]
-[UNION [ALL] SELECT ...] ...
-[ORDER BY expression [ASC | DESC], ...]
-[LIMIT n] [OFFSET n]
+[{UNION | INTERSECT | EXCEPT} [ALL | DISTINCT] SELECT ...] ...
+[ORDER BY expression [ASC | DESC] [NULLS {FIRST | LAST}], ...]
+[LIMIT n | ALL] [OFFSET n [ROW | ROWS]]
+[FETCH {FIRST | NEXT} [n] {ROW | ROWS} ONLY]
 ```
 
 Each result column is named by its alias, or by the column it reads, or
@@ -238,12 +247,20 @@ SELECT id, amount * 2 AS doubled FROM shop.orders WHERE amount BETWEEN 10 AND 10
 SELECT 1 + 2, 'a' || 'b', lower('ABC');
 ```
 
-**FROM and joins.** A source is a table with an optional alias, or a subquery
-in parentheses with a required alias. Sources are joined with:
+**FROM and joins.** A source is a table with an optional alias, a name from
+`WITH`, or a subquery in parentheses with a required alias. An alias may be
+followed by names for the source's columns in parentheses:
+`(VALUES (1, 'a')) AS t (id, name)`. Sources are joined with:
 
-- `JOIN` or `INNER JOIN` with `ON`
-- `LEFT JOIN` or `LEFT OUTER JOIN` with `ON`
+- `[INNER] JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN` or
+  `FULL [OUTER] JOIN`, each with `ON condition` or `USING (column, ...)`
+- `NATURAL` before any of those, without `ON` or `USING`, which joins on every
+  column name the two sides share
 - `CROSS JOIN`, or a comma
+
+`USING` and `NATURAL` give each shared column once, before the other columns,
+and only by its plain name: after `a JOIN b USING (k)`, write `k`, not `a.k`.
+In a full join it is the value from whichever side has one.
 
 ```sql
 SELECT c.name, o.amount
@@ -266,10 +283,12 @@ ORDER BY total DESC;
 
 **ORDER BY, LIMIT and OFFSET.** `ORDER BY` takes expressions, result names, or
 result positions counted from 1. Positions need a select list, not `*`.
-Ascending is the default. Nulls sort first when ascending and last when
-descending. After `DISTINCT` or `UNION`, only result columns can be used.
-`LIMIT` and `OFFSET` take integer literals; either may appear without the
-other.
+Ascending is the default. Null is the least value, so nulls sort first when
+ascending and last when descending, unless `NULLS FIRST` or `NULLS LAST` says
+otherwise. (PostgreSQL's default is the opposite; SQLite's is the same.) After
+`DISTINCT` or a set operation, only result columns can be used. `LIMIT` and
+`OFFSET` take integer literals; either may appear without the other.
+`FETCH FIRST n ROWS ONLY` is the standard spelling of `LIMIT n`.
 
 ```sql
 SELECT name, region FROM shop.customers ORDER BY 2, name DESC LIMIT 10 OFFSET 20;
@@ -278,10 +297,15 @@ SELECT name, region FROM shop.customers ORDER BY 2, name DESC LIMIT 10 OFFSET 20
 **DISTINCT.** `SELECT DISTINCT` keeps each different row once. `SELECT ALL` is
 the default.
 
-**UNION.** `UNION` combines queries and removes duplicate rows; `UNION ALL`
-keeps them. The queries need the same number of columns; the names come from
-the first. `ORDER BY`, `LIMIT` and `OFFSET` apply to the whole result. A query
-in parentheses can have its own.
+**UNION, INTERSECT and EXCEPT.** `UNION` gives the rows of both queries,
+`INTERSECT` those in both, and `EXCEPT` those of the first that are not in the
+second. Each removes duplicate rows; with `ALL` they keep them, counted:
+`INTERSECT ALL` keeps a row as often as it is in both, and `EXCEPT ALL` as
+often as it is more in the first. Nulls are equal to each other here.
+`INTERSECT` binds more tightly than the other two, which go from left to right.
+The queries need the same number of columns; the names come from the first.
+`ORDER BY`, `LIMIT` and `OFFSET` apply to the whole result. A query in
+parentheses can have its own.
 
 ```sql
 SELECT id FROM shop.orders WHERE amount > 100
@@ -292,6 +316,27 @@ ORDER BY id;
 
 **VALUES.** `VALUES (...), (...)` is a query of literal rows. Every row has
 the same length. Its columns are named `column1`, `column2`, and so on.
+
+**WITH.** `WITH name AS (query)` names a query for the statement that
+follows, which can use it as a source any number of times. Later names can
+use earlier ones, and a subquery can have its own `WITH`, whose names hide
+outer ones.
+
+`WITH RECURSIVE` lets a query refer to itself. It has to be
+`base UNION [ALL] step`, where only `step` names it: the base gives the first
+rows, and the step runs again on the rows of the last round until a round
+gives none. With `UNION`, rows found before are dropped, so a query over a
+graph with cycles ends. A recursive query that finds more than a million rows
+fails.
+
+```sql
+WITH RECURSIVE reports (id, depth) AS (
+  SELECT id, 1 FROM hr.staff WHERE manager = 7
+  UNION ALL
+  SELECT s.id, r.depth + 1 FROM hr.staff s JOIN reports r ON s.manager = r.id
+)
+SELECT id, depth FROM reports ORDER BY depth, id;
+```
 
 **Subqueries.** A subquery in parentheses can be a value (one column; null if
 it has no rows; more than one row is an error), the right side of `IN`, the
@@ -503,10 +548,8 @@ only `DROP`.
 
 Each of these is refused by the parser or the planner:
 
-- Joins: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`, `JOIN ... USING`.
-- Set operations: `INTERSECT`, `EXCEPT`.
-- `WITH` (common table expressions), recursive queries, window functions
-  (`OVER`).
+- Window functions (`OVER`); `LATERAL`; `SEARCH` and `CYCLE` clauses of
+  recursive queries.
 - Aggregates other than `count`, `sum`, `min` and `max`, such as `avg`;
   `count(DISTINCT x)`.
 - Functions other than those listed, such as `substring`, `trim`, `replace` and
@@ -514,9 +557,8 @@ Each of these is refused by the parser or the planner:
 - The `JSON` type.
 - JSON, graph (SQL/PGQ), time-series and vector queries
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
-- `IS TRUE`, `IS DISTINCT FROM`, `ILIKE`, `LIKE ... ESCAPE`, `SIMILAR TO`.
-- `NULLS FIRST`, `NULLS LAST`, `FETCH FIRST`, `LIMIT ALL`, `SELECT ... FOR
-  UPDATE`.
+- `SIMILAR TO`, regular expressions; `SELECT ... FOR UPDATE`;
+  `FETCH ... WITH TIES`.
 - `INSERT` without a column list, `DEFAULT VALUES`, `ON CONFLICT`, `RETURNING`,
   `UPDATE ... FROM`, `DELETE ... USING`, `TRUNCATE`.
 - Column constraints `DEFAULT`, `UNIQUE`, `REFERENCES`, `FOREIGN KEY`, an

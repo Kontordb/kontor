@@ -614,3 +614,194 @@ fn new_types_are_keys_in_order() {
         ]
     );
 }
+
+#[test]
+fn with_and_recursive_queries() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.e (id INT PRIMARY KEY, boss INT)",
+        "INSERT INTO s.e (id, boss) VALUES (1, NULL), (2, 1), (3, 1), (4, 2), (5, 4), (6, 9)",
+    ]);
+    assert_eq!(
+        db.show("WITH t AS (SELECT id FROM s.e WHERE boss = 1) SELECT * FROM t ORDER BY id"),
+        ["2", "3"]
+    );
+    // Everyone under 1, with how far down.
+    assert_eq!(
+        db.show(
+            "WITH RECURSIVE under (id, depth) AS (
+                SELECT id, 1 FROM s.e WHERE boss = 1
+                UNION ALL
+                SELECT e.id, u.depth + 1 FROM s.e e JOIN under u ON e.boss = u.id
+            ) SELECT id, depth FROM under ORDER BY id"
+        ),
+        ["2|1", "3|1", "4|2", "5|3"]
+    );
+    assert_eq!(
+        db.show(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+             SELECT count(*), sum(i) FROM n"
+        ),
+        ["100|5050"]
+    );
+    // UNION drops rows found before, so a cycle ends.
+    assert_eq!(
+        db.show(
+            "WITH RECURSIVE c(x) AS (SELECT 0 UNION SELECT (x + 1) % 3 FROM c) \
+             SELECT x FROM c ORDER BY x"
+        ),
+        ["0", "1", "2"]
+    );
+    // With UNION ALL it does not end, and fails instead.
+    assert_eq!(
+        db.fails(
+            "WITH RECURSIVE c(x) AS (SELECT 0 UNION ALL SELECT (x + 1) % 3 FROM c) SELECT x FROM c"
+        ),
+        QueryError::Range
+    );
+    // Later ones can use earlier ones, and inner ones hide outer ones.
+    assert_eq!(
+        db.show(
+            "WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS x FROM a) \
+             SELECT x, (WITH a AS (SELECT 10 AS x) SELECT x FROM a) FROM b"
+        ),
+        ["2|10"]
+    );
+    assert_eq!(
+        db.show("SELECT p + q FROM (VALUES (1, 2), (3, 4)) AS v (p, q) ORDER BY 1"),
+        ["3", "7"]
+    );
+    assert_eq!(db.show("SELECT b FROM s.e AS t (i, b) WHERE i = 4"), ["2"]);
+}
+
+#[test]
+fn every_kind_of_join() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE s",
+        "CREATE TABLE s.a (k INT PRIMARY KEY, x TEXT)",
+        "CREATE TABLE s.b (k INT PRIMARY KEY, y TEXT)",
+        "INSERT INTO s.a (k, x) VALUES (1, 'a1'), (2, 'a2'), (3, 'a3')",
+        "INSERT INTO s.b (k, y) VALUES (2, 'b2'), (3, 'b3'), (4, 'b4')",
+    ]);
+    let order = " ORDER BY a.k NULLS LAST, b.k NULLS LAST";
+    assert_eq!(
+        db.show(&format!(
+            "SELECT a.k, b.k FROM s.a RIGHT JOIN s.b ON a.k = b.k{order}"
+        )),
+        ["2|2", "3|3", "NULL|4"]
+    );
+    assert_eq!(
+        db.show(&format!(
+            "SELECT a.k, b.k FROM s.a FULL JOIN s.b ON a.k = b.k{order}"
+        )),
+        ["1|NULL", "2|2", "3|3", "NULL|4"]
+    );
+    // ON narrows only the side that has to match.
+    assert_eq!(
+        db.show(&format!(
+            "SELECT a.k, b.k FROM s.a RIGHT JOIN s.b ON a.k = b.k AND b.k < 3 AND a.k > 1{order}"
+        )),
+        ["2|2", "NULL|3", "NULL|4"]
+    );
+    assert_eq!(
+        db.show(&format!(
+            "SELECT a.k, b.k FROM s.a FULL JOIN s.b ON a.k = b.k AND a.k = 3{order}"
+        )),
+        ["1|NULL", "2|NULL", "3|3", "NULL|2", "NULL|4"]
+    );
+    // USING and NATURAL give the shared column once, first.
+    assert_eq!(
+        db.show("SELECT * FROM s.a JOIN s.b USING (k)"),
+        ["2|a2|b2", "3|a3|b3"]
+    );
+    assert_eq!(
+        db.show("SELECT k, x, y FROM s.a NATURAL FULL JOIN s.b ORDER BY k"),
+        ["1|a1|NULL", "2|a2|b2", "3|a3|b3", "4|NULL|b4"]
+    );
+    assert_eq!(
+        db.show("SELECT k, y FROM s.a NATURAL RIGHT JOIN s.b ORDER BY k"),
+        ["2|b2", "3|b3", "4|b4"]
+    );
+    assert_eq!(db.show("SELECT count(*) FROM s.a CROSS JOIN s.b"), ["9"]);
+    assert!(matches!(
+        db.fails("SELECT * FROM s.a JOIN s.b USING (x)"),
+        QueryError::Unknown(_)
+    ));
+}
+
+#[test]
+fn set_operations() {
+    let mut db = Db::new(&[]);
+    let v = |rows: &str| format!("SELECT x FROM (VALUES {rows}) AS t (x)");
+    let (a, b) = (
+        v("(1), (1), (1), (2), (3), (NULL)"),
+        v("(1), (1), (3), (4), (NULL)"),
+    );
+    let q = |op: &str| format!("{a} {op} {b} ORDER BY 1");
+    assert_eq!(db.show(&q("INTERSECT")), ["NULL", "1", "3"]);
+    assert_eq!(db.show(&q("INTERSECT ALL")), ["NULL", "1", "1", "3"]);
+    assert_eq!(db.show(&q("EXCEPT")), ["2"]);
+    assert_eq!(db.show(&q("EXCEPT ALL")), ["1", "2"]);
+    assert_eq!(db.show(&q("UNION")), ["NULL", "1", "2", "3", "4"]);
+    // INTERSECT binds more tightly than UNION and EXCEPT.
+    assert_eq!(
+        db.show(&format!(
+            "{} EXCEPT {} INTERSECT {} ORDER BY 1",
+            v("(1), (2)"),
+            v("(2)"),
+            v("(1)")
+        )),
+        ["1", "2"]
+    );
+}
+
+#[test]
+fn predicates_and_order() {
+    let mut db = Db::new(&[]);
+    let t = "(VALUES (1, 'Ab%c'), (NULL, 'aB_C'), (3, NULL), (2, 'xyz')) AS t (n, s)";
+    assert_eq!(
+        db.show(&format!("SELECT n FROM {t} ORDER BY n NULLS LAST")),
+        ["1", "2", "3", "NULL"]
+    );
+    assert_eq!(
+        db.show(&format!("SELECT n FROM {t} ORDER BY n DESC")),
+        ["3", "2", "1", "NULL"]
+    );
+    assert_eq!(
+        db.show(&format!(
+            "SELECT n FROM {t} ORDER BY n DESC NULLS FIRST OFFSET 1 ROW FETCH FIRST 2 ROWS ONLY"
+        )),
+        ["3", "2"]
+    );
+    assert_eq!(
+        db.show(&format!(
+            "SELECT n IS DISTINCT FROM 1, n IS NOT DISTINCT FROM NULL, n = 1 IS TRUE, n > 1 IS NOT FALSE FROM {t} ORDER BY s"
+        )),
+        [
+            "true|false|false|true",
+            "false|false|true|false",
+            "true|true|false|true",
+            "true|false|false|true"
+        ]
+    );
+    assert_eq!(
+        db.show(&format!(
+            "SELECT s FROM {t} WHERE s ILIKE 'ab_c' ORDER BY s"
+        )),
+        ["Ab%c", "aB_C"]
+    );
+    assert_eq!(
+        db.show(&format!("SELECT s FROM {t} WHERE s LIKE '%\\%%'")),
+        ["Ab%c"]
+    );
+    assert_eq!(
+        db.show(&format!(
+            "SELECT s FROM {t} WHERE s ILIKE '%!_%' ESCAPE '!'"
+        )),
+        ["aB_C"]
+    );
+    assert_eq!(
+        db.fails("SELECT 'a' LIKE 'a!' ESCAPE '!'"),
+        QueryError::Format
+    );
+}

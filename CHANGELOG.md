@@ -27,6 +27,11 @@ Decision IDs (`D-n`) refer to the specification,
   `ARRAY[...]` and `a[i]`. Values print as PostgreSQL prints them. Keys of
   every new type except intervals and arrays sort by value, so ranges over
   them read only the rows they need.
+- More of SQL's query forms (W2): `WITH` and `WITH RECURSIVE`; `RIGHT` and
+  `FULL` joins, `USING` and `NATURAL`; column names after an alias;
+  `INTERSECT` and `EXCEPT`, with or without `ALL`; `NULLS FIRST` and
+  `NULLS LAST`; `FETCH FIRST n ROWS ONLY` and `LIMIT ALL`; `IS [NOT] DISTINCT
+  FROM`, `IS TRUE`, `IS FALSE` and `IS UNKNOWN`; `ILIKE` and `LIKE ... ESCAPE`.
 
 ### Fixed
 
@@ -35,6 +40,8 @@ Decision IDs (`D-n`) refer to the specification,
 
 ### Changed
 
+- In a `LIKE` pattern a backslash makes the next character plain, as in
+  PostgreSQL, so `'\%'` matches a percent sign.
 - The workflows use actions that run on Node.js 24: `actions/checkout@v7`,
   `actions/setup-java@v6`, `actions/upload-artifact@v7` and
   `taiki-e/cache-cargo-install-action@v3`.

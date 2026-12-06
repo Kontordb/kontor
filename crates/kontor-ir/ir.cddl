@@ -47,14 +47,27 @@ query = [h<"select">, * step]
 step  = [h<"scan">, table, name]
       / [h<"values">, [* name], * [* expr]]
       / [h<"from">, query, name]
-      / [h<"join">, h<"inner"> / h<"left">, query, expr]
+      / [h<"join">, join, query, expr]
+      / [h<"join-using">, join, query, [+ name]]
+      / [h<"join-natural">, join, query]
       / [h<"filter">, expr]
       / [h<"group">, [* named], * [name, fold, ? expr]]
       / [h<"project">, * named]
       / [h<"distinct">]
-      / [h<"sort">, * [expr, h<"asc"> / h<"desc">]]
+      / [h<"sort">, * order]
       / [h<"limit">, count / null, count]
       / [h<"union">, query]
+      / [h<"intersect">, query, every]
+      / [h<"except">, query, every]
+      / [h<"rename">, + name]
+      / [h<"recursive">, name, [* name], every, query, query, name] ; first only
+      / [h<"work">, name, name]                ; first only, in a recursive step
+join  = h<"inner"> / h<"left"> / h<"right"> / h<"full">
+every = h<"all"> / h<"distinct">
+; Null is least unless the third item says otherwise; it is only there when
+; it does.
+order = [expr, h<"asc">] / [expr, h<"desc">]
+      / [expr, h<"asc">, h<"nulls-last">] / [expr, h<"desc">, h<"nulls-first">]
 fold  = h<"count"> / h<"sum"> / h<"min"> / h<"max">
 named = [name, expr]
 
@@ -68,7 +81,8 @@ expr = value
      / [op, * expr]
 op   = h<"="> / h<"<>"> / h<"<"> / h<"<="> / h<">"> / h<">="> / h<"+"> / h<"-">
      / h<"*"> / h<"/"> / h<"%"> / h<"and"> / h<"or"> / h<"not"> / h<"is-null">
-     / h<"in"> / h<"concat"> / h<"like"> / h<"lower"> / h<"upper">
+     / h<"in"> / h<"concat"> / h<"like"> / h<"ilike"> / h<"is-distinct">
+     / h<"lower"> / h<"upper">
      / h<"length"> / h<"abs"> / h<"coalesce"> / h<"case">
      / h<"current-principal"> / h<"plus"> / h<"make-array"> / h<"element">
 

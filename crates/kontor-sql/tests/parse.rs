@@ -2,6 +2,34 @@
 
 const GOOD: &[(&str, &str)] = &[
     (
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT i FROM n",
+        "(select (recursive n (i) all (select (values () ()) (project (column1 1))) (select (work n n) (filter (< i 5)) (project (column1 (+ i 1)))) n) (project (i i)))",
+    ),
+    (
+        "WITH t AS (SELECT x FROM a.b) SELECT * FROM t AS u, (WITH t AS (SELECT 2) SELECT * FROM t) AS v",
+        "(select (from (select (scan a.b b) (project (x x))) u) (join inner (select (from (select (from (select (values () ()) (project (column1 2))) t)) v)) true))",
+    ),
+    (
+        "SELECT * FROM a.b RIGHT JOIN a.c USING (x, y) FULL OUTER JOIN a.d ON true NATURAL LEFT JOIN a.e CROSS JOIN a.f",
+        "(select (scan a.b b) (join-using right (select (scan a.c c)) (x y)) (join full (select (scan a.d d)) true) (join-natural left (select (scan a.e e))) (join inner (select (scan a.f f)) true))",
+    ),
+    (
+        "SELECT x FROM a.b UNION SELECT y FROM a.c INTERSECT ALL SELECT z FROM a.d EXCEPT SELECT 1",
+        "(select (scan a.b b) (project (x x)) (union (select (scan a.c c) (project (y y)) (intersect (select (scan a.d d) (project (z z))) all))) (distinct) (except (select (values () ()) (project (column1 1))) distinct))",
+    ),
+    (
+        "SELECT x FROM a.b ORDER BY x DESC NULLS FIRST, y NULLS LAST, z ASC NULLS FIRST OFFSET 2 ROWS FETCH FIRST 3 ROWS ONLY",
+        "(select (scan a.b b) (sort (x desc nulls-first) (y asc nulls-last) (z asc)) (project (x x)) (limit 3 2))",
+    ),
+    (
+        "SELECT a IS DISTINCT FROM b, a IS NOT DISTINCT FROM b, a IS TRUE, a IS NOT FALSE, a IS UNKNOWN, a ILIKE 'x%', a NOT LIKE 'x!%' ESCAPE '!'",
+        "(select (values () ()) (project (column1 (is-distinct a b)) (column2 (not (is-distinct a b))) (column3 (not (is-distinct a true))) (column4 (is-distinct a false)) (column5 (is-null a)) (column6 (ilike a \"x%\")) (column7 (not (like a \"x!%\" \"!\")))))",
+    ),
+    (
+        "SELECT * FROM a.b AS t (p, q) WHERE p IN (WITH c AS (SELECT 1) SELECT * FROM c)",
+        "(select (from (select (scan a.b t) (rename p q)) t) (filter (within p (select (from (select (values () ()) (project (column1 1))) c)))))",
+    ),
+    (
         "SELECT id, amount * 2 AS twice FROM billing.orders WHERE amount > 100 AND region = 'eu' -- note",
         "(select (scan billing.orders orders) (filter (and (> amount 100) (= region \"eu\"))) (project (id id) (twice (* amount 2))))",
     ),
@@ -112,7 +140,15 @@ fn refuses_the_rest() {
         ("SELECT", 6),
         ("SELECT 1 1", 9),
         ("SELECT * FROM orders", 20),
-        ("SELECT * FROM a.b RIGHT JOIN a.c ON true", 18),
+        ("SELECT * FROM a.b NATURAL JOIN a.c ON true", 35),
+        ("SELECT * FROM a.b LEFT a.c", 23),
+        (
+            "WITH RECURSIVE n AS (SELECT x FROM n UNION ALL SELECT 2) SELECT 1",
+            20,
+        ),
+        ("WITH RECURSIVE n AS (SELECT x FROM n) SELECT 1", 20),
+        ("SELECT 1 IS 2", 12),
+        ("SELECT 1 FETCH FIRST 2 ONLY", 23),
         ("SELECT * FROM a.b ORDER BY 1", 28),
         ("SELECT count(*) FROM a.b WHERE count(*) > 1", 37),
         ("SELECT sum(count(*)) FROM a.b", 17),
