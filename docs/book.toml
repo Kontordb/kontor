@@ -7,3 +7,4 @@ src = "src"
 [output.html]
 git-repository-url = "https://github.com/Kontordb/kontor"
 no-section-label = false
+additional-css = ["theme/brand.css"]

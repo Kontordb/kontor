@@ -1,0 +1,37 @@
+/* Kontor's colours on mdBook's themes. See brand/README.md. */
+.light, html:not(.js) {
+    --bg: #FBFAF7;
+    --fg: #16191E;
+    --sidebar-bg: #F1F4F3;
+    --sidebar-fg: #16191E;
+    --sidebar-active: #C0392B;
+    --sidebar-spacer: #E4ECEB;
+    --links: #1E6370;
+    --inline-code-color: #7A241C;
+    --quote-bg: #EEF3F2;
+    --quote-border: #CFDCDA;
+    --table-header-bg: #E4ECEB;
+    --table-alternate-bg: #F4F6F5;
+    --table-border-color: #E4ECEB;
+    --searchresults-li-bg: #E4ECEB;
+    --search-mark-bg: #F3C9C4;
+    --sidebar-header-border-color: #C0392B;
+    --footnote-highlight: #C0392B;
+}
+.navy, .coal, .ayu {
+    --sidebar-active: #E0564A;
+    --links: #6FB3BD;
+    --sidebar-header-border-color: #E0564A;
+}
+.menu-title::before {
+    content: "";
+    display: inline-block;
+    width: 1.15em;
+    height: 1.15em;
+    margin-inline-end: .35em;
+    vertical-align: -.2em;
+    background: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IktvbnRvciI+PHRpdGxlPktvbnRvcjwvdGl0bGU+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMCAwKSBzY2FsZSgxLjApIiBmaWxsPSJub25lIiBzdHJva2U9IiNDMDM5MkIiIHN0cm9rZS13aWR0aD0iNS41IiBzdHJva2UtbGluZWNhcD0ic3F1YXJlIiBzdHJva2UtbGluZWpvaW49Im1pdGVyIj48cGF0aCBkPSJNMjQgMTJWNDUiLz48cGF0aCBkPSJNMTcuNSAxMkgzMC41Ii8+PGNsaXBQYXRoIGlkPSJrMiI+PHJlY3QgeD0iMjQiIHdpZHRoPSI0MCIgaGVpZ2h0PSI2NCIvPjwvY2xpcFBhdGg+PHBhdGggY2xpcC1wYXRoPSJ1cmwoI2syKSIgZD0iTTI0IDM1TDQ1IDE0TTMxLjUgMjhMNDYgNDgiLz48Y2lyY2xlIGN4PSIyNCIgY3k9IjUxIiByPSI2Ii8+PC9nPjwvc3ZnPgo=") center / contain no-repeat;
+}
+.content img.lockup { display: block; width: min(360px, 80%); margin: 1.5em 0 1em; }
+.light .content img.lockup-dark, .rust .content img.lockup-dark { display: none; }
+.navy .content img.lockup-light, .coal .content img.lockup-light, .ayu .content img.lockup-light { display: none; }

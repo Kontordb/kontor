@@ -1,4 +1,7 @@
-# Kontor
+<img class="lockup lockup-light" src="images/lockup.svg" alt="Kontor">
+<img class="lockup lockup-dark" src="images/lockup-dark.svg" alt="Kontor">
+
+# Keep it anywhere. Only you can read it.
 
 Kontor is a database for data that must stay private even from the machines
 that store it.

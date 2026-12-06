@@ -16,6 +16,10 @@ Decision IDs (`D-n`) refer to the specification,
   compliance, and for investors and partners; status and roadmap; a
   walkthrough; migration; SQL, command-line and API references; and a design
   overview. The CI builds it and the API reference, with warnings as errors.
+- A first brand in `brand/`: a logo (a merchant's mark shaped like a K, and a
+  wax seal), colours, type and voice, two alternative logo concepts, two
+  mascot sketches with a brief for an illustrator, and `make.py`, which draws
+  them all. The docs book and the README use the logo.
 
 ### Fixed
 

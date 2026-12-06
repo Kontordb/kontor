@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/logo/lockup-dark.svg">
+  <img src="brand/logo/lockup.svg" alt="Kontor" width="320">
+</picture>
+
 # Kontor
 
 The next-generation database: clients hold the keys and run the queries;
