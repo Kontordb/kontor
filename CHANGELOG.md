@@ -32,6 +32,16 @@ Decision IDs (`D-n`) refer to the specification,
   `INTERSECT` and `EXCEPT`, with or without `ALL`; `NULLS FIRST` and
   `NULLS LAST`; `FETCH FIRST n ROWS ONLY` and `LIMIT ALL`; `IS [NOT] DISTINCT
   FROM`, `IS TRUE`, `IS FALSE` and `IS UNKNOWN`; `ILIKE` and `LIKE ... ESCAPE`.
+- Aggregates `avg`, `bool_and`, `bool_or`, `every`, `string_agg`, `array_agg`,
+  and the variances and standard deviations; `DISTINCT`, `ORDER BY` and
+  `FILTER (WHERE ...)` in any aggregate. Window functions with `OVER`:
+  `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`,
+  `lag`, `lead`, `first_value`, `last_value`, `nth_value` and every
+  aggregate, with `PARTITION BY`, `ORDER BY` and `ROWS`, `RANGE` or `GROUPS`
+  frames.
+- Differential tests (`crates/kontor-query/tests/differential.rs`) generate
+  rows and queries and compare Kontor's answers with PostgreSQL's and
+  SQLite's, on every push and with a new seed each night.
 
 ### Fixed
 

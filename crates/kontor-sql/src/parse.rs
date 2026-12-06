@@ -9,8 +9,9 @@ use core::mem;
 
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
-    Action, Column, Enforced, Expr, Fold, Index, Ir as _, Join, Named, Node, Op, Order, Policy,
-    Query, Recursive, Schema, Statement, Step, Table, Type, Value,
+    Action, Aggregate, Bound, Column, Enforced, Expr, Fold, Frame, Index, Ir as _, Join, Named,
+    Node, Op, Order, Policy, Query, Recursive, Schema, Statement, Step, Table, Type, Unit, Value,
+    Window,
 };
 
 use crate::SqlError;
@@ -80,7 +81,7 @@ const RESERVED: &[&str] = &[
     "with",
 ];
 
-type Folded = (String, Fold, Option<Expr>);
+type Folded = (String, Aggregate);
 
 pub(crate) struct Parser {
     tokens: Vec<(Token, usize)>,
@@ -90,6 +91,10 @@ pub(crate) struct Parser {
     folds: Vec<Folded>,
     /// Whether it can have aggregates here.
     folding: bool,
+    /// The window functions of the current query.
+    windows: Vec<(String, Window)>,
+    /// Whether it can have window functions here.
+    windowing: bool,
     /// The common table expressions in scope, innermost last.
     ctes: Vec<(String, Cte)>,
 }
@@ -130,6 +135,8 @@ impl Parser {
             depth: DEPTH,
             folds: Vec::new(),
             folding: false,
+            windows: Vec::new(),
+            windowing: false,
             ctes: Vec::new(),
         })
     }
@@ -587,17 +594,29 @@ impl Parser {
     /// An expression for one row, without aggregates.
     fn row_expr(&mut self) -> Result<Expr, SqlError> {
         let outer = mem::replace(&mut self.folding, false);
-        let e = self.expr(0);
+        let e = self.plain_expr();
         self.folding = outer;
+        e
+    }
+
+    /// An expression without window functions.
+    fn plain_expr(&mut self) -> Result<Expr, SqlError> {
+        let outer = mem::replace(&mut self.windowing, false);
+        let e = self.expr(0);
+        self.windowing = outer;
         e
     }
 
     fn query(&mut self) -> Result<Query, SqlError> {
         let outer = mem::take(&mut self.folds);
+        let windows = mem::take(&mut self.windows);
         let folding = mem::replace(&mut self.folding, true);
+        let windowing = mem::replace(&mut self.windowing, true);
         let q = self.deeper(Self::ordered);
         self.folds = outer;
+        self.windows = windows;
         self.folding = folding;
+        self.windowing = windowing;
         q
     }
 
@@ -679,30 +698,11 @@ impl Parser {
         let mut order = Vec::new();
         if self.word("order") {
             self.need("by")?;
-            order = self.list(|p| {
-                let by = p.expr(0)?;
-                let descending = p.word("desc");
-                if !descending {
-                    p.word("asc");
-                }
-                let mut nulls_first = !descending;
-                if p.word("nulls") {
-                    nulls_first = if p.word("first") {
-                        true
-                    } else {
-                        p.need("last")?;
-                        false
-                    };
-                }
-                Ok(Order {
-                    by,
-                    descending,
-                    nulls_first,
-                })
-            })?;
+            order = self.list(Self::order_item)?;
         }
         // The order can name results, by their place too.
-        let direct = steps.is_none() && !core.distinct && !core.done;
+        // With DISTINCT too: it keeps the first of equal rows, so their order.
+        let direct = steps.is_none() && !core.done;
         for o in &mut order {
             let e = &mut o.by;
             let Some(items) = &core.items else {
@@ -739,8 +739,8 @@ impl Parser {
         if grouped && star {
             return Err(self.error("columns instead of *"));
         }
-        if !self.folds.is_empty() {
-            return Err(self.error("no aggregates in this order"));
+        if !self.folds.is_empty() || !self.windows.is_empty() {
+            return Err(self.error("no aggregates or window functions in this order"));
         }
         if !order.is_empty() {
             steps.push(Step::Sort(order));
@@ -750,6 +750,29 @@ impl Parser {
             steps.push(Step::Limit(limit, skip));
         }
         Ok(Query(steps))
+    }
+
+    /// `expression [ASC | DESC] [NULLS {FIRST | LAST}]`.
+    fn order_item(&mut self) -> Result<Order, SqlError> {
+        let by = self.expr(0)?;
+        let descending = self.word("desc");
+        if !descending {
+            self.word("asc");
+        }
+        let mut nulls_first = !descending;
+        if self.word("nulls") {
+            nulls_first = if self.word("first") {
+                true
+            } else {
+                self.need("last")?;
+                false
+            };
+        }
+        Ok(Order {
+            by,
+            descending,
+            nulls_first,
+        })
     }
 
     /// `ALL`, or `DISTINCT` or nothing.
@@ -867,7 +890,7 @@ impl Parser {
             core.keys = self.list(Self::row_expr)?;
         }
         if self.word("having") {
-            core.having = Some(self.expr(0)?);
+            core.having = Some(self.plain_expr()?);
         }
         Ok(core)
     }
@@ -992,12 +1015,21 @@ impl Parser {
             let keys: Vec<Named> = core.keys.iter().enumerate().map(named).collect();
             let items = core.items.iter_mut().flatten().map(|(_, e)| e);
             let order = order.iter_mut().map(|o| &mut o.by);
-            for e in items.chain(order).chain(&mut core.having) {
+            let windows = self.windows.iter_mut().flat_map(|(_, w)| {
+                let call = w.call.args.iter_mut().chain(&mut w.call.filter);
+                let order = w.order.iter_mut().map(|o| &mut o.by);
+                call.chain(&mut w.partition).chain(order)
+            });
+            for e in items.chain(order).chain(&mut core.having).chain(windows) {
                 replace(e, &keys);
             }
             steps.push(Step::Group(keys, folds));
         }
         steps.extend(core.having.take().map(Step::Filter));
+        let windows = mem::take(&mut self.windows);
+        if !windows.is_empty() {
+            steps.push(Step::Window(windows));
+        }
         if !order.is_empty() {
             steps.push(Step::Sort(order));
         }
@@ -1299,31 +1331,168 @@ impl Parser {
         Ok(Expr::Call(Op::Case, args))
     }
 
+    /// An aggregate or a window function, after its opening parenthesis.
+    fn aggregate(&mut self, fold: Fold) -> Result<Expr, SqlError> {
+        let at = self.error("an aggregate here");
+        let mut a = Aggregate::plain(fold, Vec::new());
+        // Its arguments are about rows, unless it is over a window: we know
+        // that only at the end, so look for aggregates and check later.
+        let folds = self.folds.len();
+        let windowing = mem::replace(&mut self.windowing, false);
+        let args = self.aggregate_args(&mut a);
+        self.windowing = windowing;
+        args?;
+        if self.word("filter") {
+            self.expect("(")?;
+            self.need("where")?;
+            a.filter = Some(self.row_expr()?);
+            self.expect(")")?;
+        }
+        if self.word("over") {
+            if fold.window_only() && a.filter.is_some() {
+                return Err(self.error("FILTER only for aggregates"));
+            }
+            if !self.windowing {
+                return Err(self.error("no window functions here"));
+            }
+            if a.distinct || !a.order.is_empty() {
+                return Err(self.error("a window function without DISTINCT or ORDER BY"));
+            }
+            let windowing = mem::replace(&mut self.windowing, false);
+            let w = self.parens(|p| p.window(a));
+            self.windowing = windowing;
+            let name = format!("$w{}", self.windows.len());
+            self.windows.push((name.clone(), w?));
+            return Ok(Expr::Column(name));
+        }
+        if fold.window_only() {
+            return Err(self.error("over"));
+        }
+        if !self.folding || self.folds.len() != folds {
+            return Err(at);
+        }
+        let same = self.folds.iter().find(|(_, b)| *b == a);
+        let name = if let Some((name, _)) = same {
+            name.clone()
+        } else {
+            let name = format!("${}", self.folds.len());
+            self.folds.push((name.clone(), a));
+            name
+        };
+        Ok(Expr::Column(name))
+    }
+
+    /// `[DISTINCT | ALL] arguments [ORDER BY ...])`, or `*)`.
+    fn aggregate_args(&mut self, a: &mut Aggregate) -> Result<(), SqlError> {
+        if a.fold == Fold::Count && self.symbol("*") {
+            return self.expect(")");
+        }
+        if !self.symbol(")") {
+            a.distinct = self.word("distinct");
+            if !a.distinct {
+                self.word("all");
+            }
+            a.args = self.list(Self::plain_expr)?;
+            if self.word("order") {
+                self.need("by")?;
+                a.order = self.list(Self::order_item)?;
+            }
+            self.expect(")")?;
+        }
+        let (least, most) = a.fold.arity();
+        if a.args.len() < least
+            || a.args.len() > most
+            || (a.fold == Fold::Count && a.args.is_empty())
+        {
+            return Err(self.error("another number of arguments"));
+        }
+        Ok(())
+    }
+
+    /// `[PARTITION BY ...] [ORDER BY ...] [frame]`.
+    fn window(&mut self, call: Aggregate) -> Result<Window, SqlError> {
+        let mut w = Window {
+            call,
+            partition: Vec::new(),
+            order: Vec::new(),
+            frame: None,
+        };
+        if self.word("partition") {
+            self.need("by")?;
+            w.partition = self.list(Self::expr0)?;
+        }
+        if self.word("order") {
+            self.need("by")?;
+            w.order = self.list(Self::order_item)?;
+        }
+        let unit = if self.word("rows") {
+            Some(Unit::Rows)
+        } else if self.word("range") {
+            Some(Unit::Range)
+        } else if self.word("groups") {
+            Some(Unit::Groups)
+        } else {
+            None
+        };
+        if let Some(unit) = unit {
+            let at = self.error("a frame that starts before it ends");
+            let (start, end) = if self.word("between") {
+                let start = self.bound()?;
+                self.need("and")?;
+                (start, self.bound()?)
+            } else {
+                (self.bound()?, Bound::Current)
+            };
+            let f = Frame { unit, start, end };
+            if !f.valid() {
+                return Err(at);
+            }
+            let offset = |b: &Bound| matches!(b, Bound::Preceding(_) | Bound::Following(_));
+            if unit == Unit::Range && (offset(&f.start) || offset(&f.end)) && w.order.len() != 1 {
+                return Err(self.error("one ORDER BY expression for a RANGE offset"));
+            }
+            if unit == Unit::Groups && w.order.is_empty() {
+                return Err(self.error("ORDER BY for GROUPS"));
+            }
+            w.frame = Some(f);
+        }
+        Ok(w)
+    }
+
+    fn expr0(&mut self) -> Result<Expr, SqlError> {
+        self.expr(0)
+    }
+
+    fn bound(&mut self) -> Result<Bound, SqlError> {
+        if self.word("unbounded") {
+            if self.word("preceding") {
+                return Ok(Bound::UnboundedPreceding);
+            }
+            self.need("following")?;
+            return Ok(Bound::UnboundedFollowing);
+        }
+        if self.word("current") {
+            self.need("row")?;
+            return Ok(Bound::Current);
+        }
+        let folding = mem::replace(&mut self.folding, false);
+        let e = self.expr(0);
+        self.folding = folding;
+        let e = e?;
+        if self.word("preceding") {
+            return Ok(Bound::Preceding(e));
+        }
+        self.need("following")?;
+        Ok(Bound::Following(e))
+    }
+
     /// A function or an aggregate.
     fn call(&mut self) -> Result<Expr, SqlError> {
         let unknown = self.error("a known function");
         let name = self.name()?;
         self.expect("(")?;
-        let fold = Fold::ALL.iter().copied().find(|f| f.name() == name);
-        if let Some(fold) = fold {
-            if !self.folding {
-                return Err(self.error("no aggregates here"));
-            }
-            let of = if fold == Fold::Count && self.symbol("*") {
-                None
-            } else {
-                Some(self.row_expr()?)
-            };
-            self.expect(")")?;
-            let same = self.folds.iter().find(|(_, f, e)| *f == fold && *e == of);
-            let name = if let Some((name, ..)) = same {
-                name.clone()
-            } else {
-                let name = format!("${}", self.folds.len());
-                self.folds.push((name.clone(), fold, of));
-                name
-            };
-            return Ok(Expr::Column(name));
+        if let Some(fold) = fold_named(&name) {
+            return self.aggregate(fold);
         }
         let (op, args) = match name.as_str() {
             "lower" => (Op::Lower, 1..=1),
@@ -1344,6 +1513,37 @@ impl Parser {
         }
         Ok(Expr::Call(op, given))
     }
+}
+
+/// The fold that an aggregate or window function's name stands for.
+fn fold_named(name: &str) -> Option<Fold> {
+    Some(match name {
+        "count" => Fold::Count,
+        "sum" => Fold::Sum,
+        "min" => Fold::Min,
+        "max" => Fold::Max,
+        "avg" => Fold::Avg,
+        "bool_and" | "every" => Fold::BoolAnd,
+        "bool_or" => Fold::BoolOr,
+        "string_agg" => Fold::StringAgg,
+        "array_agg" => Fold::ArrayAgg,
+        "var_samp" | "variance" => Fold::VarSamp,
+        "var_pop" => Fold::VarPop,
+        "stddev_samp" | "stddev" => Fold::StddevSamp,
+        "stddev_pop" => Fold::StddevPop,
+        "row_number" => Fold::RowNumber,
+        "rank" => Fold::Rank,
+        "dense_rank" => Fold::DenseRank,
+        "percent_rank" => Fold::PercentRank,
+        "cume_dist" => Fold::CumeDist,
+        "ntile" => Fold::Ntile,
+        "lag" => Fold::Lag,
+        "lead" => Fold::Lead,
+        "first_value" => Fold::FirstValue,
+        "last_value" => Fold::LastValue,
+        "nth_value" => Fold::NthValue,
+        _ => return None,
+    })
 }
 
 /// What a `WITH` query stands for. A recursive one must be `base UNION

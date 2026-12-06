@@ -12,10 +12,12 @@ use core::cell::{OnceCell, RefCell};
 use core::mem;
 
 use kontor_ir::{
-    Action, Expr as Ir, Join, Op, Query, Statement, Step as IrStep, Table, Type, Value,
+    Action, Aggregate, Bound, Expr as Ir, Frame, Join, Op, Order, Query, Statement, Step as IrStep,
+    Table, Type, Unit, Value, Window,
 };
 
 use crate::eval::{Env, Expr, Sorted, Step, Sub, Work, eval, holds, parts, run, truth};
+use crate::fold::{Agg, Edge, Win};
 use crate::row::{fit, key, write};
 use crate::{Catalog, QueryError, Row, TableInfo};
 
@@ -747,28 +749,30 @@ impl Planner<'_> {
                 let keys = keys.iter().map(|(_, e)| self.expr(e, &scope));
                 let keys = keys.collect::<Result<_, _>>()?;
                 let mut of = Vec::new();
-                for (name, f, e) in folds {
+                for (name, a) in folds {
+                    if a.fold.window_only() {
+                        return Err(QueryError::Shape);
+                    }
                     out.columns.push(name.clone());
-                    let e = e.as_ref().map(|e| self.expr(e, &scope));
-                    of.push((*f, e.transpose()?));
+                    of.push(self.agg(a, &scope)?);
                 }
                 Step::Group(keys, of)
+            }
+            IrStep::Window(ws) => {
+                out.columns.clone_from(&before);
+                let mut wins = Vec::new();
+                for (name, w) in ws {
+                    out.columns.push(name.clone());
+                    wins.push(self.win(w, &scope, outer)?);
+                }
+                Step::Window(wins)
             }
             IrStep::Project(items) => {
                 out.columns = names(items);
                 let items = items.iter().map(|(_, e)| self.expr(e, &scope));
                 Step::Project(items.collect::<Result<_, _>>()?)
             }
-            IrStep::Sort(by) => {
-                let by = by.iter().map(|o| {
-                    Ok(Sorted {
-                        by: self.expr(&o.by, &scope)?,
-                        descending: o.descending,
-                        nulls_first: o.nulls_first,
-                    })
-                });
-                Step::Sort(by.collect::<Result<_, QueryError>>()?)
-            }
+            IrStep::Sort(by) => Step::Sort(self.sorted(by, &scope)?),
             IrStep::Distinct => Step::Distinct,
             IrStep::Limit(n, skip) => {
                 let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
@@ -788,6 +792,79 @@ impl Planner<'_> {
         }
         out.steps.push(step);
         Ok(())
+    }
+
+    fn sorted(&mut self, by: &[Order], scope: &Scope<'_>) -> Result<Vec<Sorted>, QueryError> {
+        by.iter()
+            .map(|o| {
+                Ok(Sorted {
+                    by: self.expr(&o.by, scope)?,
+                    descending: o.descending,
+                    nulls_first: o.nulls_first,
+                })
+            })
+            .collect()
+    }
+
+    fn agg(&mut self, a: &Aggregate, scope: &Scope<'_>) -> Result<Agg, QueryError> {
+        let (least, most) = a.fold.arity();
+        if a.args.len() < least || a.args.len() > most {
+            return Err(QueryError::Type);
+        }
+        Ok(Agg {
+            fold: a.fold,
+            args: self.exprs(&a.args, scope)?,
+            distinct: a.distinct,
+            filter: a.filter.as_ref().map(|f| self.expr(f, scope)).transpose()?,
+            order: self.sorted(&a.order, scope)?,
+        })
+    }
+
+    fn win(
+        &mut self,
+        w: &Window,
+        scope: &Scope<'_>,
+        outer: Option<&Scope<'_>>,
+    ) -> Result<Win, QueryError> {
+        if w.call.distinct || !w.call.order.is_empty() {
+            return Err(QueryError::Shape);
+        }
+        let frame = w.frame.clone().unwrap_or(Frame {
+            unit: Unit::Range,
+            start: Bound::UnboundedPreceding,
+            end: Bound::Current,
+        });
+        if !frame.valid() {
+            return Err(QueryError::Shape);
+        }
+        let offset = |b: &Bound| matches!(b, Bound::Preceding(_) | Bound::Following(_));
+        let offsets = offset(&frame.start) || offset(&frame.end);
+        if offsets && frame.unit == Unit::Range && w.order.len() != 1 {
+            return Err(QueryError::Shape);
+        }
+        if frame.unit == Unit::Groups && w.order.is_empty() {
+            return Err(QueryError::Shape);
+        }
+        // Offsets use no columns.
+        let none = Scope::new(&[], outer);
+        let mut edge = |b: &Bound| -> Result<Edge, QueryError> {
+            Ok(match b {
+                Bound::UnboundedPreceding => Edge::UnboundedPreceding,
+                Bound::Preceding(e) => Edge::Preceding(self.expr(e, &none)?),
+                Bound::Current => Edge::Current,
+                Bound::Following(e) => Edge::Following(self.expr(e, &none)?),
+                Bound::UnboundedFollowing => Edge::UnboundedFollowing,
+            })
+        };
+        let (start, end) = (edge(&frame.start)?, edge(&frame.end)?);
+        Ok(Win {
+            agg: self.agg(&w.call, scope)?,
+            partition: self.exprs(&w.partition, scope)?,
+            order: self.sorted(&w.order, scope)?,
+            unit: frame.unit,
+            start,
+            end,
+        })
     }
 
     /// A join of `out`, whose columns were `before`, with `other`.

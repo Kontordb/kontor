@@ -805,3 +805,81 @@ fn predicates_and_order() {
         QueryError::Format
     );
 }
+
+/// Answers checked against PostgreSQL 17.
+#[test]
+fn aggregates_and_windows() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE w",
+        "CREATE TABLE w.t (id INT PRIMARY KEY, d DATE, x DECIMAL(6, 2), g TEXT)",
+        "INSERT INTO w.t (id, d, x, g) VALUES (1, '2024-01-01', 1.50, 'a'), (2, '2024-01-03', 2.00, 'a'), \
+         (3, '2024-01-04', NULL, 'b'), (4, '2024-01-10', 3.25, 'b'), (5, NULL, 0.75, 'a'), (6, '2024-01-05', 2.00, 'b')",
+    ]);
+    assert_eq!(
+        db.show(
+            "SELECT id, count(*) OVER (ORDER BY d NULLS LAST RANGE BETWEEN INTERVAL '2 days' PRECEDING AND CURRENT ROW) \
+             FROM w.t ORDER BY id"
+        ),
+        ["1|1", "2|2", "3|2", "4|1", "5|1", "6|3"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT id, sum(x) OVER (ORDER BY x DESC NULLS FIRST RANGE BETWEEN 0.5 PRECEDING AND 0.25 FOLLOWING) \
+             FROM w.t ORDER BY id"
+        ),
+        ["1|5.50", "2|4.00", "3|NULL", "4|3.25", "5|0.75", "6|4.00"]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT id, ntile(4) OVER (ORDER BY id), \
+             nth_value(id, 3) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), \
+             lag(x, 1, 0) OVER (PARTITION BY g ORDER BY id) FROM w.t ORDER BY id"
+        ),
+        ["1|1|3|0", "2|1|3|1.50", "3|2|3|0", "4|2|3|NULL", "5|3|3|2.00", "6|4|3|3.25"]
+    );
+    // PostgreSQL gives the deviations of decimals as decimals.
+    assert_eq!(
+        db.show(
+            "SELECT g, avg(x), stddev(x), var_pop(x), string_agg(DISTINCT g, '-'), \
+             array_agg(x ORDER BY x DESC NULLS LAST), bool_or(x > 2), every(x > 1) \
+             FROM w.t GROUP BY g ORDER BY g"
+        ),
+        [
+            "a|1.4166666666666667|0.6291528696058958|0.2638888888888889|a|{2.00,1.50,0.75}|false|false",
+            "b|2.6250000000000000|0.8838834764831844|0.390625|b|{3.25,2.00,NULL}|true|true"
+        ]
+    );
+    assert_eq!(
+        db.show(
+            "SELECT id, percent_rank() OVER (ORDER BY x NULLS LAST), cume_dist() OVER (ORDER BY x NULLS LAST) \
+             FROM w.t ORDER BY id"
+        ),
+        [
+            "1|0.2|0.3333333333333333",
+            "2|0.4|0.6666666666666666",
+            "3|1|1",
+            "4|0.8|0.8333333333333334",
+            "5|0|0.16666666666666666",
+            "6|0.4|0.6666666666666666"
+        ]
+    );
+    assert_eq!(
+        db.show("SELECT sum(x) FILTER (WHERE id > 2), count(DISTINCT x), avg(id) FROM w.t"),
+        ["6.00|4|3.5000000000000000"]
+    );
+    // Window functions see the groups.
+    assert_eq!(
+        db.show(
+            "SELECT g, count(*), sum(count(*)) OVER (ORDER BY g) FROM w.t GROUP BY g ORDER BY g"
+        ),
+        ["a|3|3", "b|3|6"]
+    );
+    assert_eq!(
+        db.fails("SELECT ntile(0) OVER () FROM w.t"),
+        QueryError::Range
+    );
+    assert_eq!(
+        db.fails("SELECT sum(x) OVER (ORDER BY x ROWS -1 PRECEDING) FROM w.t"),
+        QueryError::Range
+    );
+}

@@ -166,6 +166,14 @@ days 04:05:06`, arrays as `{1,2,NULL}`.
   days'`, are equal in comparisons and groups, but are different keys.
 - Dates before the year 1 or after 9999, `infinity`, and `TIME WITH TIME
   ZONE` are not supported.
+- Floats have no negative zero: `-0.0` is `0`.
+- Variances and standard deviations are `DOUBLE PRECISION` even of decimals.
+- Null sorts first when ascending, as the least value.
+- Text sorts and compares by its bytes, as in PostgreSQL's `C` collation.
+
+The differential tests in `crates/kontor-query/tests/differential.rs` compare
+generated queries with PostgreSQL and SQLite on every push, within these
+differences.
 
 ## Operators
 
@@ -217,12 +225,74 @@ only when the condition is true, not when it is null.
 |---|---|
 | `count(*)` | Number of rows. |
 | `count(x)` | Number of rows where `x` is not null. |
-| `sum(x)` | Sum of the numbers or intervals that are not null. Null for no rows. |
+| `sum(x)` | Sum of the numbers or intervals that are not null. Null for no rows. A sum of integers that overflows becomes a decimal. |
+| `avg(x)` | Mean of the numbers or intervals. The mean of integers or decimals is a decimal, with PostgreSQL's scale. |
 | `min(x)`, `max(x)` | Least or greatest value that is not null, of any type. |
+| `bool_and(x)` (or `every`), `bool_or(x)` | Whether all, or any, of the truth values are true. |
+| `string_agg(text, separator)` | The texts, with the separator between them. |
+| `array_agg(x)` | The values, nulls too, as an array. |
+| `var_samp(x)` (or `variance`), `var_pop(x)` | Variance of a sample, or of a population, as `DOUBLE PRECISION`. |
+| `stddev_samp(x)` (or `stddev`), `stddev_pop(x)` | Standard deviation, the same way. |
+
+Every aggregate but `count(*)` ignores nulls, except `array_agg`, and gives
+null for no rows, except `count`. An aggregate takes these forms:
+
+```text
+aggregate([DISTINCT | ALL] argument, ... [ORDER BY expression [ASC | DESC] [NULLS {FIRST | LAST}], ...])
+  [FILTER (WHERE condition)]
+```
+
+`DISTINCT` counts each different combination of arguments once. `ORDER BY`
+sets the order in which rows are taken, which `string_agg` and `array_agg`
+show. `FILTER` takes only the rows for which the condition is true.
 
 Aggregates may appear in the select list, `HAVING` and `ORDER BY`. They may
 not appear in `WHERE`, `ON`, `GROUP BY`, `UPDATE ... SET`, `VALUES`, or inside
 another aggregate.
+
+**Window functions.** A function followed by `OVER (...)` is computed for
+each row from the rows of its partition, after `WHERE`, `GROUP BY` and
+`HAVING`, without merging rows:
+
+```text
+function(arguments) [FILTER (WHERE condition)] OVER (
+  [PARTITION BY expression, ...]
+  [ORDER BY expression [ASC | DESC] [NULLS {FIRST | LAST}], ...]
+  [{ROWS | RANGE | GROUPS} {start | BETWEEN start AND end}]
+)
+```
+
+| Function | Result |
+|---|---|
+| `row_number()` | The row's place in its partition, from 1. |
+| `rank()`, `dense_rank()` | The place of the first row equal to it in order; `dense_rank` has no gaps. |
+| `percent_rank()`, `cume_dist()` | (rank - 1) / (rows - 1); the share of rows before or equal to it. |
+| `ntile(n)` | Which of `n` buckets of nearly equal size the row is in, from 1. |
+| `lag(x [, n [, default]])`, `lead(...)` | `x` of the row `n` (1 by default) before or after, or `default` (null by default). |
+| `first_value(x)`, `last_value(x)`, `nth_value(x, n)` | `x` of the first, last or nth row of the frame. |
+| any aggregate | The aggregate over the frame. `DISTINCT` and `ORDER BY` inside it are not allowed here. |
+
+The frame of a row is the part of its partition that an aggregate and the
+`*_value` functions see. Its start and end are each `UNBOUNDED PRECEDING`,
+`n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED FOLLOWING`; without
+an end, it ends at `CURRENT ROW`. `ROWS` counts rows, `GROUPS` counts groups
+of rows that are equal in order, and `RANGE` is a distance in the value of
+the one `ORDER BY` expression, a number or, for dates and times, an
+interval. In `RANGE` and `GROUPS`, `CURRENT ROW` includes the rows equal to
+it. Without a frame, it runs from the partition's start to the last row
+equal to the current one, so without `ORDER BY` it is the whole partition.
+
+```sql
+SELECT id, amount,
+       sum(amount) OVER (PARTITION BY customer ORDER BY id) AS running,
+       rank() OVER (ORDER BY amount DESC) AS place,
+       avg(amount) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS recent
+FROM shop.orders;
+```
+
+Window functions may appear only in the select list and `ORDER BY`, and not
+inside an aggregate or another window function. Named windows (`WINDOW w AS
+(...)`) and `EXCLUDE` are not supported yet.
 
 ## SELECT
 
@@ -548,10 +618,9 @@ only `DROP`.
 
 Each of these is refused by the parser or the planner:
 
-- Window functions (`OVER`); `LATERAL`; `SEARCH` and `CYCLE` clauses of
-  recursive queries.
-- Aggregates other than `count`, `sum`, `min` and `max`, such as `avg`;
-  `count(DISTINCT x)`.
+- `LATERAL`; `SEARCH` and `CYCLE` clauses of recursive queries; named
+  windows and frame `EXCLUDE`; ordered-set aggregates such as
+  `percentile_cont`.
 - Functions other than those listed, such as `substring`, `trim`, `replace` and
   `now()`.
 - The `JSON` type.

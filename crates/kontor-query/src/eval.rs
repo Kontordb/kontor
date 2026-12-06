@@ -11,8 +11,9 @@ use core::cmp::Ordering;
 use core::mem;
 
 use kontor_ir::value::{self, DAY, Decimal, Float, Interval};
-use kontor_ir::{Fold, Op, Type, Value};
+use kontor_ir::{Op, Type, Value};
 
+use crate::fold::{self, Agg, Win};
 use crate::{QueryError, Row};
 
 /// An expression whose names are resolved.
@@ -92,7 +93,8 @@ pub(crate) enum Step {
         on: Expr,
     },
     Filter(Expr),
-    Group(Vec<Expr>, Vec<(Fold, Option<Expr>)>),
+    Group(Vec<Expr>, Vec<Agg>),
+    Window(Vec<Win>),
     Project(Vec<Expr>),
     Distinct,
     Sort(Vec<Sorted>),
@@ -159,13 +161,6 @@ pub(crate) const fn truth(v: &Value) -> Result<Option<bool>, QueryError> {
     }
 }
 
-fn number(v: &Value) -> Result<i64, QueryError> {
-    match v {
-        Value::Int(n) => Ok(*n),
-        _ => Err(QueryError::Type),
-    }
-}
-
 fn text(v: &Value) -> Result<&str, QueryError> {
     match v {
         Value::Text(s) => Ok(s),
@@ -174,7 +169,7 @@ fn text(v: &Value) -> Result<&str, QueryError> {
 }
 
 /// Compares two values, unless one is null.
-fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, QueryError> {
+pub(crate) fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, QueryError> {
     value::compare(a, b).map_err(QueryError::from)
 }
 
@@ -217,7 +212,7 @@ fn timestamp(v: Option<i64>) -> Result<i64, QueryError> {
 }
 
 /// Arithmetic on two values that are not null.
-fn arith(op: Op, a: &Value, b: &Value) -> Result<Value, QueryError> {
+pub(crate) fn arith(op: Op, a: &Value, b: &Value) -> Result<Value, QueryError> {
     use Value::{Date, Int, Interval as Iv, Time, Timestamp, TimestampTz};
     let range = QueryError::Range;
     let int = |n: Option<i64>| n.map(Value::Int).ok_or(range.clone());
@@ -586,29 +581,23 @@ fn like(s: &[char], p: &[Pat]) -> bool {
     }
 }
 
-/// A group's result so far.
-fn fold(f: Fold, so_far: &mut Value, v: Value) -> Result<(), QueryError> {
-    if v == Value::Null {
-        return Ok(());
-    }
-    *so_far = match (f, &*so_far) {
-        (Fold::Count, n) => Value::Int(number(n)?.checked_add(1).ok_or(QueryError::Range)?),
-        (Fold::Sum, Value::Null) => match v {
-            Value::Int(_) | Value::Decimal(_) | Value::Float(_) | Value::Interval(_) => v,
-            _ => return Err(QueryError::Type),
-        },
-        (Fold::Sum, n) => arith(Op::Add, n, &v)?,
-        (Fold::Min | Fold::Max, Value::Null) => v,
-        (Fold::Min | Fold::Max, old) => {
-            let less = compare(&v, old)?.is_some_and(Ordering::is_lt);
-            if less == (f == Fold::Min) {
-                v
-            } else {
-                return Ok(());
-            }
+/// How rows with these sort keys are ordered.
+pub(crate) fn order_rows(a: &[Value], b: &[Value], by: &[Sorted]) -> Ordering {
+    for ((x, y), o) in a.iter().zip(b).zip(by) {
+        let o = match (x, y) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) if o.nulls_first => Ordering::Less,
+            (Value::Null, _) => Ordering::Greater,
+            (_, Value::Null) if o.nulls_first => Ordering::Greater,
+            (_, Value::Null) => Ordering::Less,
+            _ if o.descending => value::total(x, y).reverse(),
+            _ => value::total(x, y),
+        };
+        if o.is_ne() {
+            return o;
         }
-    };
-    Ok(())
+    }
+    Ordering::Equal
 }
 
 /// Runs a query's steps.
@@ -625,6 +614,7 @@ pub(crate) fn run(
             .map(|e| eval(e, &env(row, outer, loaded)))
             .collect()
     };
+    let place = fold::Place { outer, loaded };
     let mut rows: Vec<Row> = Vec::new();
     for step in steps {
         match step {
@@ -706,33 +696,8 @@ pub(crate) fn run(
                 }
                 rows = out;
             }
-            Step::Group(keys, folds) => {
-                let start = || -> Row {
-                    let count = |f: &Fold| *f == Fold::Count;
-                    let first =
-                        |(f, _): &(Fold, _)| if count(f) { Value::Int(0) } else { Value::Null };
-                    folds.iter().map(first).collect()
-                };
-                let mut groups: BTreeMap<Key, Row> = BTreeMap::new();
-                if keys.is_empty() {
-                    groups.insert(Key(Row::new()), start());
-                }
-                for row in &rows {
-                    let group = groups.entry(Key(all(keys, row)?)).or_insert_with(start);
-                    for ((f, e), so_far) in folds.iter().zip(group) {
-                        let v = match e {
-                            Some(e) => eval(e, &env(row, outer, loaded))?,
-                            None => Value::Bool(true),
-                        };
-                        fold(*f, so_far, v)?;
-                    }
-                }
-                let joined = |(Key(mut k), f): (Key, Row)| {
-                    k.extend(f);
-                    k
-                };
-                rows = groups.into_iter().map(joined).collect();
-            }
+            Step::Group(keys, aggs) => rows = fold::group(&rows, keys, aggs, place)?,
+            Step::Window(wins) => fold::windows(&mut rows, wins, place)?,
             Step::Project(es) => {
                 for row in &mut rows {
                     *row = all(es, row)?;
@@ -752,24 +717,7 @@ pub(crate) fn run(
                     keyed.push((k, row));
                 }
                 // Stable, so equal rows keep their order.
-                keyed.sort_by(|(a, _), (b, _)| {
-                    let pairs = a.iter().zip(b).zip(by);
-                    for ((x, y), o) in pairs {
-                        let o = match (x, y) {
-                            (Value::Null, Value::Null) => Ordering::Equal,
-                            (Value::Null, _) if o.nulls_first => Ordering::Less,
-                            (Value::Null, _) => Ordering::Greater,
-                            (_, Value::Null) if o.nulls_first => Ordering::Greater,
-                            (_, Value::Null) => Ordering::Less,
-                            _ if o.descending => value::total(x, y).reverse(),
-                            _ => value::total(x, y),
-                        };
-                        if o.is_ne() {
-                            return o;
-                        }
-                    }
-                    Ordering::Equal
-                });
+                keyed.sort_by(|(a, _), (b, _)| order_rows(a, b, by));
                 rows = keyed.into_iter().map(|(_, r)| r).collect();
             }
             Step::Limit(n, skip) => {

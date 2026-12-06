@@ -51,7 +51,9 @@ step  = [h<"scan">, table, name]
       / [h<"join-using">, join, query, [+ name]]
       / [h<"join-natural">, join, query]
       / [h<"filter">, expr]
-      / [h<"group">, [* named], * [name, fold, ? expr]]
+      / [h<"group">, [* named], * [name, aggregate]]
+      / [h<"window">, * [name, [aggregate], [h<"partition">, * expr],
+                       [h<"sort">, * order], ? frame]]
       / [h<"project">, * named]
       / [h<"distinct">]
       / [h<"sort">, * order]
@@ -68,7 +70,19 @@ every = h<"all"> / h<"distinct">
 ; it does.
 order = [expr, h<"asc">] / [expr, h<"desc">]
       / [expr, h<"asc">, h<"nulls-last">] / [expr, h<"desc">, h<"nulls-first">]
-fold  = h<"count"> / h<"sum"> / h<"min"> / h<"max">
+; A fold, then its arguments. Only the window folds take none but count.
+aggregate = (fold / [fold, ? h<"distinct">, ? [h<"filter">, expr],
+                     ? [h<"sort">, + order]], * expr)
+fold  = h<"count"> / h<"sum"> / h<"min"> / h<"max"> / h<"avg"> / h<"bool-and">
+      / h<"bool-or"> / h<"string-agg"> / h<"array-agg"> / h<"var-samp">
+      / h<"var-pop"> / h<"stddev-samp"> / h<"stddev-pop">
+      ; Only in windows:
+      / h<"row-number"> / h<"rank"> / h<"dense-rank"> / h<"percent-rank">
+      / h<"cume-dist"> / h<"ntile"> / h<"lag"> / h<"lead"> / h<"first-value">
+      / h<"last-value"> / h<"nth-value">
+frame = [h<"rows"> / h<"range"> / h<"groups">, bound, bound]
+bound = h<"unbounded-preceding"> / [h<"preceding">, expr] / h<"current-row">
+      / [h<"following">, expr] / h<"unbounded-following">
 named = [name, expr]
 
 expr = value

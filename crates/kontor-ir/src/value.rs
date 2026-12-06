@@ -485,6 +485,32 @@ pub fn trunc(x: f64) -> f64 {
     }
 }
 
+/// The square root, to within a unit in the last place.
+pub fn sqrt(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 || x.is_infinite() {
+        return x;
+    }
+    // Start near it, by halving the exponent, then use Newton's method.
+    let half = (x.to_bits() >> 1).saturating_add(0x1ff8_0000_0000_0000);
+    let mut y = f64::from_bits(half);
+    for _ in 0..2000 {
+        let next = 0.5 * (y + x / y);
+        if next == y {
+            break;
+        }
+        y = next;
+    }
+    // Of it and its neighbours, the one whose square is nearest.
+    let bits = y.to_bits();
+    let near = [bits.saturating_sub(1), bits, bits.saturating_add(1)].map(f64::from_bits);
+    let off = |c: f64| (c * c - x).abs();
+    near.into_iter()
+        .fold(y, |best, c| if off(c) < off(best) { c } else { best })
+}
+
 /// The nearest whole number, halves to even.
 pub fn round_even(x: f64) -> f64 {
     let t = trunc(x);

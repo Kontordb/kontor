@@ -114,3 +114,32 @@ jobs:
         with:
           name: sim-traces
           path: ${{ runner.temp }}/traces/*/SimTrace.tla
+
+  differential:
+    name: Differential tests, a new seed each night
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: The sqlite3 program
+        run: command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
+      - name: A database that sorts text by bytes, as Kontor does
+        run: psql -h localhost -U postgres -c "CREATE DATABASE kdiff TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C'"
+      - name: Compare generated queries
+        run: cargo test -p kontor-query --test differential --locked -- --nocapture
+        env:
+          KONTOR_DIFF_PG: host=localhost user=postgres dbname=kdiff
+          KONTOR_DIFF_SQLITE: "1"
+          KONTOR_DIFF_SEED: ${{ github.run_number }}
+          KONTOR_DIFF_QUERIES: "20000"

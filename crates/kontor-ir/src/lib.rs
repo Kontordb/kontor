@@ -17,6 +17,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString as _};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -235,7 +236,8 @@ named! {
 }
 
 named! {
-    /// What a group of rows has in common.
+    /// What a group of rows has in common, or what a window of rows gives
+    /// each of them.
     Fold {
         /// Rows, or values that are not null.
         Count = "count",
@@ -245,6 +247,382 @@ named! {
         Min = "min",
         /// The greatest.
         Max = "max",
+        /// The mean.
+        Avg = "avg",
+        /// Whether all are true.
+        BoolAnd = "bool-and",
+        /// Whether any is true.
+        BoolOr = "bool-or",
+        /// The texts, with the second argument between them.
+        StringAgg = "string-agg",
+        /// The values, nulls too, as an array.
+        ArrayAgg = "array-agg",
+        /// The variance of a sample.
+        VarSamp = "var-samp",
+        /// The variance of a population.
+        VarPop = "var-pop",
+        /// The standard deviation of a sample.
+        StddevSamp = "stddev-samp",
+        /// The standard deviation of a population.
+        StddevPop = "stddev-pop",
+        /// The row's place in its partition, from 1.
+        RowNumber = "row-number",
+        /// The place of the first row equal to it in order, with gaps.
+        Rank = "rank",
+        /// The same, without gaps.
+        DenseRank = "dense-rank",
+        /// (rank - 1) / (rows - 1), or 0 for one row.
+        PercentRank = "percent-rank",
+        /// The share of rows before it or equal to it in order.
+        CumeDist = "cume-dist",
+        /// Which of n buckets of nearly equal size the row is in, from 1.
+        Ntile = "ntile",
+        /// A value of the row so many before, or a default.
+        Lag = "lag",
+        /// A value of the row so many after, or a default.
+        Lead = "lead",
+        /// The value for the first row of the frame.
+        FirstValue = "first-value",
+        /// The value for the last row of the frame.
+        LastValue = "last-value",
+        /// The value for the nth row of the frame, from 1.
+        NthValue = "nth-value",
+    }
+}
+
+impl Fold {
+    /// Whether it works only over a window, not in a group.
+    pub const fn window_only(self) -> bool {
+        matches!(
+            self,
+            Self::RowNumber
+                | Self::Rank
+                | Self::DenseRank
+                | Self::PercentRank
+                | Self::CumeDist
+                | Self::Ntile
+                | Self::Lag
+                | Self::Lead
+                | Self::FirstValue
+                | Self::LastValue
+                | Self::NthValue
+        )
+    }
+
+    /// How many arguments it takes, least and most. `count` takes none for
+    /// `count(*)`.
+    pub const fn arity(self) -> (usize, usize) {
+        match self {
+            Self::Count => (0, 1),
+            Self::StringAgg | Self::NthValue => (2, 2),
+            Self::RowNumber | Self::Rank | Self::DenseRank | Self::PercentRank | Self::CumeDist => {
+                (0, 0)
+            }
+            Self::Lag | Self::Lead => (1, 3),
+            _ => (1, 1),
+        }
+    }
+}
+
+/// An aggregate over a group's rows, or a window's.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Aggregate {
+    /// What it computes.
+    pub fold: Fold,
+    /// Its arguments, evaluated for each row.
+    pub args: Vec<Expr>,
+    /// Whether each different combination of arguments counts once.
+    pub distinct: bool,
+    /// Only rows for which this is true count.
+    pub filter: Option<Expr>,
+    /// The order in which rows are taken, which `string_agg` and
+    /// `array_agg` show.
+    pub order: Vec<Order>,
+}
+
+impl Aggregate {
+    /// One of `fold` over `args`, of every row.
+    pub const fn plain(fold: Fold, args: Vec<Expr>) -> Self {
+        Self {
+            fold,
+            args,
+            distinct: false,
+            filter: None,
+            order: Vec::new(),
+        }
+    }
+
+    /// Its form after its name: the fold, or a list of the fold and what
+    /// changes it, and then the arguments.
+    fn nodes(&self) -> Vec<Node> {
+        let head = if self.distinct || self.filter.is_some() || !self.order.is_empty() {
+            let mut h = vec![Node::name(self.fold.name())];
+            if self.distinct {
+                h.push(Node::name("distinct"));
+            }
+            if let Some(f) = &self.filter {
+                h.push(call("filter", [f.node()]));
+            }
+            if !self.order.is_empty() {
+                h.push(call("sort", self.order.iter().map(Order::node)));
+            }
+            list(h)
+        } else {
+            Node::name(self.fold.name())
+        };
+        core::iter::once(head).chain(nodes(&self.args)).collect()
+    }
+
+    fn read(head: &Node, args: &[Node]) -> Result<Self, IrError> {
+        let mut a = Self::plain(Fold::Count, all(args)?);
+        match head {
+            Node::Name(_) => a.fold = one_of(head, Fold::named)?,
+            Node::List(h) => {
+                let (fold, rest) = h.split_first().ok_or(IrError::Shape)?;
+                a.fold = one_of(fold, Fold::named)?;
+                let mut rest = rest;
+                if let [Node::Name(d), more @ ..] = rest
+                    && d == "distinct"
+                {
+                    a.distinct = true;
+                    rest = more;
+                }
+                if let [f, more @ ..] = rest
+                    && let Ok(("filter", [e])) = self::head(f)
+                {
+                    a.filter = Some(Expr::read(e)?);
+                    rest = more;
+                }
+                if let [o, more @ ..] = rest
+                    && let Ok(("sort", by)) = self::head(o)
+                {
+                    a.order = by.iter().map(Order::read).collect::<Result<_, _>>()?;
+                    if a.order.is_empty() {
+                        return Err(IrError::Shape);
+                    }
+                    rest = more;
+                }
+                // One form for each: the plain one when nothing changes it.
+                if !rest.is_empty() || (!a.distinct && a.filter.is_none() && a.order.is_empty()) {
+                    return Err(IrError::Shape);
+                }
+            }
+            _ => return Err(IrError::Shape),
+        }
+        let (least, most) = a.fold.arity();
+        if a.args.len() < least || a.args.len() > most {
+            return Err(IrError::Shape);
+        }
+        Ok(a)
+    }
+}
+
+/// A window function: an aggregate, or one of the window-only folds, over
+/// rows of the same partition near each row.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Window {
+    /// What it computes. Only `filter` may change it.
+    pub call: Aggregate,
+    /// Rows with equal values of these are in the same partition.
+    pub partition: Vec<Expr>,
+    /// The order of rows in a partition.
+    pub order: Vec<Order>,
+    /// Which rows an aggregate covers. By default the rows from the first to
+    /// the last equal to the row in order.
+    pub frame: Option<Frame>,
+}
+
+named! {
+    /// What a frame's offsets count.
+    Unit {
+        /// Rows.
+        Rows = "rows",
+        /// Distance in the value of the one ordering expression.
+        Range = "range",
+        /// Groups of rows equal in order.
+        Groups = "groups",
+    }
+}
+
+/// The rows of a partition that a window aggregate covers for a row.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Frame {
+    /// What its offsets count.
+    pub unit: Unit,
+    /// Where it starts.
+    pub start: Bound,
+    /// Where it ends.
+    pub end: Bound,
+}
+
+/// One end of a frame.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Bound {
+    /// The partition's first row.
+    UnboundedPreceding,
+    /// So far before.
+    Preceding(Expr),
+    /// The row, and in `RANGE` and `GROUPS` the rows equal to it in order.
+    Current,
+    /// So far after.
+    Following(Expr),
+    /// The partition's last row.
+    UnboundedFollowing,
+}
+
+impl Bound {
+    fn node(&self) -> Node {
+        match self {
+            Self::UnboundedPreceding => Node::name("unbounded-preceding"),
+            Self::Preceding(e) => call("preceding", [e.node()]),
+            Self::Current => Node::name("current-row"),
+            Self::Following(e) => call("following", [e.node()]),
+            Self::UnboundedFollowing => Node::name("unbounded-following"),
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        Ok(match n {
+            Node::Name(s) if s == "unbounded-preceding" => Self::UnboundedPreceding,
+            Node::Name(s) if s == "current-row" => Self::Current,
+            Node::Name(s) if s == "unbounded-following" => Self::UnboundedFollowing,
+            n => match head(n)? {
+                ("preceding", [e]) => Self::Preceding(Expr::read(e)?),
+                ("following", [e]) => Self::Following(Expr::read(e)?),
+                _ => return Err(IrError::Shape),
+            },
+        })
+    }
+
+    /// Its place, for checking that a frame does not end before it starts.
+    const fn rank(&self) -> u8 {
+        match self {
+            Self::UnboundedPreceding => 0,
+            Self::Preceding(_) => 1,
+            Self::Current => 2,
+            Self::Following(_) => 3,
+            Self::UnboundedFollowing => 4,
+        }
+    }
+}
+
+impl Frame {
+    /// Whether it can be a frame: it does not start at the end or end at the
+    /// start, nor start later than it ends.
+    pub const fn valid(&self) -> bool {
+        !matches!(self.start, Bound::UnboundedFollowing)
+            && !matches!(self.end, Bound::UnboundedPreceding)
+            && self.start.rank() <= self.end.rank()
+    }
+}
+
+impl Window {
+    fn node(&self, name: &String) -> Node {
+        let mut l = vec![name.node(), list(self.call.nodes())];
+        l.push(call("partition", nodes(&self.partition)));
+        l.push(call("sort", self.order.iter().map(Order::node)));
+        if let Some(f) = &self.frame {
+            l.push(call(f.unit.name(), [f.start.node(), f.end.node()]));
+        }
+        list(l)
+    }
+
+    fn read(n: &Node) -> Result<(String, Self), IrError> {
+        let (name, c, partition, order, frame) = match items(n)? {
+            [name, c, p, o] => (name, c, p, o, None),
+            [name, c, p, o, f] => (name, c, p, o, Some(f)),
+            _ => return Err(IrError::Shape),
+        };
+        let (head, args) = items(c)?.split_first().ok_or(IrError::Shape)?;
+        let call = Aggregate::read(head, args)?;
+        let partition = match self::head(partition)? {
+            ("partition", p) => all(p)?,
+            _ => return Err(IrError::Shape),
+        };
+        let order = match self::head(order)? {
+            ("sort", o) => o.iter().map(Order::read).collect::<Result<_, _>>()?,
+            _ => return Err(IrError::Shape),
+        };
+        let frame = match frame {
+            None => None,
+            Some(f) => match items(f)? {
+                [unit, start, end] => {
+                    let f = Frame {
+                        unit: one_of(unit, Unit::named)?,
+                        start: Bound::read(start)?,
+                        end: Bound::read(end)?,
+                    };
+                    if !f.valid() {
+                        return Err(IrError::Shape);
+                    }
+                    Some(f)
+                }
+                _ => return Err(IrError::Shape),
+            },
+        };
+        if call.distinct || !call.order.is_empty() {
+            return Err(IrError::Shape);
+        }
+        let w = Self {
+            call,
+            partition,
+            order,
+            frame,
+        };
+        Ok((String::read(name)?, w))
+    }
+}
+
+impl Order {
+    fn node(&self) -> Node {
+        let order = if self.descending { "desc" } else { "asc" };
+        let nulls = match (self.descending, self.nulls_first) {
+            (false, false) => Some("nulls-last"),
+            (true, true) => Some("nulls-first"),
+            _ => None,
+        };
+        list(
+            [self.by.node(), Node::name(order)]
+                .into_iter()
+                .chain(nulls.map(Node::name)),
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let order = |n: &Node| {
+            one_of(n, |s| match s {
+                "asc" => Some(false),
+                "desc" => Some(true),
+                _ => None,
+            })
+        };
+        let nulls = |n: &Node| {
+            one_of(n, |s| match s {
+                "nulls-first" => Some(true),
+                "nulls-last" => Some(false),
+                _ => None,
+            })
+        };
+        let (e, descending, nulls_first) = match items(n)? {
+            [e, o] => {
+                let d = order(o)?;
+                (e, d, !d)
+            }
+            [e, o, n] => {
+                let (d, first) = (order(o)?, nulls(n)?);
+                // Only the form that is not the default.
+                if first == !d {
+                    return Err(IrError::Shape);
+                }
+                (e, d, first)
+            }
+            _ => return Err(IrError::Shape),
+        };
+        Ok(Self {
+            by: Expr::read(e)?,
+            descending,
+            nulls_first,
+        })
     }
 }
 
@@ -352,9 +730,11 @@ pub enum Step {
     Join(Join, Box<Query>, Expr),
     /// Rows for which this is true.
     Filter(Expr),
-    /// One row for each group with equal keys: the keys, then the folds. A
-    /// fold of nothing counts rows. Without keys there is always one group.
-    Group(Vec<Named>, Vec<(String, Fold, Option<Expr>)>),
+    /// One row for each group with equal keys: the keys, then the
+    /// aggregates. Without keys there is always one group.
+    Group(Vec<Named>, Vec<(String, Aggregate)>),
+    /// Each row, followed by the results of window functions for it.
+    Window(Vec<(String, Window)>),
     /// One row of these values for each row.
     Project(Vec<Named>),
     /// Every different row once.
@@ -794,30 +1174,15 @@ impl Ir for Step {
             Self::Join(kind, q, on) => call("join", [Node::name(kind.name()), q.node(), on.node()]),
             Self::Filter(e) => call("filter", [e.node()]),
             Self::Group(keys, folds) => {
-                let folds = folds.iter().map(|(name, f, e)| {
-                    let of = e.iter().map(Ir::node);
-                    list([name.node(), Node::name(f.name())].into_iter().chain(of))
-                });
+                let folds = folds
+                    .iter()
+                    .map(|(name, a)| list(core::iter::once(name.node()).chain(a.nodes())));
                 call("group", core::iter::once(list(nodes(keys))).chain(folds))
             }
+            Self::Window(w) => call("window", w.iter().map(|(name, w)| w.node(name))),
             Self::Project(items) => call("project", nodes(items)),
             Self::Distinct => call("distinct", []),
-            Self::Sort(by) => {
-                let by = by.iter().map(|o| {
-                    let order = if o.descending { "desc" } else { "asc" };
-                    let nulls = match (o.descending, o.nulls_first) {
-                        (false, false) => Some("nulls-last"),
-                        (true, true) => Some("nulls-first"),
-                        _ => None,
-                    };
-                    list(
-                        [o.by.node(), Node::name(order)]
-                            .into_iter()
-                            .chain(nulls.map(Node::name)),
-                    )
-                });
-                call("sort", by)
-            }
+            Self::Sort(by) => call("sort", by.iter().map(Order::node)),
             Self::Limit(n, skip) => call("limit", [n.map_or(Node::Null, int), int(*skip)]),
             Self::Union(q) => call("union", [q.node()]),
             Self::JoinUsing(kind, q, columns) => call(
@@ -862,57 +1227,21 @@ impl Ir for Step {
             ("filter", [e]) => Self::Filter(Expr::read(e)?),
             ("group", [keys, folds @ ..]) => {
                 let folds = folds.iter().map(|f| match items(f)? {
-                    [name, f] => Ok((String::read(name)?, one_of(f, Fold::named)?, None)),
-                    [name, f, e] => Ok((
-                        String::read(name)?,
-                        one_of(f, Fold::named)?,
-                        Some(Expr::read(e)?),
-                    )),
+                    [name, head, args @ ..] => {
+                        let a = Aggregate::read(head, args)?;
+                        if a.fold.window_only() {
+                            return Err(IrError::Shape);
+                        }
+                        Ok((String::read(name)?, a))
+                    }
                     _ => Err(IrError::Shape),
                 });
                 Self::Group(all(items(keys)?)?, folds.collect::<Result<_, _>>()?)
             }
+            ("window", w) => Self::Window(w.iter().map(Window::read).collect::<Result<_, _>>()?),
             ("project", list) => Self::Project(all(list)?),
             ("distinct", []) => Self::Distinct,
-            ("sort", by) => {
-                let order = |n: &Node| {
-                    one_of(n, |s| match s {
-                        "asc" => Some(false),
-                        "desc" => Some(true),
-                        _ => None,
-                    })
-                };
-                let nulls = |n: &Node| {
-                    one_of(n, |s| match s {
-                        "nulls-first" => Some(true),
-                        "nulls-last" => Some(false),
-                        _ => None,
-                    })
-                };
-                let by = by.iter().map(|b| {
-                    let (e, descending, nulls_first) = match items(b)? {
-                        [e, o] => {
-                            let d = order(o)?;
-                            (e, d, !d)
-                        }
-                        [e, o, n] => {
-                            let (d, first) = (order(o)?, nulls(n)?);
-                            // Only the form that is not the default.
-                            if first == !d {
-                                return Err(IrError::Shape);
-                            }
-                            (e, d, first)
-                        }
-                        _ => return Err(IrError::Shape),
-                    };
-                    Ok(Order {
-                        by: Expr::read(e)?,
-                        descending,
-                        nulls_first,
-                    })
-                });
-                Self::Sort(by.collect::<Result<_, _>>()?)
-            }
+            ("sort", by) => Self::Sort(by.iter().map(Order::read).collect::<Result<_, _>>()?),
             ("limit", [Node::Null, skip]) => Self::Limit(None, int(skip)?),
             ("limit", [n, skip]) => Self::Limit(Some(int(n)?), int(skip)?),
             ("union", [q]) => Self::Union(query(q)?),

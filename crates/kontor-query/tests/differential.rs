@@ -1,0 +1,1013 @@
+//! Differential tests: generated queries over generated rows, run by Kontor
+//! and by PostgreSQL or SQLite, whose answers must agree wherever both
+//! engines define them (spec doc 17, W2 and P-58).
+//!
+//! The other engines run as programs, never linked in. Set
+//! `KONTOR_DIFF_PG` to a `psql` connection string for a database created with
+//! `LC_COLLATE 'C' LC_CTYPE 'C'`, and `KONTOR_DIFF_SQLITE=1` to use the
+//! `sqlite3` program. Without them the tests only check that Kontor runs the
+//! generated statements. `KONTOR_DIFF_SEED` picks the first seed and
+//! `KONTOR_DIFF_QUERIES` how many queries to run (default 400).
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    reason = "test-only crate: a panic is a test failure (D-76)"
+)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::print_stderr,
+    reason = "the other engines run as programs, configured from the environment, and the report is for people"
+)]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use core::fmt::Write as _;
+use std::process::Command;
+
+use kontor_ir::{Statement, Value};
+use kontor_query::{Catalog, Place, Plan, QueryError, Row, read_row, write_row};
+use kontor_types::{DomainId, PartitionId};
+
+/// Rows in memory, as in `run.rs`.
+#[derive(Default)]
+struct Db {
+    catalog: Catalog,
+    rows: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Db {
+    fn run(&mut self, sql: &str) -> Result<Vec<Row>, String> {
+        let s = kontor_sql::parse(sql).map_err(|e| format!("parse: {e:?}"))?;
+        self.statement(&s).map_err(|e| format!("{e:?}"))
+    }
+
+    fn statement(&mut self, s: &Statement) -> Result<Vec<Row>, QueryError> {
+        if matches!(s, Statement::CreateKeyspace(_) | Statement::CreateTable(_)) {
+            let place = Place {
+                domain: DomainId::from_bytes([0; 16]),
+                partition: PartitionId::from_bytes([0; 16]),
+            };
+            return self.catalog.apply(s, Some(place)).map(|()| Vec::new());
+        }
+        let plan = Plan::new(&self.catalog, s, &[], b"me")?;
+        let mut loaded = Vec::new();
+        for s in &plan.scans {
+            let t = self.catalog.table(&s.table)?;
+            let hi = s.hi.clone().unwrap_or_else(|| [&s.lo[..], &[0]].concat());
+            // Bounds that contradict each other leave nothing.
+            let hi = hi.max(s.lo.clone());
+            let rows = self.rows.range(s.lo.clone()..hi);
+            let rows: Result<Vec<Row>, _> = rows.map(|(k, v)| read_row(t, k, v)).collect();
+            loaded.push(rows?);
+        }
+        let Some(table) = plan.table() else {
+            return plan.rows(&loaded);
+        };
+        let t = self.catalog.table(table)?;
+        for c in plan.changes(&loaded)? {
+            if let Some(old) = &c.old {
+                self.rows.remove(&write_row(t, old).0);
+            }
+            if let Some(new) = &c.new {
+                let (k, v) = write_row(t, new);
+                self.rows.insert(k, v);
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// A small, fast generator of numbers (SplitMix64).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % u64::try_from(n.max(1)).unwrap()).unwrap()
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        items.get(self.below(items.len())).unwrap()
+    }
+
+    fn int(&mut self, lo: i64, hi: i64) -> i64 {
+        let span = u64::try_from(hi - lo + 1).unwrap();
+        lo + i64::try_from(self.next() % span).unwrap()
+    }
+}
+
+/// Which engines a query may be compared with.
+#[derive(Clone, Copy)]
+struct Fit {
+    sqlite: bool,
+}
+
+/// The tables. Every engine gets the same statements.
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE s.t1 (id INT PRIMARY KEY, a INT, b INT, c TEXT, d DECIMAL(8, 2), f DOUBLE PRECISION, g BOOLEAN, dt DATE)",
+    "CREATE TABLE s.t2 (id INT PRIMARY KEY, a INT, c TEXT, d DECIMAL(8, 2))",
+    "CREATE TABLE s.t3 (k INT PRIMARY KEY, a INT, c TEXT)",
+];
+
+const TEXTS: &[&str] = &["a", "b", "ab", "B", "abc", "", "x y", "a%b", "_z", "Abc"];
+const DECIMALS: &[&str] = &[
+    "-3.50", "0.00", "1.25", "2.50", "10.00", "0.01", "-0.75", "99.99",
+];
+const FLOATS: &[&str] = &["0.5", "-1.25", "3", "1000", "0", "0.1", "-7.5", "2.25"];
+
+fn or_null(rng: &mut Rng, v: String) -> String {
+    if rng.chance(15) { "NULL".into() } else { v }
+}
+
+/// A value, or sometimes null.
+macro_rules! maybe {
+    ($rng:ident, $v:expr) => {{
+        let v = $v;
+        or_null($rng, v)
+    }};
+}
+
+fn data(rng: &mut Rng) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rows = Vec::new();
+    for id in 1..=30 {
+        let a = maybe!(rng, rng.int(-4, 4).to_string());
+        let b = maybe!(rng, rng.int(-3, 6).to_string());
+        let c = maybe!(rng, format!("'{}'", rng.pick(TEXTS)));
+        let d = maybe!(rng, (*rng.pick(DECIMALS)).to_owned());
+        let f = maybe!(rng, (*rng.pick(FLOATS)).to_owned());
+        let g = maybe!(rng, (*rng.pick(&["TRUE", "FALSE"])).to_owned());
+        let dt = maybe!(rng, format!("DATE '2024-01-{:02}'", rng.int(1, 28)));
+        rows.push(format!("({id}, {a}, {b}, {c}, {d}, {f}, {g}, {dt})"));
+    }
+    out.push(format!(
+        "INSERT INTO s.t1 (id, a, b, c, d, f, g, dt) VALUES {}",
+        rows.join(", ")
+    ));
+    let mut rows = Vec::new();
+    for id in 1..=20 {
+        let a = maybe!(rng, rng.int(-4, 4).to_string());
+        let c = maybe!(rng, format!("'{}'", rng.pick(TEXTS)));
+        let d = maybe!(rng, (*rng.pick(DECIMALS)).to_owned());
+        rows.push(format!("({}, {a}, {c}, {d})", id * 2 - 5));
+    }
+    out.push(format!(
+        "INSERT INTO s.t2 (id, a, c, d) VALUES {}",
+        rows.join(", ")
+    ));
+    let mut rows = Vec::new();
+    for k in 1..=12 {
+        let a = maybe!(rng, rng.int(1, 12).to_string());
+        let c = maybe!(rng, format!("'{}'", rng.pick(TEXTS)));
+        rows.push(format!("({k}, {a}, {c})"));
+    }
+    out.push(format!(
+        "INSERT INTO s.t3 (k, a, c) VALUES {}",
+        rows.join(", ")
+    ));
+    out
+}
+
+/// A source of rows for a generated query: its alias and its columns by
+/// type.
+struct Source {
+    alias: &'static str,
+    ints: Vec<&'static str>,
+    texts: Vec<&'static str>,
+    decimals: Vec<&'static str>,
+    floats: Vec<&'static str>,
+    bools: Vec<&'static str>,
+}
+
+fn t1(alias: &'static str) -> Source {
+    Source {
+        alias,
+        ints: vec!["id", "a", "b"],
+        texts: vec!["c"],
+        decimals: vec!["d"],
+        floats: vec!["f"],
+        bools: vec!["g"],
+    }
+}
+
+fn t2(alias: &'static str) -> Source {
+    Source {
+        alias,
+        ints: vec!["id", "a"],
+        texts: vec!["c"],
+        decimals: vec!["d"],
+        floats: Vec::new(),
+        bools: Vec::new(),
+    }
+}
+
+/// Generates queries for both engines.
+struct Gen<'a> {
+    rng: &'a mut Rng,
+    scope: Vec<Source>,
+    fit: Fit,
+}
+
+impl Gen<'_> {
+    fn col(&mut self, of: fn(&Source) -> &Vec<&'static str>) -> Option<String> {
+        let mut all = Vec::new();
+        for s in &self.scope {
+            for c in of(s) {
+                all.push(format!("{}.{c}", s.alias));
+            }
+        }
+        (!all.is_empty()).then(|| self.rng.pick(&all).clone())
+    }
+
+    fn int(&mut self, depth: u32) -> String {
+        let leaf = depth == 0 || self.rng.chance(40);
+        if leaf {
+            return match self.col(|s| &s.ints) {
+                Some(c) if self.rng.chance(75) => c,
+                _ => self.rng.int(-3, 5).to_string(),
+            };
+        }
+        let d = depth - 1;
+        match self.rng.below(9) {
+            0 | 1 => {
+                let op = *self.rng.pick(&["+", "-", "*"]);
+                format!("({} {op} {})", self.int(d), self.int(d))
+            }
+            2 => format!("({} / {})", self.int(d), self.rng.pick(&["2", "3", "-2"])),
+            3 => format!("({} % {})", self.int(d), self.rng.pick(&["2", "3", "-4"])),
+            4 => format!("abs({})", self.int(d)),
+            5 => format!("coalesce({}, {})", self.int(d), self.int(d)),
+            6 => format!(
+                "CASE WHEN {} THEN {} ELSE {} END",
+                self.boolean(d),
+                self.int(d),
+                self.int(d)
+            ),
+            7 => format!("length({})", self.text(d)),
+            _ => format!("(- {})", self.int(d)),
+        }
+    }
+
+    fn text(&mut self, depth: u32) -> String {
+        let leaf = depth == 0 || self.rng.chance(50);
+        if leaf {
+            return match self.col(|s| &s.texts) {
+                Some(c) if self.rng.chance(75) => c,
+                _ => format!("'{}'", self.rng.pick(TEXTS)),
+            };
+        }
+        let d = depth - 1;
+        match self.rng.below(5) {
+            0 => format!("({} || {})", self.text(d), self.text(d)),
+            1 => format!("lower({})", self.text(d)),
+            2 => format!("upper({})", self.text(d)),
+            3 => format!("coalesce({}, {})", self.text(d), self.text(d)),
+            _ => format!(
+                "CASE WHEN {} THEN {} ELSE {} END",
+                self.boolean(d),
+                self.text(d),
+                self.text(d)
+            ),
+        }
+    }
+
+    fn decimal(&mut self, depth: u32) -> String {
+        let leaf = depth == 0 || self.rng.chance(40);
+        if leaf {
+            return match self.col(|s| &s.decimals) {
+                Some(c) if self.rng.chance(75) => c,
+                _ => (*self.rng.pick(DECIMALS)).to_owned(),
+            };
+        }
+        let d = depth - 1;
+        match self.rng.below(6) {
+            0 => format!("({} + {})", self.decimal(d), self.decimal(d)),
+            1 => format!("({} - {})", self.decimal(d), self.int(d)),
+            2 => format!("({} * {})", self.decimal(d), self.decimal(d)),
+            3 => format!(
+                "({} / {})",
+                self.decimal(d),
+                self.rng.pick(&["4", "3", "0.5", "7.00"])
+            ),
+            4 => format!("abs({})", self.decimal(d)),
+            _ => format!("coalesce({}, {})", self.decimal(d), self.decimal(d)),
+        }
+    }
+
+    fn float(&mut self, depth: u32) -> String {
+        let leaf = depth == 0 || self.rng.chance(50);
+        if leaf {
+            return match self.col(|s| &s.floats) {
+                Some(c) if self.rng.chance(75) => c,
+                _ => format!("CAST({} AS DOUBLE PRECISION)", self.rng.pick(FLOATS)),
+            };
+        }
+        let d = depth - 1;
+        match self.rng.below(4) {
+            0 => format!("({} + {})", self.float(d), self.float(d)),
+            1 => format!("({} * {})", self.float(d), self.float(d)),
+            2 => format!("({} - {})", self.float(d), self.int(d)),
+            _ => format!("abs({})", self.float(d)),
+        }
+    }
+
+    fn boolean(&mut self, depth: u32) -> String {
+        if depth == 0 {
+            return match self.col(|s| &s.bools) {
+                Some(c) if self.rng.chance(30) => c,
+                _ => format!("({} < {})", self.int(0), self.int(0)),
+            };
+        }
+        let d = depth - 1;
+        let cmp = *self.rng.pick(&["=", "<>", "<", "<=", ">", ">="]);
+        match self.rng.below(14) {
+            0 | 1 => format!("({} {cmp} {})", self.int(d), self.int(d)),
+            2 => format!("({} {cmp} {})", self.text(d), self.text(d)),
+            3 => format!("({} {cmp} {})", self.decimal(d), self.int(d)),
+            4 => {
+                let op = *self.rng.pick(&["AND", "OR"]);
+                format!("({} {op} {})", self.boolean(d), self.boolean(d))
+            }
+            5 => format!("(NOT {})", self.boolean(d)),
+            6 => {
+                let not = if self.rng.chance(50) { " NOT" } else { "" };
+                format!("({} IS{not} NULL)", self.any(d))
+            }
+            7 => {
+                let not = if self.rng.chance(50) { " NOT" } else { "" };
+                format!("({} IS{not} DISTINCT FROM {})", self.int(d), self.int(d))
+            }
+            8 => format!(
+                "({} BETWEEN {} AND {})",
+                self.int(d),
+                self.int(0),
+                self.int(0)
+            ),
+            9 => {
+                let items: Vec<String> = (0..self.rng.int(1, 3)).map(|_| self.int(0)).collect();
+                let not = if self.rng.chance(30) { " NOT" } else { "" };
+                format!("({}{not} IN ({}))", self.int(d), items.join(", "))
+            }
+            10 => {
+                // SQLite has no escape character unless one is named.
+                let pats: &[&str] = if self.fit.sqlite {
+                    &["a%", "%b", "_", "%", "a_c", "A%"]
+                } else {
+                    &["a%", "%b", "_", "%", "a_c", "%\\%%", "A%"]
+                };
+                let pat = *self.rng.pick(pats);
+                let op = if self.fit.sqlite {
+                    "LIKE"
+                } else {
+                    *self.rng.pick(&["LIKE", "ILIKE", "NOT LIKE"])
+                };
+                format!("({} {op} '{pat}')", self.text(d))
+            }
+            11 => format!("EXISTS (SELECT 1 FROM s.t3 z WHERE z.a = {})", self.int(0)),
+            12 => format!(
+                "({} IN (SELECT z.a FROM s.t3 z WHERE z.k > {}))",
+                self.int(d),
+                self.rng.int(0, 10)
+            ),
+            _ => match self.col(|s| &s.bools) {
+                Some(c) => {
+                    // SQLite has no IS UNKNOWN.
+                    let n = if self.fit.sqlite { 2 } else { 3 };
+                    let is = *self
+                        .rng
+                        .pick(["IS TRUE", "IS NOT FALSE", "IS UNKNOWN"].get(..n).unwrap());
+                    format!("({c} {is})")
+                }
+                None => format!("({} = {})", self.int(d), self.int(d)),
+            },
+        }
+    }
+
+    /// A value of any type, which the result shows as text.
+    fn any(&mut self, depth: u32) -> String {
+        let choices = if self.fit.sqlite { 2 } else { 4 };
+        match self.rng.below(choices) {
+            0 => self.int(depth),
+            1 => self.text(depth),
+            2 => self.decimal(depth),
+            _ => self.float(depth),
+        }
+    }
+
+    /// A `FROM` clause and its scope.
+    fn from(&mut self) -> String {
+        self.scope.clear();
+        if self.rng.chance(45) {
+            self.scope.push(t1("x"));
+            return "s.t1 x".into();
+        }
+        if self.rng.chance(25) {
+            self.scope.push(t2("y"));
+            return "s.t2 y".into();
+        }
+        let kind = *self
+            .rng
+            .pick(&["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN"]);
+        self.scope.push(t1("x"));
+        self.scope.push(t2("y"));
+        if kind == "CROSS JOIN" {
+            return "s.t1 x CROSS JOIN s.t2 y".into();
+        }
+        let on = match self.rng.below(4) {
+            0 => "x.a = y.a".to_owned(),
+            1 => "x.id = y.id".to_owned(),
+            2 => format!("x.a = y.a AND {}", self.boolean(1)),
+            _ => "x.c = y.c AND x.a < y.id".to_owned(),
+        };
+        format!("s.t1 x {kind} s.t2 y ON {on}")
+    }
+
+    /// A query with `n` results, and how they are listed in it.
+    fn query(&mut self) -> (String, usize) {
+        let sqlite = self.fit.sqlite;
+        match self.rng.below(if sqlite { 9 } else { 11 }) {
+            0..=2 => self.select(),
+            3 => self.grouped(),
+            4 => self.windowed(),
+            5 => self.set_op(),
+            6 => self.with(),
+            7 => self.recursive(),
+            8 => self.limited(),
+            9 => self.using(),
+            _ => self.grouped(),
+        }
+    }
+
+    fn items(&mut self, n: usize) -> Vec<String> {
+        (0..n).map(|_| self.any(2)).collect()
+    }
+
+    fn select(&mut self) -> (String, usize) {
+        let from = self.from();
+        let n = self.rng.int(1, 3);
+        let items = self.items(usize::try_from(n).unwrap());
+        let distinct = if self.rng.chance(15) { "DISTINCT " } else { "" };
+        let mut q = format!("SELECT {distinct}{} FROM {from}", items.join(", "));
+        if self.rng.chance(60) {
+            write!(q, " WHERE {}", self.boolean(2)).unwrap();
+        }
+        (q, items.len())
+    }
+
+    fn aggregate(&mut self) -> String {
+        let sqlite = self.fit.sqlite;
+        let filter = if !sqlite && self.rng.chance(20) {
+            format!(" FILTER (WHERE {})", self.boolean(1))
+        } else {
+            String::new()
+        };
+        let a = match self.rng.below(if sqlite { 8 } else { 13 }) {
+            0 => "count(*)".to_owned(),
+            1 => format!("count({})", self.any(1)),
+            2 => format!("count(DISTINCT {})", self.int(1)),
+            3 => format!("sum({})", self.int(1)),
+            4 => format!("min({})", self.any(1)),
+            5 => format!("max({})", self.any(1)),
+            6 => format!("string_agg({}, ',' ORDER BY x.id)", self.text(1)),
+            7 => format!("sum(DISTINCT {})", self.int(1)),
+            8 => format!("avg({})", self.int(1)),
+            9 => format!("sum({})", self.decimal(1)),
+            10 => format!("avg({})", self.decimal(1)),
+            11 => format!("bool_and({})", self.boolean(1)),
+            _ => format!("array_agg({} ORDER BY x.id)", self.int(1)),
+        };
+        format!("{a}{filter}")
+    }
+
+    fn grouped(&mut self) -> (String, usize) {
+        self.scope.clear();
+        self.scope.push(t1("x"));
+        let key = match self.rng.below(3) {
+            0 => "x.a".to_owned(),
+            1 => "x.c".to_owned(),
+            _ => "(x.b % 3)".to_owned(),
+        };
+        let n = self.rng.int(1, 3);
+        let aggs: Vec<String> = (0..n).map(|_| self.aggregate()).collect();
+        let mut q = format!("SELECT {key}, {} FROM s.t1 x", aggs.join(", "));
+        if self.rng.chance(40) {
+            write!(q, " WHERE {}", self.boolean(1)).unwrap();
+        }
+        write!(q, " GROUP BY {key}").unwrap();
+        if self.rng.chance(30) {
+            write!(q, " HAVING count(*) > {}", self.rng.int(0, 3)).unwrap();
+        }
+        (q, aggs.len() + 1)
+    }
+
+    fn windowed(&mut self) -> (String, usize) {
+        self.scope.clear();
+        self.scope.push(t1("x"));
+        let partition = *self
+            .rng
+            .pick(&["", "PARTITION BY x.a ", "PARTITION BY x.c "]);
+        // Functions that see single rows need a total order.
+        // Null sorts differently by default in each engine, so say where.
+        let nulls = *self.rng.pick(&[" NULLS FIRST", " NULLS LAST"]);
+        let (f, total) = match self.rng.below(16) {
+            0 => ("row_number()".to_owned(), true),
+            1 => ("rank()".to_owned(), false),
+            2 => ("dense_rank()".to_owned(), false),
+            3 => ("percent_rank()".to_owned(), false),
+            4 => ("cume_dist()".to_owned(), false),
+            5 => ("ntile(3)".to_owned(), true),
+            6 => ("lag(x.b)".to_owned(), true),
+            7 => ("lead(x.b, 2, 0)".to_owned(), true),
+            8 => ("first_value(x.b)".to_owned(), true),
+            9 => ("last_value(x.b)".to_owned(), true),
+            10 => ("nth_value(x.b, 2)".to_owned(), true),
+            11 => ("sum(x.b)".to_owned(), false),
+            12 => ("count(*)".to_owned(), false),
+            13 => ("min(x.a)".to_owned(), false),
+            14 => ("max(x.c)".to_owned(), false),
+            _ => ("count(x.a)".to_owned(), false),
+        };
+        let order = if total {
+            format!("ORDER BY x.b{nulls}, x.id")
+        } else {
+            match self.rng.below(4) {
+                0 => format!("ORDER BY x.b{nulls}"),
+                1 => format!("ORDER BY x.b DESC{nulls}"),
+                2 => String::new(),
+                _ => format!("ORDER BY x.b{nulls}, x.id"),
+            }
+        };
+        let aggregate = matches!(
+            f.split('(').next(),
+            Some("sum" | "count" | "min" | "max" | "first_value" | "last_value" | "nth_value")
+        );
+        let mut frame = "";
+        if aggregate && !order.is_empty() && self.rng.chance(60) {
+            frame = if order.ends_with("x.id") {
+                *self.rng.pick(&[
+                    " ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING",
+                    " ROWS UNBOUNDED PRECEDING",
+                    " ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+                    " ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING",
+                    " GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW",
+                ])
+            } else if total {
+                ""
+            } else {
+                *self.rng.pick(&[
+                    " RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING",
+                    " RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+                    " GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING",
+                    " RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+                ])
+            };
+        }
+        let q = format!("SELECT x.id, x.b, {f} OVER ({partition}{order}{frame}) FROM s.t1 x");
+        (q, 3)
+    }
+
+    fn simple_one(&mut self, table: &str) -> String {
+        let (src, alias): (fn(&'static str) -> Source, &'static str) = if table == "s.t1" {
+            (t1, "x")
+        } else {
+            (t2, "y")
+        };
+        self.scope.clear();
+        self.scope.push(src(alias));
+        let e = if self.rng.chance(50) {
+            self.int(1)
+        } else {
+            self.text(0)
+        };
+        let mut q = format!("SELECT {e} FROM {table} {alias}");
+        if self.rng.chance(50) {
+            write!(q, " WHERE {}", self.boolean(1)).unwrap();
+        }
+        q
+    }
+
+    fn set_op(&mut self) -> (String, usize) {
+        // The two sides need one type; text and integers do not mix.
+        let ints = self.rng.chance(50);
+        let side = |g: &mut Self, table: &str| {
+            let (src, alias): (fn(&'static str) -> Source, &'static str) = if table == "s.t1" {
+                (t1, "x")
+            } else {
+                (t2, "y")
+            };
+            g.scope.clear();
+            g.scope.push(src(alias));
+            let e = if ints { g.int(1) } else { g.text(1) };
+            let mut q = format!("SELECT {e} FROM {table} {alias}");
+            if g.rng.chance(50) {
+                write!(q, " WHERE {}", g.boolean(1)).unwrap();
+            }
+            q
+        };
+        let ops: &[&str] = if self.fit.sqlite {
+            &["UNION", "UNION ALL", "INTERSECT", "EXCEPT"]
+        } else {
+            &[
+                "UNION",
+                "UNION ALL",
+                "INTERSECT",
+                "INTERSECT ALL",
+                "EXCEPT",
+                "EXCEPT ALL",
+            ]
+        };
+        let op = *self.rng.pick(ops);
+        let (a, b) = (side(self, "s.t1"), side(self, "s.t2"));
+        let mut q = format!("{a} {op} {b}");
+        // In SQLite INTERSECT does not bind more tightly than the others.
+        if !self.fit.sqlite && self.rng.chance(30) {
+            let op = *self.rng.pick(ops);
+            let c = side(self, "s.t1");
+            write!(q, " {op} {c}").unwrap();
+        }
+        (q, 1)
+    }
+
+    fn with(&mut self) -> (String, usize) {
+        let inner = self.simple_one("s.t1");
+        let q = format!("WITH w (v) AS ({inner}) SELECT w.v, count(*) FROM w GROUP BY w.v");
+        (q, 2)
+    }
+
+    fn recursive(&mut self) -> (String, usize) {
+        let all = if self.rng.chance(50) {
+            "UNION ALL"
+        } else {
+            "UNION"
+        };
+        let q = match self.rng.below(2) {
+            0 => {
+                let stop = self.rng.int(1, 12);
+                let step = self.rng.int(1, 3);
+                format!(
+                    "WITH RECURSIVE r (n) AS (SELECT 1 {all} SELECT n + {step} FROM r WHERE n < {stop}) SELECT n FROM r"
+                )
+            }
+            _ => {
+                let from = self.rng.int(1, 12);
+                format!(
+                    "WITH RECURSIVE r (k, depth) AS (SELECT k, 0 FROM s.t3 WHERE k = {from} \
+                     {all} SELECT z.k, r.depth + 1 FROM s.t3 z JOIN r ON z.k = (r.k * 2) % 13 WHERE r.depth < 5) \
+                     SELECT k, depth FROM r"
+                )
+            }
+        };
+        let n = if q.contains("r (n)") { 1 } else { 2 };
+        (q, n)
+    }
+
+    fn limited(&mut self) -> (String, usize) {
+        let (q, n) = self.select();
+        // A total order over the results, so the rows kept are known.
+        let order: Vec<String> = (1..=n).map(|i| format!("{i} NULLS FIRST")).collect();
+        let limit = self.rng.int(0, 8);
+        let offset = self.rng.int(0, 5);
+        let q = format!(
+            "{q} ORDER BY {} LIMIT {limit} OFFSET {offset}",
+            order.join(", ")
+        );
+        (q, n)
+    }
+
+    fn using(&mut self) -> (String, usize) {
+        let kind = *self
+            .rng
+            .pick(&["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
+        let on = *self.rng.pick(&["USING (a)", "USING (id)", "USING (a, c)"]);
+        if self.rng.chance(30) {
+            let kind = kind.replace("JOIN", "");
+            let q = format!("SELECT * FROM s.t2 NATURAL {kind}JOIN s.t3");
+            return (q, 5);
+        }
+        let q = format!("SELECT * FROM s.t1 {kind} s.t2 {on}");
+        // The shared columns once, then the others of each side.
+        let n = if on.contains(", c") { 10 } else { 11 };
+        (q, n)
+    }
+}
+
+/// The statement every engine runs: the query, with each result as text.
+fn wrapped(q: &str, n: usize) -> String {
+    let names: Vec<String> = (1..=n).map(|i| format!("r{i}")).collect();
+    let casts: Vec<String> = names
+        .iter()
+        .map(|c| format!("CAST(q.{c} AS TEXT)"))
+        .collect();
+    // A first column that is never empty, so that each row shows. SQLite
+    // names a subquery's columns only in `WITH`.
+    format!(
+        "WITH q ({}) AS ({q}) SELECT 'r', {} FROM q",
+        names.join(", "),
+        casts.join(", ")
+    )
+}
+
+/// What an engine answered: its rows as text, or that it failed.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Rows(Vec<Vec<String>>),
+    Failed(String),
+}
+
+const FIELD: char = '\u{1f}';
+const RECORD: char = '\u{1e}';
+
+fn parse_output(out: &str) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = out
+        .trim_end_matches('\n')
+        .split(RECORD)
+        .map(|r| r.trim_start_matches('\n'))
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            // Kontor has no negative zero.
+            let cell = |c: &str| {
+                if c == "-0" {
+                    "0".to_owned()
+                } else {
+                    c.to_owned()
+                }
+            };
+            r.split(FIELD).map(cell).collect()
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn postgres(conn: &str, sql: &str) -> Answer {
+    let out = Command::new("psql")
+        .args([conn, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"])
+        .args(["-P", "null=NULL", "-F", "\u{1f}", "-R", "\u{1e}", "-c", sql])
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Answer::Rows(parse_output(&String::from_utf8_lossy(&out.stdout)))
+    } else {
+        Answer::Failed(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
+fn sqlite(file: &str, sql: &str) -> Answer {
+    let out = Command::new("sqlite3")
+        .args([":memory:", "-batch", "-nullvalue", "NULL"])
+        .args(["-separator", "\u{1f}", "-newline", "\u{1e}"])
+        .args([
+            "-cmd",
+            &format!("ATTACH '{file}' AS s"),
+            "-cmd",
+            "PRAGMA case_sensitive_like = ON",
+        ])
+        .arg(sql)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if out.status.success() && err.is_empty() {
+        Answer::Rows(parse_output(&String::from_utf8_lossy(&out.stdout)))
+    } else {
+        Answer::Failed(err)
+    }
+}
+
+fn kontor(db: &mut Db, sql: &str) -> Answer {
+    match db.run(sql) {
+        Ok(rows) => {
+            let cell = |v: &Value| match v {
+                Value::Text(s) => s.clone(),
+                Value::Null => "NULL".into(),
+                v => format!("{v:?}"),
+            };
+            let mut rows: Vec<Vec<String>> =
+                rows.iter().map(|r| r.iter().map(cell).collect()).collect();
+            rows.sort();
+            Answer::Rows(rows)
+        }
+        Err(e) => Answer::Failed(e),
+    }
+}
+
+/// Whether two answers agree. Floats may differ in their last digits, since
+/// the engines add them in different orders.
+fn agree(a: &Answer, b: &Answer) -> bool {
+    match (a, b) {
+        (Answer::Rows(a), Answer::Rows(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)))
+        }
+        (Answer::Failed(_), Answer::Failed(_)) => true,
+        _ => false,
+    }
+}
+
+fn same(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) if a.contains(['.', 'e']) || b.contains(['.', 'e']) => {
+            (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0)
+        }
+        _ => false,
+    }
+}
+
+struct Run {
+    other: &'static str,
+    checked: usize,
+    failures: Vec<String>,
+    lenient: Vec<String>,
+}
+
+fn compare(
+    other: &'static str,
+    sqlite_fit: bool,
+    oracle: &dyn Fn(&str) -> Answer,
+    setup: &dyn Fn(&[String]),
+) {
+    let first: u64 = std::env::var("KONTOR_DIFF_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let queries: usize = std::env::var("KONTOR_DIFF_QUERIES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(400);
+    let mut rng = Rng(first);
+    let mut db = Db::default();
+    db.run("CREATE KEYSPACE s").unwrap();
+    let mut statements: Vec<String> = SCHEMA.iter().map(|s| (*s).to_owned()).collect();
+    statements.extend(data(&mut rng));
+    for s in &statements {
+        db.run(s).unwrap();
+    }
+    setup(&statements);
+    let mut run = Run {
+        other,
+        checked: 0,
+        failures: Vec::new(),
+        lenient: Vec::new(),
+    };
+    for i in 0..queries {
+        let mut g = Gen {
+            rng: &mut rng,
+            scope: Vec::new(),
+            fit: Fit { sqlite: sqlite_fit },
+        };
+        let (q, n) = g.query();
+        let sql = wrapped(&q, n);
+        let mine = kontor(&mut db, &sql);
+        let theirs = oracle(&sql);
+        run.checked += 1;
+        match (&mine, &theirs) {
+            (Answer::Rows(_), Answer::Failed(e)) => {
+                run.lenient.push(format!("#{i} {sql}\n  {other}: {e}"));
+            }
+            _ if agree(&mine, &theirs) => {}
+            _ => run.failures.push(format!(
+                "#{i} {sql}\n  kontor: {mine:?}\n  {other}: {theirs:?}"
+            )),
+        }
+    }
+    report(&run);
+}
+
+fn report(run: &Run) {
+    eprintln!(
+        "{} queries against {}: {} disagree; {} that {} refused ran here",
+        run.checked,
+        run.other,
+        run.failures.len(),
+        run.lenient.len(),
+        run.other
+    );
+    for l in run.lenient.iter().take(20) {
+        eprintln!("refused there: {l}");
+    }
+    for f in &run.failures {
+        eprintln!("DISAGREE {f}");
+    }
+    assert!(
+        run.failures.is_empty(),
+        "{} queries disagree",
+        run.failures.len()
+    );
+}
+
+#[test]
+fn against_postgresql() {
+    let Ok(conn) = std::env::var("KONTOR_DIFF_PG") else {
+        eprintln!("KONTOR_DIFF_PG is not set: skipped");
+        return;
+    };
+    let setup = |statements: &[String]| {
+        let mut script = String::from(
+            "DROP SCHEMA IF EXISTS s CASCADE; CREATE SCHEMA s; SET client_min_messages = warning;\n",
+        );
+        for s in statements {
+            script.push_str(s);
+            script.push_str(";\n");
+        }
+        let out = Command::new("psql")
+            .args([
+                conn.as_str(),
+                "-X",
+                "-q",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                &script,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    compare("postgresql", false, &|sql| postgres(&conn, sql), &setup);
+}
+
+#[test]
+fn against_sqlite() {
+    if std::env::var("KONTOR_DIFF_SQLITE").is_err() {
+        eprintln!("KONTOR_DIFF_SQLITE is not set: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("kontor-diff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("s.db");
+    let file = file.to_str().unwrap().to_owned();
+    let _ = std::fs::remove_file(&file);
+    let setup = |statements: &[String]| {
+        let mut script = String::new();
+        for s in statements {
+            // SQLite has no keyspaces: the attached file is `s`.
+            let s = s
+                .replace("CREATE TABLE s.", "CREATE TABLE ")
+                .replace("INSERT INTO s.", "INSERT INTO ")
+                .replace("DATE '", "'");
+            script.push_str(&s);
+            script.push_str(";\n");
+        }
+        let out = Command::new("sqlite3")
+            .arg(&file)
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    compare("sqlite", true, &|sql| sqlite(&file, sql), &setup);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without other engines, every generated statement still has to run or
+/// fail cleanly.
+#[test]
+fn generated_statements_run() {
+    let mut rng = Rng(7);
+    let mut db = Db::default();
+    db.run("CREATE KEYSPACE s").unwrap();
+    for s in SCHEMA.iter().map(|s| (*s).to_owned()).chain(data(&mut rng)) {
+        db.run(&s).unwrap();
+    }
+    let mut ran = 0;
+    for _ in 0..300 {
+        let mut g = Gen {
+            rng: &mut rng,
+            scope: Vec::new(),
+            fit: Fit { sqlite: false },
+        };
+        let (q, n) = g.query();
+        let sql = wrapped(&q, n);
+        assert!(kontor_sql::parse(&sql).is_ok(), "{sql}");
+        if matches!(kontor(&mut db, &sql), Answer::Rows(_)) {
+            ran += 1;
+        }
+    }
+    assert!(ran > 250, "only {ran} of 300 ran");
+}
