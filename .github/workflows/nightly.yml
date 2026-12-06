@@ -43,7 +43,7 @@ jobs:
       - name: Install the fuzzing toolchain
         working-directory: fuzz
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: taiki-e/cache-cargo-install-action@v2
+      - uses: taiki-e/cache-cargo-install-action@v3
         with:
           tool: cargo-fuzz
       - name: Fuzz the page decoders for 30 minutes

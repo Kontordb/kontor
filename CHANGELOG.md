@@ -13,7 +13,8 @@ Decision IDs (`D-n`) refer to the specification,
 ### Changed
 
 - The workflows use actions that run on Node.js 24: `actions/checkout@v7`,
-  `actions/setup-java@v6` and `actions/upload-artifact@v7`.
+  `actions/setup-java@v6`, `actions/upload-artifact@v7` and
+  `taiki-e/cache-cargo-install-action@v3`.
 
 ## [0.1.0] - 2026-12-05
 

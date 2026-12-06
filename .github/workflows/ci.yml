@@ -46,11 +46,11 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-      - uses: taiki-e/cache-cargo-install-action@v2
+      - uses: taiki-e/cache-cargo-install-action@v3
         with:
           tool: cargo-vet
       - run: cargo vet --locked
-      - uses: taiki-e/cache-cargo-install-action@v2
+      - uses: taiki-e/cache-cargo-install-action@v3
         with:
           tool: cargo-audit
       - run: cargo audit
@@ -74,10 +74,10 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           cd lints && (rustup show active-toolchain || rustup toolchain install)
-      - uses: taiki-e/cache-cargo-install-action@v2
+      - uses: taiki-e/cache-cargo-install-action@v3
         with:
           tool: cargo-dylint
-      - uses: taiki-e/cache-cargo-install-action@v2
+      - uses: taiki-e/cache-cargo-install-action@v3
         with:
           tool: dylint-link
       - name: Lint UI test
@@ -94,7 +94,7 @@ jobs:
       - name: Install the fuzzing toolchain
         working-directory: fuzz
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: taiki-e/cache-cargo-install-action@v2
+      - uses: taiki-e/cache-cargo-install-action@v3
         with:
           tool: cargo-fuzz
       - name: Fuzz the page decoders for 60 s
