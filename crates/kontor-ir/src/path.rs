@@ -93,6 +93,14 @@ enum Method {
     Number,
     /// `.decimal([precision[, scale]])`.
     Decimal(Option<(i32, i32)>),
+    /// `.datetime()`, without a template.
+    Datetime,
+    Date,
+    /// `.time([precision])`, and so on: digits of seconds to keep.
+    Time(Option<u32>),
+    TimeTz(Option<u32>),
+    Timestamp(Option<u32>),
+    TimestampTz(Option<u32>),
 }
 
 /// Why a path could not be followed.
@@ -162,6 +170,20 @@ impl Method {
             Self::Integer => "integer",
             Self::Number => "number",
             Self::Decimal(_) => "decimal",
+            Self::Datetime => "datetime",
+            Self::Date => "date",
+            Self::Time(_) => "time",
+            Self::TimeTz(_) => "time_tz",
+            Self::Timestamp(_) => "timestamp",
+            Self::TimestampTz(_) => "timestamp_tz",
+        }
+    }
+
+    /// The digits of seconds it keeps, if it says.
+    const fn precision(self) -> Option<u32> {
+        match self {
+            Self::Time(p) | Self::TimeTz(p) | Self::Timestamp(p) | Self::TimestampTz(p) => p,
+            _ => None,
         }
     }
 
@@ -180,6 +202,12 @@ impl Method {
             Self::Integer,
             Self::Number,
             Self::Decimal(None),
+            Self::Datetime,
+            Self::Date,
+            Self::Time(None),
+            Self::TimeTz(None),
+            Self::Timestamp(None),
+            Self::TimestampTz(None),
         ]
         .into_iter()
         .find(|m| m.name().eq_ignore_ascii_case(name))
@@ -557,6 +585,34 @@ impl Reader<'_> {
         if self.eat(")") {
             return Ok(m);
         }
+        let timed = |p| match m {
+            Method::Time(_) => Some(Method::Time(p)),
+            Method::TimeTz(_) => Some(Method::TimeTz(p)),
+            Method::Timestamp(_) => Some(Method::Timestamp(p)),
+            Method::TimestampTz(_) => Some(Method::TimestampTz(p)),
+            _ => None,
+        };
+        if timed(None).is_some() {
+            // Digits only, as PostgreSQL reads them.
+            self.space();
+            let at = self.at;
+            let rest = self.rest();
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let p: u32 = rest
+                .get(..end)
+                .unwrap_or_default()
+                .parse()
+                .map_err(|_| at)?;
+            self.at = self.at.saturating_add(end);
+            self.space();
+            return match timed(Some(p)) {
+                Some(m) if self.eat(")") => Ok(m),
+                _ => Err(self.at),
+            };
+        }
+        // `.datetime(template)` is refused: Kontor has no templates.
         if m != Method::Decimal(None) {
             return Err(self.at);
         }
@@ -863,6 +919,9 @@ fn print(f: &mut fmt::Formatter<'_>, e: &Expr, brackets: bool) -> fmt::Result {
                     write!(f, ",{s}")?;
                 }
             }
+            if let Some(p) = m.precision() {
+                write!(f, "{p}")?;
+            }
             f.write_char(')')
         }
         Expr::Unary(neg, arg) => {
@@ -922,6 +981,408 @@ fn accessed(f: &mut fmt::Formatter<'_>, base: &Expr) -> fmt::Result {
 
 // Running.
 
+/// An item a path finds: JSON, or a date or time a method made from a
+/// string.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Item {
+    /// JSON.
+    Json(Json),
+    /// A date or time.
+    Datetime(Datetime),
+}
+
+/// A date or time in a path, as PostgreSQL's types have them. Offsets are
+/// seconds east of UTC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Datetime {
+    /// Days since 1970-01-01.
+    Date(i32),
+    /// Microseconds since midnight.
+    Time(i64),
+    /// Microseconds since midnight, where the offset is.
+    TimeTz(i64, i32),
+    /// Microseconds since 1970-01-01 00:00.
+    Timestamp(i64),
+    /// Microseconds since 1970-01-01 00:00 UTC, and the offset it was
+    /// written with.
+    TimestampTz(i64, i32),
+}
+
+impl From<Json> for Item {
+    fn from(j: Json) -> Self {
+        Self::Json(j)
+    }
+}
+
+impl Item {
+    /// As JSON: a date or time is a string, as PostgreSQL writes it in
+    /// JSON.
+    pub fn into_json(self) -> Json {
+        match self {
+            Self::Json(j) => j,
+            Self::Datetime(d) => Json::String(d.to_string()),
+        }
+    }
+}
+
+/// Microseconds in a second, a minute and a day.
+const SECOND: i64 = value::SECOND;
+const DAY: i64 = value::DAY;
+
+impl Datetime {
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::Date(_) => "date",
+            Self::Time(_) => "time without time zone",
+            Self::TimeTz(..) => "time with time zone",
+            Self::Timestamp(_) => "timestamp without time zone",
+            Self::TimestampTz(..) => "timestamp with time zone",
+        }
+    }
+
+    /// A string in one of the forms PostgreSQL's `.datetime()` knows
+    /// without a template: a date, a time, or both, with an offset or not.
+    /// Dates are from 0001 to 9999.
+    pub fn recognize(s: &str) -> Result<Self, PathError> {
+        let mut r = Chars {
+            s: s.as_bytes(),
+            at: 0,
+        };
+        r.spaces();
+        if r.eat(b'-') {
+            // A date before the common era, which Kontor's dates do not
+            // reach.
+            return Err(match r.date() {
+                Ok(Some(_)) | Err(PathError::Range) => PathError::Range,
+                _ => PathError::Format,
+            });
+        }
+        let start = r.at;
+        let date = r.date()?;
+        let Some(date) = date else {
+            r.at = start;
+            let time = r.time().ok_or(PathError::Format)?;
+            let offset = r.offset()?;
+            r.end()?;
+            return Ok(match offset {
+                Some(o) => Self::TimeTz(time, o),
+                None => Self::Time(time),
+            });
+        };
+        // `T`, and maybe spaces, or spaces, before a time.
+        let mid = r.at;
+        if r.eat(b'T') {
+            r.spaces();
+        } else {
+            r.spaces();
+            if r.at == mid || r.peek().is_none() {
+                r.end()?;
+                return Ok(Self::Date(date));
+            }
+        }
+        let time = r.time().ok_or(PathError::Format)?;
+        let offset = r.offset()?;
+        r.end()?;
+        let local = i64::from(date)
+            .checked_mul(DAY)
+            .and_then(|d| d.checked_add(time))
+            .ok_or(PathError::Range)?;
+        Ok(match offset {
+            Some(o) => {
+                let utc = local.checked_sub(i64::from(o).saturating_mul(SECOND));
+                Self::TimestampTz(utc.ok_or(PathError::Range)?, o)
+            }
+            None => Self::Timestamp(local),
+        })
+    }
+
+    /// As one of the five kinds, converted as PostgreSQL converts them with
+    /// UTC as the time zone, and rounded to `precision` digits of seconds.
+    fn convert(self, m: Method) -> Result<Self, PathError> {
+        let day = |d: i32| i64::from(d).checked_mul(DAY).ok_or(PathError::Range);
+        let date_of = |t: i64| i32::try_from(t.div_euclid(DAY)).map_err(|_| PathError::Range);
+        let out = match (m, self) {
+            (Method::Datetime, d) => d,
+            (Method::Date, Self::Date(d)) => Self::Date(d),
+            (Method::Date, Self::Timestamp(t) | Self::TimestampTz(t, _)) => Self::Date(date_of(t)?),
+            (Method::Time(_), Self::Time(t) | Self::TimeTz(t, _)) => Self::Time(t),
+            (Method::Time(_), Self::Timestamp(t) | Self::TimestampTz(t, _)) => {
+                Self::Time(t.rem_euclid(DAY))
+            }
+            (Method::TimeTz(_), Self::TimeTz(t, o)) => Self::TimeTz(t, o),
+            (Method::TimeTz(_), Self::Time(t)) => Self::TimeTz(t, 0),
+            (Method::TimeTz(_), Self::TimestampTz(t, _)) => Self::TimeTz(t.rem_euclid(DAY), 0),
+            (Method::Timestamp(_), Self::Date(d)) => Self::Timestamp(day(d)?),
+            (Method::Timestamp(_), Self::Timestamp(t) | Self::TimestampTz(t, _)) => {
+                Self::Timestamp(t)
+            }
+            (Method::TimestampTz(_), Self::Date(d)) => Self::TimestampTz(day(d)?, 0),
+            (Method::TimestampTz(_), Self::Timestamp(t)) => Self::TimestampTz(t, 0),
+            (Method::TimestampTz(_), Self::TimestampTz(t, o)) => Self::TimestampTz(t, o),
+            // Such as a time where a date is asked for.
+            _ => return Err(PathError::Format),
+        };
+        let Some(p) = m.precision() else {
+            return Ok(out);
+        };
+        let round = |t: i64| round_seconds(t, p).ok_or(PathError::Range);
+        Ok(match out {
+            Self::Time(t) => Self::Time(round(t)?),
+            Self::TimeTz(t, o) => Self::TimeTz(round(t)?, o),
+            Self::Timestamp(t) => Self::Timestamp(round(t)?),
+            Self::TimestampTz(t, o) => Self::TimestampTz(round(t)?, o),
+            d @ Self::Date(_) => d,
+        })
+    }
+
+    /// The value it is in SQL, as `JSON_VALUE` gives it. SQL has no time
+    /// with an offset, so that is its text, unless a time is asked for.
+    pub fn value(self, ty: &crate::Type) -> crate::Value {
+        use crate::Value;
+        match self {
+            Self::Date(d) => Value::Date(d),
+            Self::Time(t) => Value::Time(t),
+            Self::TimeTz(t, _) if *ty == crate::Type::Time => Value::Time(t),
+            Self::TimeTz(t, o) => {
+                let mut s = clock(t);
+                zone(&mut s, o, false);
+                Value::Text(s)
+            }
+            Self::Timestamp(t) => Value::Timestamp(t),
+            Self::TimestampTz(t, _) => Value::TimestampTz(t),
+        }
+    }
+
+    /// How it compares with another, where it does: dates and timestamps
+    /// with each other, and times with each other; without an offset, an
+    /// item is at UTC.
+    fn compare(self, other: Self) -> Option<Ordering> {
+        let point = |d: Self| match d {
+            Self::Date(d) => i64::from(d).checked_mul(DAY),
+            Self::Timestamp(t) | Self::TimestampTz(t, _) => Some(t),
+            Self::Time(_) | Self::TimeTz(..) => None,
+        };
+        // A time with an offset is the same as UTC's time; at the same
+        // time, the one further west comes after.
+        let time = |d: Self| match d {
+            Self::Time(t) => Some((t, 0)),
+            Self::TimeTz(t, o) => Some((
+                t.checked_sub(i64::from(o).checked_mul(SECOND)?)?,
+                o.saturating_neg(),
+            )),
+            _ => None,
+        };
+        match (point(self), point(other)) {
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            (None, None) => Some(time(self)?.cmp(&time(other)?)),
+            _ => None,
+        }
+    }
+}
+
+/// Microseconds rounded to `digits` digits of seconds, halves away from
+/// zero.
+fn round_seconds(t: i64, digits: u32) -> Option<i64> {
+    let Some(drop) = 6u32.checked_sub(digits).filter(|d| *d > 0) else {
+        return Some(t);
+    };
+    let unit = 10i64.checked_pow(drop)?;
+    let half = unit.checked_div(2)?;
+    let away = t.unsigned_abs().checked_add(half.unsigned_abs())?;
+    let r = i64::try_from(
+        away.checked_div(unit.unsigned_abs())?
+            .checked_mul(unit.unsigned_abs())?,
+    )
+    .ok()?;
+    if t < 0 { r.checked_neg() } else { Some(r) }
+}
+
+/// `HH:MM:SS` and a fraction without trailing zeros; the end of a day is
+/// `24:00:00`.
+fn clock(t: i64) -> String {
+    if t == DAY {
+        return "24:00:00".into();
+    }
+    value::format_time(t)
+}
+
+/// Writes an offset: `+HH:MM` with `iso`, as JSON has it; otherwise as
+/// PostgreSQL's `timetz` prints it, `+HH` when the minutes are 0.
+fn zone(out: &mut String, offset: i32, iso: bool) {
+    let sign = if offset < 0 { '-' } else { '+' };
+    let o = offset.unsigned_abs();
+    let (h, m) = (o / 3600, (o % 3600) / 60);
+    let _ = write!(out, "{sign}{h:02}");
+    if iso || m != 0 {
+        let _ = write!(out, ":{m:02}");
+    }
+}
+
+impl fmt::Display for Datetime {
+    /// As PostgreSQL writes it in JSON: ISO 8601, with `T`, and with the
+    /// offset it was written with.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = String::new();
+        let stamp = |s: &mut String, t: i64| {
+            let days = i32::try_from(t.div_euclid(DAY)).unwrap_or(0);
+            s.push_str(&value::format_date(days));
+            s.push('T');
+            s.push_str(&clock(t.rem_euclid(DAY)));
+        };
+        match *self {
+            Self::Date(d) => s.push_str(&value::format_date(d)),
+            Self::Time(t) => s.push_str(&clock(t)),
+            Self::TimeTz(t, o) => {
+                s.push_str(&clock(t));
+                zone(&mut s, o, true);
+            }
+            Self::Timestamp(t) => stamp(&mut s, t),
+            Self::TimestampTz(t, o) => {
+                stamp(
+                    &mut s,
+                    t.saturating_add(i64::from(o).saturating_mul(SECOND)),
+                );
+                zone(&mut s, o, true);
+            }
+        }
+        f.write_str(&s)
+    }
+}
+
+/// Reads dates and times.
+struct Chars<'a> {
+    s: &'a [u8],
+    at: usize,
+}
+
+impl Chars<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.at).copied()
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        let found = self.peek() == Some(b);
+        if found {
+            self.at = self.at.saturating_add(1);
+        }
+        found
+    }
+
+    fn spaces(&mut self) {
+        while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+            self.at = self.at.saturating_add(1);
+        }
+    }
+
+    /// Digits, at most `max` of them, and how many.
+    fn digits(&mut self, max: usize) -> Option<(i64, usize)> {
+        let start = self.at;
+        let mut n: i64 = 0;
+        while let Some(b) = self.peek().filter(u8::is_ascii_digit) {
+            if self.at.saturating_sub(start) >= max {
+                break;
+            }
+            n = n
+                .checked_mul(10)?
+                .checked_add(i64::from(b.saturating_sub(b'0')))?;
+            self.at = self.at.saturating_add(1);
+        }
+        let count = self.at.saturating_sub(start);
+        (count > 0).then_some((n, count))
+    }
+
+    /// The rest is spaces.
+    fn end(&mut self) -> Result<(), PathError> {
+        self.spaces();
+        if self.at == self.s.len() {
+            Ok(())
+        } else {
+            Err(PathError::Format)
+        }
+    }
+
+    /// `Y-M-D`, with any number of digits each, if it is one.
+    fn date(&mut self) -> Result<Option<i32>, PathError> {
+        let start = self.at;
+        let parts = (|| {
+            let (y, _) = self.digits(usize::MAX)?;
+            self.eat(b'-').then_some(())?;
+            let (m, _) = self.digits(usize::MAX)?;
+            self.eat(b'-').then_some(())?;
+            let (d, _) = self.digits(usize::MAX)?;
+            Some((y, m, d))
+        })();
+        let Some((y, m, d)) = parts else {
+            self.at = start;
+            return Ok(None);
+        };
+        if !(1..=9999).contains(&y) {
+            return Err(PathError::Range);
+        }
+        let text = alloc::format!("{y:04}-{m:02}-{d:02}");
+        value::parse_date(&text).map(Some).ok_or(PathError::Format)
+    }
+
+    /// `H:M:S[.ffffff]`, with one or two digits each.
+    fn time(&mut self) -> Option<i64> {
+        let (h, _) = self.digits(2)?;
+        self.eat(b':').then_some(())?;
+        let (m, _) = self.digits(2)?;
+        self.eat(b':').then_some(())?;
+        let (s, _) = self.digits(2)?;
+        let mut frac = 0;
+        if self.eat(b'.') {
+            let (f, count) = self.digits(6)?;
+            if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let scale = 10i64.checked_pow(u32::try_from(6usize.checked_sub(count)?).ok()?)?;
+            frac = f.checked_mul(scale)?;
+        }
+        if h > 23 || m > 59 || s > 59 {
+            return None;
+        }
+        h.checked_mul(3600)?
+            .checked_add(m.checked_mul(60)?)?
+            .checked_add(s)?
+            .checked_mul(SECOND)?
+            .checked_add(frac)
+    }
+
+    /// `Z` right after the time, or `+H[:M]`, if there is one.
+    fn offset(&mut self) -> Result<Option<i32>, PathError> {
+        if self.eat(b'Z') || self.eat(b'z') {
+            return Ok(Some(0));
+        }
+        let start = self.at;
+        self.spaces();
+        let neg = match self.peek() {
+            Some(b'+') => false,
+            Some(b'-') => true,
+            _ => {
+                self.at = start;
+                return Ok(None);
+            }
+        };
+        self.at = self.at.saturating_add(1);
+        let (h, _) = self.digits(2).ok_or(PathError::Format)?;
+        let m = if self.eat(b':') {
+            self.digits(2).ok_or(PathError::Format)?.0
+        } else {
+            0
+        };
+        if h > 15 || m > 59 {
+            return Err(PathError::Format);
+        }
+        let o = h
+            .checked_mul(3600)
+            .and_then(|h| h.checked_add(m.checked_mul(60)?))
+            .and_then(|o| i32::try_from(o).ok())
+            .ok_or(PathError::Format)?;
+        Ok(Some(if neg { o.saturating_neg() } else { o }))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Truth {
     True,
@@ -931,19 +1392,19 @@ enum Truth {
 
 struct Run<'a> {
     strict: bool,
-    root: &'a Json,
-    vars: &'a [(String, Json)],
+    root: &'a Item,
+    vars: &'a [(String, Item)],
     /// The id `.keyvalue()` gives the next object.
     ids: Cell<i64>,
 }
 
 #[derive(Clone, Copy)]
 struct Frame<'a> {
-    at: Option<&'a Json>,
+    at: Option<&'a Item>,
     last: Option<i64>,
 }
 
-type Items = Vec<Json>;
+type Items = Vec<Item>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -951,27 +1412,27 @@ enum Flow {
     Stop,
 }
 
-type Sink<'s> = dyn FnMut(Json) -> Result<Flow, PathError> + 's;
+type Sink<'s> = dyn FnMut(Item) -> Result<Flow, PathError> + 's;
 
 impl Path {
     /// The items the path finds in `root`, given the values of its
     /// variables.
-    pub fn eval(&self, root: &Json, vars: &[(String, Json)]) -> Result<Vec<Json>, PathError> {
+    pub fn eval(&self, root: &Item, vars: &[(String, Item)]) -> Result<Vec<Item>, PathError> {
         self.run(root, vars, false).map(|(items, _)| items)
     }
 
     /// Whether the path finds anything in `root`. As in PostgreSQL, lax
     /// mode stops at the first item, so errors after it do not count.
-    pub fn exists(&self, root: &Json, vars: &[(String, Json)]) -> Result<bool, PathError> {
+    pub fn exists(&self, root: &Item, vars: &[(String, Item)]) -> Result<bool, PathError> {
         self.run(root, vars, true).map(|(_, found)| found)
     }
 
     fn run(
         &self,
-        root: &Json,
-        vars: &[(String, Json)],
+        root: &Item,
+        vars: &[(String, Item)],
         only: bool,
-    ) -> Result<(Vec<Json>, bool), PathError> {
+    ) -> Result<(Vec<Item>, bool), PathError> {
         let run = Run {
             strict: self.strict,
             root,
@@ -988,7 +1449,7 @@ impl Path {
                 Truth::False => Json::Bool(false),
                 Truth::Unknown => Json::Null,
             };
-            return Ok((vec![truth], true));
+            return Ok((vec![Item::Json(truth)], true));
         }
         if only {
             return Ok((Vec::new(), run.exists(&self.expr, frame)?));
@@ -999,11 +1460,16 @@ impl Path {
     }
 }
 
+/// The JSON items in a list of JSON.
+fn json_items(items: Vec<Json>) -> Items {
+    items.into_iter().map(Item::Json).collect()
+}
+
 impl Run<'_> {
     /// An item, or with lax mode and `unwrap`, the elements of an array.
-    fn targets(&self, x: Json, unwrap: bool) -> Items {
+    fn targets(&self, x: Item, unwrap: bool) -> Items {
         match x {
-            Json::Array(items) if unwrap && !self.strict => items,
+            Item::Json(Json::Array(items)) if unwrap && !self.strict => json_items(items),
             x => vec![x],
         }
     }
@@ -1023,7 +1489,7 @@ impl Run<'_> {
     /// The one number an operand gives.
     fn operand(&self, e: &Expr, frame: Frame<'_>) -> Result<Decimal, PathError> {
         match self.unwrapped(e, frame)?.as_slice() {
-            [Json::Number(n)] => Ok(*n),
+            [Item::Json(Json::Number(n))] => Ok(*n),
             _ => Err(PathError::Type),
         }
     }
@@ -1070,10 +1536,11 @@ impl Run<'_> {
             }
             Ok(Flow::Go)
         };
+        let number = |n: Decimal| Item::Json(Json::Number(n));
         match e {
             Expr::Root => sink(self.root.clone()),
             Expr::Current => sink(frame.at.ok_or(PathError::Type)?.clone()),
-            Expr::Last => sink(Json::Number(Decimal::from_int(
+            Expr::Last => sink(number(Decimal::from_int(
                 frame.last.ok_or(PathError::Type)?,
             ))),
             Expr::Var(name) => {
@@ -1084,12 +1551,13 @@ impl Run<'_> {
                         .clone(),
                 )
             }
-            Expr::Lit(j) => sink(j.clone()),
+            Expr::Lit(j) => sink(Item::Json(j.clone())),
             Expr::Key(base, k) => self.each(base, frame, false, &mut |x| {
                 for t in self.targets(x, true) {
-                    match t.get(k) {
-                        Some(v) if matches!(t, Json::Object(_)) => {
-                            if sink(v.clone())? == Flow::Stop {
+                    match &t {
+                        Item::Json(o @ Json::Object(_)) if o.get(k).is_some() => {
+                            let v = o.get(k).cloned().unwrap_or(Json::Null);
+                            if sink(Item::Json(v))? == Flow::Stop {
                                 return Ok(Flow::Stop);
                             }
                         }
@@ -1102,10 +1570,9 @@ impl Run<'_> {
             Expr::AnyKey(base) => self.each(base, frame, false, &mut |x| {
                 for t in self.targets(x, true) {
                     match t {
-                        Json::Object(members) => {
-                            if give(members.into_iter().map(|(_, v)| v).collect(), sink)?
-                                == Flow::Stop
-                            {
+                        Item::Json(Json::Object(members)) => {
+                            let values = members.into_iter().map(|(_, v)| Item::Json(v));
+                            if give(values.collect(), sink)? == Flow::Stop {
                                 return Ok(Flow::Stop);
                             }
                         }
@@ -1116,13 +1583,13 @@ impl Run<'_> {
                 Ok(Flow::Go)
             }),
             Expr::AnyItem(base) => self.each(base, frame, false, &mut |x| match x {
-                Json::Array(items) => give(items, sink),
+                Item::Json(Json::Array(items)) => give(json_items(items), sink),
                 x if !strict => sink(x),
                 _ => Err(PathError::Structural),
             }),
             Expr::Items(base, subs) => self.each(base, frame, false, &mut |x| {
                 let items = match x {
-                    Json::Array(items) => items,
+                    Item::Json(Json::Array(items)) => json_items(items),
                     x if !strict => vec![x],
                     _ => return Err(PathError::Structural),
                 };
@@ -1179,7 +1646,7 @@ impl Run<'_> {
             Expr::Unary(neg, arg) => {
                 for x in self.unwrapped(arg, frame)? {
                     let n = match x {
-                        Json::Number(n) => n,
+                        Item::Json(Json::Number(n)) => n,
                         // When only asked whether there are numbers,
                         // PostgreSQL passes over the rest.
                         _ if only => continue,
@@ -1190,7 +1657,7 @@ impl Run<'_> {
                     } else {
                         n
                     };
-                    if sink(Json::Number(n))? == Flow::Stop {
+                    if sink(number(n))? == Flow::Stop {
                         return Ok(Flow::Stop);
                     }
                 }
@@ -1205,7 +1672,7 @@ impl Run<'_> {
                     Bin::Div => a.checked_div(b),
                     _ => a.checked_rem(b),
                 };
-                sink(Json::Number(n.ok_or(PathError::Range)?))
+                sink(number(n.ok_or(PathError::Range)?))
             }
             // Predicates are only read where they belong.
             _ => Err(PathError::Type),
@@ -1225,10 +1692,24 @@ impl Run<'_> {
             .map_err(|_| PathError::Range)
     }
 
-    fn method(&self, m: Method, x: Json, out: &mut Items) -> Result<(), PathError> {
-        let number = |n: Decimal| Json::Number(n);
+    fn method(&self, m: Method, x: Item, out: &mut Items) -> Result<(), PathError> {
+        let number = |n: Decimal| Item::Json(Json::Number(n));
+        let string = |s: String| Item::Json(Json::String(s));
+        let x = match x {
+            Item::Datetime(d) => {
+                out.push(match m {
+                    Method::Type => string(d.kind().into()),
+                    Method::Size if !self.strict => number(Decimal::from_int(1)),
+                    Method::Size => return Err(PathError::Structural),
+                    Method::String => string(d.to_string()),
+                    _ => return Err(PathError::Type),
+                });
+                return Ok(());
+            }
+            Item::Json(j) => j,
+        };
         out.push(match (m, x) {
-            (Method::Type, x) => Json::String(x.kind().into()),
+            (Method::Type, x) => string(x.kind().into()),
             (Method::Size, Json::Array(items)) => number(Decimal::from_int(
                 i64::try_from(items.len()).map_err(|_| PathError::Range)?,
             )),
@@ -1250,29 +1731,27 @@ impl Run<'_> {
                 let id = self.ids.get();
                 self.ids.set(id.saturating_add(1));
                 for (k, v) in members {
-                    out.push(Json::object(vec![
-                        ("id".into(), number(Decimal::from_int(id))),
+                    out.push(Item::Json(Json::object(vec![
+                        ("id".into(), Json::Number(Decimal::from_int(id))),
                         ("key".into(), Json::String(k)),
                         ("value".into(), v),
-                    ]));
+                    ])));
                 }
                 return Ok(());
             }
-            (Method::String, Json::Number(n)) => Json::String(n.to_string()),
-            (Method::String, Json::String(s)) => Json::String(s),
-            (Method::String, Json::Bool(b)) => {
-                Json::String(if b { "true" } else { "false" }.into())
-            }
-            (Method::Boolean, Json::Bool(b)) => Json::Bool(b),
+            (Method::String, Json::Number(n)) => string(n.to_string()),
+            (Method::String, Json::String(s)) => string(s),
+            (Method::String, Json::Bool(b)) => string(if b { "true" } else { "false" }.into()),
+            (Method::Boolean, Json::Bool(b)) => Item::Json(Json::Bool(b)),
             (Method::Boolean, Json::Number(n)) => {
                 let whole = n.round_to(0, true).ok_or(PathError::Range)?;
                 if whole.cmp_value(n).is_ne() {
                     return Err(PathError::Format);
                 }
-                Json::Bool(n.cmp_value(Decimal::from_int(0)).is_ne())
+                Item::Json(Json::Bool(n.cmp_value(Decimal::from_int(0)).is_ne()))
             }
             (Method::Boolean, Json::String(s)) => {
-                Json::Bool(truth_text(&s).ok_or(PathError::Format)?)
+                Item::Json(Json::Bool(truth_text(&s).ok_or(PathError::Format)?))
             }
             (Method::BigInt | Method::Integer, x) => {
                 let n = match x {
@@ -1296,6 +1775,15 @@ impl Run<'_> {
                     _ => number(n),
                 }
             }
+            (
+                Method::Datetime
+                | Method::Date
+                | Method::Time(_)
+                | Method::TimeTz(_)
+                | Method::Timestamp(_)
+                | Method::TimestampTz(_),
+                Json::String(s),
+            ) => Item::Datetime(Datetime::recognize(&s)?.convert(m)?),
             _ => return Err(PathError::Type),
         });
         Ok(())
@@ -1323,7 +1811,9 @@ impl Run<'_> {
                 };
                 let right = if *op == Bin::StartsWith {
                     match self.items(r, frame).as_deref() {
-                        Ok([Json::String(s)]) => vec![Json::String(s.clone())],
+                        Ok([Item::Json(Json::String(s))]) => {
+                            vec![Item::Json(Json::String(s.clone()))]
+                        }
                         _ => return Truth::Unknown,
                     }
                 } else {
@@ -1375,21 +1865,28 @@ impl Run<'_> {
 }
 
 /// Compares two items as a path does: null equals only null; items of other
-/// different kinds, and arrays and objects, do not compare.
-fn compare(op: Bin, a: &Json, b: &Json) -> Truth {
+/// different kinds, and arrays and objects, do not compare. Dates and
+/// times compare as [`Datetime::compare`] has it.
+fn compare(op: Bin, a: &Item, b: &Item) -> Truth {
     let truth = |b: bool| if b { Truth::True } else { Truth::False };
     if op == Bin::StartsWith {
         return match (a, b) {
-            (Json::String(a), Json::String(b)) => truth(a.starts_with(b.as_str())),
+            (Item::Json(Json::String(a)), Item::Json(Json::String(b))) => {
+                truth(a.starts_with(b.as_str()))
+            }
             _ => Truth::Unknown,
         };
     }
     let o = match (a, b) {
-        (Json::Null, Json::Null) => Ordering::Equal,
-        (Json::Null, _) | (_, Json::Null) => return truth(op == Bin::Ne),
-        (Json::Bool(a), Json::Bool(b)) => a.cmp(b),
-        (Json::Number(a), Json::Number(b)) => a.cmp_value(*b),
-        (Json::String(a), Json::String(b)) => a.cmp(b),
+        (Item::Json(Json::Null), Item::Json(Json::Null)) => Ordering::Equal,
+        (Item::Json(Json::Null), _) | (_, Item::Json(Json::Null)) => return truth(op == Bin::Ne),
+        (Item::Json(Json::Bool(a)), Item::Json(Json::Bool(b))) => a.cmp(b),
+        (Item::Json(Json::Number(a)), Item::Json(Json::Number(b))) => a.cmp_value(*b),
+        (Item::Json(Json::String(a)), Item::Json(Json::String(b))) => a.cmp(b),
+        (Item::Datetime(a), Item::Datetime(b)) => match a.compare(*b) {
+            Some(o) => o,
+            None => return Truth::Unknown,
+        },
         _ => return Truth::Unknown,
     };
     truth(match op {
@@ -1444,9 +1941,10 @@ mod tests {
 
     fn run(doc: &str, path: &str) -> String {
         let p = Path::parse(path).unwrap_or_else(|at| panic!("{path}: at {at}"));
-        let j = Json::parse(doc).unwrap();
-        match p.eval(&j, &[("x".into(), Json::Number(Decimal::from_int(2)))]) {
-            Ok(items) => Json::Array(items).to_string(),
+        let j = Item::Json(Json::parse(doc).unwrap());
+        let vars = [("x".into(), Item::Json(Json::Number(Decimal::from_int(2))))];
+        match p.eval(&j, &vars) {
+            Ok(items) => Json::Array(items.into_iter().map(Item::into_json).collect()).to_string(),
             Err(e) => alloc::format!("{e:?}"),
         }
     }
@@ -1622,6 +2120,281 @@ mod tests {
     }
 
     #[test]
+    fn finds_dates_and_times_as_postgresql_finds() {
+        // Each answer is PostgreSQL 17's jsonb_path_query_tz, with UTC as
+        // the time zone, as the SQL/JSON functions run paths; but for dates
+        // before 0001 or after 9999, which Kontor does not have.
+        let s = |t: &str| alloc::format!("\"{t}\"");
+        for (doc, path, want) in [
+            (s("2024-01-02"), "$.datetime()", r#"["2024-01-02"]"#),
+            (
+                s("2024-01-02 03:04:05"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05"]"#,
+            ),
+            (
+                s("2024-01-02T03:04:05"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05+02"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05+02:00"]"#,
+            ),
+            (s("03:04:05"), "$.datetime()", r#"["03:04:05"]"#),
+            (s("03:04:05+05:30"), "$.datetime()", r#"["03:04:05+05:30"]"#),
+            (s("03:04:05.123456789"), "$.datetime()", "Format"),
+            (s("2024-13-02"), "$.datetime()", "Format"),
+            (s("x"), "$.datetime()", "Format"),
+            ("1".into(), "$.datetime()", "Type"),
+            (s("2024-01-02"), "$.datetime().type()", r#"["date"]"#),
+            (
+                s("03:04:05"),
+                "$.datetime().type()",
+                r#"["time without time zone"]"#,
+            ),
+            (
+                s("03:04:05+05:30"),
+                "$.datetime().type()",
+                r#"["time with time zone"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05"),
+                "$.datetime().type()",
+                r#"["timestamp without time zone"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05+02"),
+                "$.datetime().type()",
+                r#"["timestamp with time zone"]"#,
+            ),
+            (s("03:04:05Z"), "$.datetime()", r#"["03:04:05+00:00"]"#),
+            (s("03:04:05+0530"), "$.datetime()", "Format"),
+            (s("03:04"), "$.datetime()", "Format"),
+            (s("3:04:05"), "$.datetime()", r#"["03:04:05"]"#),
+            (
+                s("2024-01-02T03:04:05Z"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05+00:00"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05 +02"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05+02:00"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05-08"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05-08:00"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05.5+02"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05.5+02:00"]"#,
+            ),
+            (s("24-01-02"), "$.datetime()", r#"["0024-01-02"]"#),
+            (s("2024-001-02"), "$.datetime()", r#"["2024-01-02"]"#),
+            (
+                s("2024-01-02 3:4:5"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05"]"#,
+            ),
+            (
+                s("2024-01-02T 03:04:05"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05"]"#,
+            ),
+            (
+                s("2024-01-02  03:04:05"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05"]"#,
+            ),
+            (s("2024-01-02t03:04:05"), "$.datetime()", "Format"),
+            (
+                s("2024-01-02 03:04:05+2"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05+02:00"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05+02:3"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05+02:03"]"#,
+            ),
+            (s("2024-01-02 03:04:05+02:30:00"), "$.datetime()", "Format"),
+            (s("2024-01-02 03:04:05 Z"), "$.datetime()", "Format"),
+            (
+                s("2024-01-02 03:04:05z"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05+00:00"]"#,
+            ),
+            (s("2024-01-02 03:04:05+00:60"), "$.datetime()", "Format"),
+            (s("03:04:05+15:59"), "$.datetime()", r#"["03:04:05+15:59"]"#),
+            (s("03:04:05+16"), "$.datetime()", "Format"),
+            (s("2024-01-02 03:04:05."), "$.datetime()", "Format"),
+            (
+                s("2024-01-02 03:04:05.000"),
+                "$.datetime()",
+                r#"["2024-01-02T03:04:05"]"#,
+            ),
+            (s("2024-02-30"), "$.datetime()", "Format"),
+            (s("24:00:00"), "$.datetime()", "Format"),
+            (s("2024-01-02 03:04:60"), "$.datetime()", "Format"),
+            (s("  2024-01-02  "), "$.datetime()", r#"["2024-01-02"]"#),
+            (s(" 03:04:05 "), "$.datetime()", r#"["03:04:05"]"#),
+            // PostgreSQL has these; Kontor's dates do not.
+            (s("12024-01-02"), "$.datetime()", "Range"),
+            (s("-2024-01-02"), "$.datetime()", "Range"),
+            (s("0000-01-01"), "$.datetime()", "Range"),
+            (
+                s("2024-01-02 03:04:05.678"),
+                "$.time()",
+                r#"["03:04:05.678"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05.678"),
+                "$.time(1)",
+                r#"["03:04:05.7"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05.678"),
+                "$.timestamp(0)",
+                r#"["2024-01-02T03:04:06"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05.123456"),
+                "$.time(7)",
+                r#"["03:04:05.123456"]"#,
+            ),
+            (
+                s("2024-01-02"),
+                "$.timestamp()",
+                r#"["2024-01-02T00:00:00"]"#,
+            ),
+            (
+                s("2024-01-02"),
+                "$.timestamp_tz()",
+                r#"["2024-01-02T00:00:00+00:00"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05"),
+                "$.timestamp_tz()",
+                r#"["2024-01-02T03:04:05+00:00"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05+02"),
+                "$.timestamp_tz()",
+                r#"["2024-01-02T03:04:05+02:00"]"#,
+            ),
+            (s("2024-01-02 03:04:05+02"), "$.date()", r#"["2024-01-02"]"#),
+            (s("2024-01-02 03:04:05+02"), "$.time()", r#"["01:04:05"]"#),
+            (
+                s("2024-01-02 03:04:05+02"),
+                "$.timestamp()",
+                r#"["2024-01-02T01:04:05"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05+02"),
+                "$.time_tz()",
+                r#"["01:04:05+00:00"]"#,
+            ),
+            (s("2024-01-02 03:04:05"), "$.time_tz()", "Format"),
+            (s("2024-01-02 03:04:05"), "$.date()", r#"["2024-01-02"]"#),
+            (s("03:04:05"), "$.time_tz()", r#"["03:04:05+00:00"]"#),
+            (s("03:04:05+02"), "$.time()", r#"["03:04:05"]"#),
+            (s("03:04:05+02"), "$.time_tz(2)", r#"["03:04:05+02:00"]"#),
+            (
+                s("03:04:05.678+02"),
+                "$.time_tz(0)",
+                r#"["03:04:06+02:00"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05.555+02"),
+                "$.timestamp_tz(1)",
+                r#"["2024-01-02T03:04:05.6+02:00"]"#,
+            ),
+            (s("03:04:05"), "$.date()", "Format"),
+            (s("2024-01-02"), "$.time()", "Format"),
+            (s("03:04:05"), "$.timestamp()", "Format"),
+            (
+                s("2024-12-31 23:59:59.95"),
+                "$.timestamp(1)",
+                r#"["2025-01-01T00:00:00"]"#,
+            ),
+            (s("23:59:59.95"), "$.time(1)", r#"["24:00:00"]"#),
+            (s("2024-01-02"), "$.datetime().datetime()", "Type"),
+            (s("2024-01-02"), "$.datetime().date()", "Type"),
+            (s("2024-01-02"), "$.datetime().keyvalue()", "Type"),
+            (s("2024-01-02"), "$.datetime().double()", "Type"),
+            (s("2024-01-02"), "$.datetime() + 1", "Type"),
+            (s("2024-01-02"), "$.datetime().size()", "[1]"),
+            (
+                r#"["2024-01-02"]"#.into(),
+                "$.datetime()",
+                r#"["2024-01-02"]"#,
+            ),
+            (
+                s("2024-01-02 03:04:05+02"),
+                "$.datetime().string()",
+                r#"["2024-01-02T03:04:05+02:00"]"#,
+            ),
+            (
+                r#"["2024-01-02", "2024-01-02 00:00:00", "2024-01-03"]"#.into(),
+                r#"$[*] ? (@.datetime() == "2024-01-02".datetime())"#,
+                r#"["2024-01-02", "2024-01-02 00:00:00"]"#,
+            ),
+            (
+                r#"["2024-01-02", "x"]"#.into(),
+                r#"strict $[*] ? (@.datetime() < "2024-01-03".datetime())"#,
+                r#"["2024-01-02"]"#,
+            ),
+        ] {
+            assert_eq!(run(&doc, path), want, "{doc} {path}");
+        }
+        for (path, want) in [
+            (
+                r#""2024-01-02".datetime() < "2024-01-02 00:00:01+00".datetime()"#,
+                "true",
+            ),
+            (
+                r#""2024-01-02".datetime() == "2024-01-02 02:00:00+02".datetime()"#,
+                "true",
+            ),
+            (
+                r#""2024-01-02".datetime() == "2024-01-02 00:00:00".datetime()"#,
+                "true",
+            ),
+            (
+                r#""2024-01-02 00:00:00".datetime() == "2024-01-02 00:00:00+00".datetime()"#,
+                "true",
+            ),
+            (
+                r#""03:00:00".datetime() == "03:00:00+00".datetime()"#,
+                "true",
+            ),
+            (
+                r#""03:00:00".datetime() < "03:00:00+01".datetime()"#,
+                "false",
+            ),
+            (
+                r#""03:00:00+01".datetime() == "02:00:00+00".datetime()"#,
+                "false",
+            ),
+            (r#""2024-01-02".datetime() < "03:00:00".datetime()"#, "null"),
+            (
+                r#""03:00:00+00".datetime() < "2024-01-02 03:00:00+00".datetime()"#,
+                "null",
+            ),
+            (r#""2024-01-02".datetime() == "2024-01-02""#, "null"),
+            (r#""2024-01-02".datetime() == null"#, "false"),
+            (r#""2024-01-02".datetime() != null"#, "true"),
+            (r#""2024-01-02".datetime() starts with "2""#, "null"),
+        ] {
+            assert_eq!(run("null", path), alloc::format!("[{want}]"), "{path}");
+        }
+    }
+
+    #[test]
     fn exists_as_postgresql_finds() {
         // PostgreSQL 17's JSON_EXISTS, with UNKNOWN ON ERROR: null is an
         // error.
@@ -1651,7 +2424,7 @@ mod tests {
                 .iter()
                 .map(|d| {
                     let p = Path::parse(path).unwrap();
-                    match p.exists(&Json::parse(d).unwrap(), &[]) {
+                    match p.exists(&Item::Json(Json::parse(d).unwrap()), &[]) {
                         Ok(true) => 't',
                         Ok(false) => 'f',
                         Err(_) => 'e',
@@ -1670,6 +2443,10 @@ mod tests {
                 r#"$."a"?(@ > 1 && @."b"."c"[*] == "x").keyvalue()"#,
             ),
             ("strict $[1 to last, 2]", "strict $[1 to last,2]"),
+            ("$.time(7)", "$.time(7)"),
+            ("$.timestamp_tz( 2 )", "$.timestamp_tz(2)"),
+            ("$.DATE().Datetime()", "$.date().datetime()"),
+            ("$.time_tz().timestamp()", "$.time_tz().timestamp()"),
             (
                 r#"$a + -1 * (2 - $."x y")"#,
                 r#"($"a" + -1 * (2 - $."x y"))"#,
@@ -1730,6 +2507,10 @@ mod tests {
     #[test]
     fn refuses_what_postgresql_refuses() {
         for path in [
+            "$.time(-1)",
+            "$.time(+1)",
+            "$.date(1)",
+            "$.datetime(\"yyyy-mm-dd\")",
             "$ ? (TRUE)",
             "$ ? (@ > 1 || @ == \"a\" && true)",
             "$ ? (@ > 1 is unknown)",

@@ -444,6 +444,17 @@ A path starts with `lax` (the default) or `strict`, then one expression:
 | `== != <> < <= > >=`, `&&`, `\|\|`, `!(...)`, `(...) is unknown`, `exists (...)`, `starts with` | Predicates: true, false or unknown. |
 | `.type()`, `.size()`, `.double()`, `.ceiling()`, `.floor()`, `.abs()`, `.keyvalue()` | Methods of SQL:2016. |
 | `.string()`, `.boolean()`, `.bigint()`, `.integer()`, `.number()`, `.decimal([p[, s]])` | Methods of SQL:2023, as PostgreSQL 17 has them. |
+| `.datetime()`, `.date()`, `.time([p])`, `.time_tz([p])`, `.timestamp([p])`, `.timestamp_tz([p])` | A date or time read from a string, of the kind `.datetime()` finds or as the method says, with `p` digits of seconds. |
+
+The date and time methods read a string as PostgreSQL does without a
+template: `2024-01-02`, `03:04:05[.ffffff]`, or both, separated by a space
+or `T`, with an offset (`+02`, `-05:30`, `Z`) or not. The items they make
+compare with each other, dates and timestamps on one side and times on the
+other, but not with strings; one without an offset counts as UTC, as do
+conversions between them, so `.date()` of `2024-01-02 01:00:00+02` is
+`2024-01-01`. In JSON they are strings in ISO 8601 form; `JSON_VALUE` gives
+them as SQL's dates and times (a time with an offset as text), and a date
+or time passed with `PASSING` is one.
 
 In lax mode an array is taken apart where an accessor needs its elements,
 a single item counts as an array of one, and a missing member or element
@@ -458,8 +469,9 @@ does; PostgreSQL keeps more. Text cannot hold `\u0000`, and arrays and
 objects nest at most 256 deep. `JSON_SERIALIZE` and `JSON(text)` give the
 text as `jsonb` prints it, where PostgreSQL's `json` keeps the text as it
 was written. In paths, `like_regex` is refused, since Kontor has no
-regular expressions, and so are PostgreSQL's `.**` accessor and the date and
-time methods (`.datetime()`, `.date()` and the like) for now; the `id`
+regular expressions, and so are PostgreSQL's `.**` accessor and
+`.datetime(template)`; dates before 0001 or after 9999 are errors; the
+time zone is always UTC, as PostgreSQL's is when set to it; and the `id`
 that `.keyvalue()` gives numbers the objects it is applied to from 0, where
 PostgreSQL gives a position in its storage.
 

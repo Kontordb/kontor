@@ -1032,6 +1032,26 @@ fn json_paths() {
             "SELECT id FROM f.docs WHERE JSON_EXISTS(doc, '$ ? (@.a == 1)') ORDER BY id",
             "1\n4",
         ),
+        (
+            r#"SELECT JSON_VALUE(jsonb '"2024-01-02 03:04:05.5"', '$.datetime()'), JSON_VALUE(jsonb '"2024-01-02 03:04:05+02"', '$.datetime()'), JSON_VALUE(jsonb '"03:04:05+05:30"', '$.datetime()'), JSON_VALUE(jsonb '"2024-01-02"', '$.datetime()' RETURNING jsonb) FROM f.one"#,
+            r#"2024-01-02 03:04:05.5|2024-01-02 01:04:05+00|03:04:05+05:30|"2024-01-02""#,
+        ),
+        (
+            r#"SELECT JSON_VALUE(jsonb '"2024-01-02"', '$.datetime()' RETURNING int), JSON_VALUE(jsonb '"2024-01-02"', '$.datetime()' RETURNING int DEFAULT -1 ON ERROR), JSON_VALUE(jsonb '"03:04:05"', '$.datetime()' RETURNING timestamp), JSON_VALUE(jsonb '"03:04:05"', '$.datetime()' RETURNING date), JSON_VALUE(jsonb '"2024-01-02"', '$.datetime()' RETURNING time), JSON_VALUE(jsonb '"2024-01-02 03:04:05"', '$.datetime()' RETURNING time) FROM f.one"#,
+            "NULL|-1|NULL|NULL|NULL|03:04:05",
+        ),
+        (
+            r#"SELECT JSON_VALUE(jsonb '"2024-01-02 03:04:05"', '$.datetime()' RETURNING date), JSON_VALUE(jsonb '"2024-01-02"', '$.datetime()' RETURNING timestamp), JSON_VALUE(jsonb '"2024-01-02 03:04:05+02"', '$.datetime()' RETURNING timestamp), JSON_VALUE(jsonb '"2024-01-02 03:04:05+02"', '$.datetime()' RETURNING timestamptz), JSON_QUERY(jsonb '"2024-01-02 03:04:05"', '$.datetime()') FROM f.one"#,
+            r#"2024-01-02|2024-01-02 00:00:00|2024-01-02 01:04:05|2024-01-02 01:04:05+00|"2024-01-02T03:04:05""#,
+        ),
+        (
+            r#"SELECT JSON_VALUE(jsonb '"2024-01-02 03:04:05+02"', '$.time_tz()'), JSON_VALUE(jsonb '"03:04:05+02"', '$.time_tz()' RETURNING time), JSON_QUERY(jsonb '"2024-01-02 03:04:05+02"', '$.time()') FROM f.one"#,
+            r#"01:04:05+00|03:04:05|"01:04:05""#,
+        ),
+        (
+            r#"SELECT JSON_EXISTS(jsonb '"2024-01-02"', '$.datetime() == $d' PASSING DATE '2024-01-02' AS d), JSON_EXISTS(jsonb '"2024-01-02 03:00:00+02"', '$ ? (@.datetime() == $t)' PASSING TIMESTAMPTZ '2024-01-02 01:00:00+00' AS t), JSON_QUERY(jsonb '1', '$d' PASSING DATE '2024-01-02' AS d), JSON_VALUE(jsonb '1', '$t.type()' PASSING TIMESTAMP '2024-01-02 03:04:05' AS t), JSON_QUERY(jsonb '1', '$t' PASSING TIMESTAMPTZ '2024-01-02 03:04:05+02' AS t), JSON_EXISTS(jsonb '["2024-01-02 03:04:05+02"]', '$[*] ? (@.datetime() < "2024-01-03".datetime())') FROM f.one"#,
+            r#"true|true|"2024-01-02"|timestamp without time zone|"2024-01-02T01:04:05+00:00"|true"#,
+        ),
     ] {
         assert_eq!(db.show(sql).join("\n"), want, "{sql}");
     }

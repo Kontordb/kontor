@@ -21,9 +21,11 @@ Decision IDs (`D-n`) refer to the specification,
 - SQL/JSON path queries: `JSON_EXISTS`, `JSON_VALUE` and `JSON_QUERY`, with
   `PASSING`, `RETURNING`, wrappers, quotes, `ON EMPTY` and `ON ERROR`, over
   the SQL/JSON path language in lax and strict modes, with filters,
-  arithmetic and the item methods of SQL:2023 other than those of dates and
-  times. Paths are read and printed as PostgreSQL 17 reads and prints them,
-  and the differential tests generate them.
+  arithmetic and the item methods of SQL:2023, those of dates and times
+  among them (`.datetime()` without a template, `.date()`, `.time()`,
+  `.time_tz()`, `.timestamp()`, `.timestamp_tz()`). Paths are read and
+  printed as PostgreSQL 17 reads and prints them, and the differential tests
+  generate them.
 - Indexes over expressions, such as paths into JSON: `CREATE [UNIQUE] INDEX
   ... (JSON_VALUE(doc, '$.sku'), (CAST(doc ->> 'n' AS INT)))`. A query that
   compares the same expression with a value reads only the index's range.

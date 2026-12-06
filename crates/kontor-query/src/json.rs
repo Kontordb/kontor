@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use kontor_ir::json::Json;
-use kontor_ir::path::PathError;
+use kontor_ir::path::{Datetime, Item, PathError};
 use kontor_ir::value::{self, Decimal};
 use kontor_ir::{JsonKind, Op, Type, Value, Wrapper};
 
@@ -204,7 +204,7 @@ pub(crate) fn query(q: &JsonCall, env: &Env<'_>) -> Result<Value, QueryError> {
 }
 
 /// The values of a path's variables, by name.
-type Vars = Vec<(String, Json)>;
+type Vars = Vec<(String, Item)>;
 
 /// The JSON a function or `JSON_TABLE` reads, and its variables; none for
 /// null.
@@ -212,7 +212,7 @@ fn input(
     of: &Expr,
     passing: &[(String, Expr)],
     env: &Env<'_>,
-) -> Result<Option<(Json, Vars)>, QueryError> {
+) -> Result<Option<(Item, Vars)>, QueryError> {
     // Text that is not JSON is an error whatever `ON ERROR` says, as in
     // PostgreSQL.
     let doc = match eval(of, env)? {
@@ -223,16 +223,24 @@ fn input(
     };
     let mut vars = Vec::new();
     for (name, e) in passing {
-        vars.push((name.clone(), to_json(&eval(e, env)?)?));
+        // Dates and times are a path's dates and times.
+        let item = match eval(e, env)? {
+            Value::Date(d) => Item::Datetime(Datetime::Date(d)),
+            Value::Time(t) => Item::Datetime(Datetime::Time(t)),
+            Value::Timestamp(t) => Item::Datetime(Datetime::Timestamp(t)),
+            Value::TimestampTz(t) => Item::Datetime(Datetime::TimestampTz(t, 0)),
+            v => Item::Json(to_json(&v)?),
+        };
+        vars.push((name.clone(), item));
     }
-    Ok(Some((doc, vars)))
+    Ok(Some((Item::Json(doc), vars)))
 }
 
 /// What `q` finds in `doc`, with `ON EMPTY` and `ON ERROR` applied.
 fn apply(
     q: &Spec,
-    doc: &Json,
-    vars: &[(String, Json)],
+    doc: &Item,
+    vars: &[(String, Item)],
     env: &Env<'_>,
 ) -> Result<Value, QueryError> {
     let found = (|| {
@@ -261,10 +269,10 @@ fn apply(
                     Wrapper::Unconditional => true,
                 };
                 let j = if wrap {
-                    Json::Array(items)
+                    Json::Array(items.into_iter().map(Item::into_json).collect())
                 } else {
-                    let [j] = <[Json; 1]>::try_from(items).map_err(|_| QueryError::Shape)?;
-                    j
+                    let [j] = <[Item; 1]>::try_from(items).map_err(|_| QueryError::Shape)?;
+                    j.into_json()
                 };
                 Found::Value(as_type(j, omit_quotes, &q.returning)?)
             }
@@ -299,8 +307,8 @@ pub(crate) fn table(t: &Table, env: &Env<'_>) -> Result<Vec<Row>, QueryError> {
 fn level(
     t: &Table,
     columns: &[TableColumn],
-    item: &Json,
-    vars: &[(String, Json)],
+    item: &Item,
+    vars: &[(String, Item)],
     i: usize,
     env: &Env<'_>,
 ) -> Result<Vec<Row>, QueryError> {
@@ -359,8 +367,16 @@ fn fail(q: &Spec, f: &Fail, error: QueryError, env: &Env<'_>) -> Result<Value, Q
 }
 
 /// The scalar `JSON_VALUE` finds, as its type: JSON null is null, and
-/// other types read the scalar's text, as PostgreSQL's do.
-fn scalar(j: &Json, ty: &Type) -> Result<Value, QueryError> {
+/// other types read the scalar's text, as PostgreSQL's do. A date or time
+/// is cast.
+fn scalar(item: &Item, ty: &Type) -> Result<Value, QueryError> {
+    let j = match item {
+        Item::Datetime(d) if *ty == Type::Json => {
+            return Ok(Value::Json(Json::String(d.to_string())));
+        }
+        Item::Datetime(d) => return value::cast(d.value(ty), ty, true).map_err(QueryError::from),
+        Item::Json(j) => j,
+    };
     let text = match j {
         Json::Null => return Ok(Value::Null),
         Json::Array(_) | Json::Object(_) => return Err(QueryError::Shape),

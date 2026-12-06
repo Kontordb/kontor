@@ -151,6 +151,8 @@ const DOCS: &[&str] = &[
     "{}",
     r#"{"a": "1", "x": [false, 1.0]}"#,
     r#"[{"a": 2}, null, -1.5]"#,
+    r#"{"a": "2024-01-02", "b": "2024-01-02 03:04:05.678+02", "x": ["03:04:05", "2024-02-30"]}"#,
+    r#"["2024-01-02T10:00:00", "23:59:59.95", "2023-12-31", "12:00:00-03:30", "x"]"#,
 ];
 const FLOATS: &[&str] = &["0.5", "-1.25", "3", "1000", "0", "0.1", "-7.5", "2.25"];
 
@@ -721,6 +723,19 @@ impl Gen<'_> {
                 ),
                 13 => ".decimal(4, 1)".to_owned(),
                 14 => format!(".keyvalue().{}", self.rng.pick(&["key", "value"])),
+                15 | 16 => (*self.rng.pick(&[
+                    ".datetime()",
+                    ".date()",
+                    ".time()",
+                    ".time(1)",
+                    ".time_tz()",
+                    ".timestamp()",
+                    ".timestamp(0)",
+                    ".timestamp_tz()",
+                    ".datetime().type()",
+                    ".datetime().string()",
+                ]))
+                .to_owned(),
                 _ => continue,
             };
             p.push_str(&step);
@@ -752,7 +767,18 @@ impl Gen<'_> {
             0..=2 => {
                 let cmp = *self.rng.pick(&["==", "!=", "<", "<=", ">", ">=", "<>"]);
                 let lit = *self.rng.pick(&[
-                    "1", "2.5", "0", "\"a\"", "\"x\"", "true", "null", "$.a", "@",
+                    "1",
+                    "2.5",
+                    "0",
+                    "\"a\"",
+                    "\"x\"",
+                    "true",
+                    "null",
+                    "$.a",
+                    "@",
+                    "\"2024-01-02\".datetime()",
+                    "\"12:00:00+01\".datetime()",
+                    "\"2024-01-02 03:00:00\".datetime()",
                 ]);
                 let lit = if lit == "@" && !filter { "1" } else { lit };
                 let lit = if var && self.rng.chance(20) {
