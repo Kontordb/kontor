@@ -70,11 +70,14 @@ pub enum Label {
     Ir,
     /// A delegation window's entry key (D-126).
     Window,
+    /// What a delegation binds: its sealed keys, the delegate's key, an
+    /// enclave's measurement (D-7).
+    Delegation,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -108,6 +111,7 @@ impl Label {
         Self::Schema,
         Self::Ir,
         Self::Window,
+        Self::Delegation,
     ];
 
     /// The label's registered string.
@@ -146,6 +150,7 @@ impl Label {
             Self::Schema => "kontor/v1/schema",
             Self::Ir => "kontor/v1/ir",
             Self::Window => "kontor/v1/window",
+            Self::Delegation => "kontor/v1/delegation",
         }
     }
 }

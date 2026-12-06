@@ -149,6 +149,89 @@ pub enum Body<S: CipherSuite> {
     /// Retires a partition whose rows were moved elsewhere (D-81): nothing
     /// is written there from here on, and members destroy its keys.
     Retire(PartitionId),
+    /// Delegates a partition's windows to a delegate (D-7, D-126), or
+    /// changes what it delegated before.
+    Delegate(Delegation<S::Digest>),
+    /// Ends a delegation early. Its keys open what was written in its
+    /// windows until the epoch rotates, so the client rotates it too.
+    EndDelegation(AuthorId, PartitionId),
+}
+
+/// The most windows one delegation spans: 31 days of hours.
+pub const MAX_WINDOWS: u64 = 31 * 24;
+
+/// A delegation (D-7, D-126): which windows of a partition a delegate may
+/// read, and whether it may write in them. It holds the keys of those
+/// windows only, which the delegating admin sealed to it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Delegation<D> {
+    /// The delegate, a principal with the delegate role.
+    pub delegate: AuthorId,
+    /// The partition.
+    pub partition: PartitionId,
+    /// The first window.
+    pub first: u64,
+    /// The last window.
+    pub last: u64,
+    /// Whether it may write, in those windows only.
+    pub write: bool,
+    /// The hash of the sealed keys it was given.
+    pub keys: D,
+    /// The hash of the measurement of the attested code the keys were
+    /// sealed to, when they were (D-5).
+    pub enclave: Option<D>,
+}
+
+impl<D: DigestBytes> Delegation<D> {
+    /// Whether it covers window `w`.
+    pub const fn covers(&self, w: u64) -> bool {
+        self.first <= w && w <= self.last
+    }
+
+    fn write(&self, w: &mut Writer) {
+        w.put(&self.delegate.to_bytes())
+            .put(&self.partition.to_bytes())
+            .put(&self.first.to_be_bytes())
+            .put(&self.last.to_be_bytes())
+            .u8(u8::from(self.write))
+            .put(self.keys.as_ref());
+        match &self.enclave {
+            None => {
+                w.u8(0);
+            }
+            Some(m) => {
+                w.u8(1).put(m.as_ref());
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, KvError> {
+        let digest = |r: &mut Reader<'_>| D::from_slice(r.take(D::LEN)?).ok_or(KvError::Corrupt);
+        let delegate = AuthorId::from_bytes(r.array()?);
+        let partition = PartitionId::from_bytes(r.array()?);
+        let first = u64::from_be_bytes(r.array()?);
+        let last = u64::from_be_bytes(r.array()?);
+        let write = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(KvError::Corrupt),
+        };
+        let keys = digest(r)?;
+        let enclave = match r.u8()? {
+            0 => None,
+            1 => Some(digest(r)?),
+            _ => return Err(KvError::Corrupt),
+        };
+        Ok(Self {
+            delegate,
+            partition,
+            first,
+            last,
+            write,
+            keys,
+            enclave,
+        })
+    }
 }
 
 /// Where the statements are that made the domain's tables. Everyone who can
@@ -353,6 +436,10 @@ impl<S: CipherSuite> Body<S> {
             Self::Retire(p) => {
                 w.u8(23).put(&p.to_bytes());
             }
+            Self::Delegate(d) => d.write(w.u8(24)),
+            Self::EndDelegation(id, p) => {
+                w.u8(25).put(&id.to_bytes()).put(&p.to_bytes());
+            }
         }
         Ok(())
     }
@@ -470,6 +557,11 @@ impl<S: CipherSuite> Body<S> {
                     .ok_or(KvError::Corrupt)?,
             }),
             23 => Self::Retire(PartitionId::from_bytes(r.array()?)),
+            24 => Self::Delegate(Delegation::read(r)?),
+            25 => Self::EndDelegation(
+                AuthorId::from_bytes(r.array()?),
+                PartitionId::from_bytes(r.array()?),
+            ),
             _ => return Err(KvError::Corrupt),
         })
     }
@@ -581,6 +673,7 @@ pub struct Control<S: CipherSuite> {
     requests: BTreeMap<AuthorId, Vec<u8>>,
     passes: BTreeMap<S::Digest, LogTime>,
     schema: Option<Schema<S::Digest>>,
+    delegations: BTreeMap<(AuthorId, PartitionId), Delegation<S::Digest>>,
 }
 
 /// A principal's ID: its key ID.
@@ -619,6 +712,7 @@ impl<S: CipherSuite> Control<S> {
             requests: BTreeMap::new(),
             passes: BTreeMap::new(),
             schema: None,
+            delegations: BTreeMap::new(),
         }
     }
 
@@ -757,6 +851,46 @@ impl<S: CipherSuite> Control<S> {
             .ok_or(KvError::Unauthorized)
     }
 
+    /// What `delegate` was delegated of partition `p`, unless it ended.
+    pub fn delegation(
+        &self,
+        delegate: &AuthorId,
+        p: &PartitionId,
+    ) -> Option<&Delegation<S::Digest>> {
+        self.delegations.get(&(*delegate, *p))
+    }
+
+    /// Every delegation in effect.
+    pub fn delegations(&self) -> impl Iterator<Item = &Delegation<S::Digest>> {
+        self.delegations.values()
+    }
+
+    /// The key of a principal that may submit transactions: a writer, or a
+    /// delegate, whose delegation [`Self::delegated_writer`] checks.
+    pub fn submitter(&self, id: &AuthorId) -> Result<&sig::VerifyingKey<S>, KvError> {
+        self.active(id, &[Role::Member, Role::Admin, Role::Delegate])
+            .map(|p| &p.key)
+            .ok_or(KvError::Unauthorized)
+    }
+
+    /// The key of a delegate that may write to partition `p` in window `w`
+    /// (D-7): its delegation is in effect, allows writes, and covers `w`.
+    pub fn delegated_writer(
+        &self,
+        id: &AuthorId,
+        p: &PartitionId,
+        w: u64,
+    ) -> Result<&sig::VerifyingKey<S>, KvError> {
+        let key = self
+            .active(id, &[Role::Delegate])
+            .map(|p| &p.key)
+            .ok_or(KvError::Unauthorized)?;
+        match self.delegation(id, p) {
+            Some(d) if d.write && d.covers(w) => Ok(key),
+            _ => Err(KvError::Unauthorized),
+        }
+    }
+
     /// The key of a principal that may rebuild (D-145).
     pub fn rebuilder(&self, id: &AuthorId) -> Result<&sig::VerifyingKey<S>, KvError> {
         self.writer(id)
@@ -877,6 +1011,17 @@ impl<S: CipherSuite> Control<S> {
                 true
             }
             Body::Retire(p) => self.partitions.get(p).is_some_and(|c| !c.retired),
+            Body::Delegate(d) => {
+                self.active(&d.delegate, &[Role::Delegate])
+                    .ok_or(KvError::Unauthorized)?;
+                if d.first > d.last || d.last.saturating_sub(d.first) >= MAX_WINDOWS {
+                    return Err(KvError::TooLarge);
+                }
+                self.partitions
+                    .get(&d.partition)
+                    .is_some_and(|c| !c.retired)
+            }
+            Body::EndDelegation(id, p) => self.delegations.contains_key(&(*id, *p)),
             Body::ShredComplete { partition, .. } | Body::Schema(Schema { partition, .. }) => {
                 self.partitions.contains_key(partition)
             }
@@ -994,6 +1139,7 @@ impl<S: CipherSuite> Control<S> {
                 let p = self.principals.get_mut(id).ok_or(KvError::Missing)?;
                 p.revoked.get_or_insert(e.pos);
                 self.shred_grants.remove(id);
+                self.delegations.retain(|(d, _), _| d != id);
             }
             Body::ShredGrant(id) => {
                 self.active(id, &[Role::Admin])
@@ -1086,6 +1232,13 @@ impl<S: CipherSuite> Control<S> {
             Body::Retire(p) => {
                 let c = self.partitions.get_mut(p).ok_or(KvError::Missing)?;
                 c.retired = true;
+                self.delegations.retain(|(_, q), _| q != p);
+            }
+            Body::Delegate(d) => {
+                self.delegations.insert((d.delegate, d.partition), *d);
+            }
+            Body::EndDelegation(id, p) => {
+                self.delegations.remove(&(*id, *p));
             }
             Body::Request(m) => {
                 self.requests.insert(e.signer, m.clone());

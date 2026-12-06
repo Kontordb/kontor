@@ -29,6 +29,9 @@ pub enum RecordContent {
         /// The shredded generation.
         subject: SubjectRef,
     },
+    /// For a delegate: written outside its windows, or a subject row it was
+    /// not given (D-126, D-180).
+    OutOfScope,
 }
 
 /// One record of a transaction.
@@ -54,15 +57,31 @@ pub fn open_entries<S: CipherSuite>(
             return Err(KvError::Corrupt);
         };
         let ct = entry.ciphertext().clone();
-        let n = keys
-            .window(partition, addr.epoch, addr.window)
-            .ok_or(KvError::KeyCustody)?;
-        let opened = entry.open(&n)?;
+        let out_of_scope = |out: &mut Vec<TxRecord>, ct| {
+            if !keys.delegated(partition) {
+                return Err(KvError::KeyCustody);
+            }
+            out.push(TxRecord {
+                addr,
+                ct,
+                content: RecordContent::OutOfScope,
+            });
+            Ok(())
+        };
+        let Some(n) = keys.window(partition, addr.epoch, addr.window) else {
+            out_of_scope(&mut out, ct)?;
+            continue;
+        };
+        let opened = entry.open(n.get())?;
         let subject = opened.subject();
         let opened = match subject {
             Some(s) if opened.needs_subject_key() => {
                 match keys.subject_window(partition, addr.epoch, addr.window, s) {
                     Some(k) => opened.open_subject(&k)?,
+                    None if keys.delegated(partition) => {
+                        out_of_scope(&mut out, ct)?;
+                        continue;
+                    }
                     None => {
                         out.push(TxRecord {
                             addr,

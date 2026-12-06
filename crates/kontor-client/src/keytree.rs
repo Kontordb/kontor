@@ -38,6 +38,11 @@ pub enum LeafLabel {
     RekeyedStructure(PartitionId, Epoch, u32),
     /// A subject key generation (D-192).
     Subject(PartitionId, [u8; 16], u32),
+    /// A delegated window's entry key `N_e,w` (D-126), given while the
+    /// partition had been re-keyed `n` times.
+    Window(PartitionId, Epoch, u64, u32),
+    /// A delegated structure key `S_e`, likewise.
+    DelegatedStructure(PartitionId, Epoch, u32),
 }
 
 impl LeafLabel {
@@ -48,7 +53,9 @@ impl LeafLabel {
             | Self::Epoch(p, _)
             | Self::RekeyedEntry(p, ..)
             | Self::RekeyedStructure(p, ..)
-            | Self::Subject(p, ..) => *p,
+            | Self::Subject(p, ..)
+            | Self::Window(p, ..)
+            | Self::DelegatedStructure(p, ..) => *p,
         }
     }
 
@@ -69,6 +76,16 @@ impl LeafLabel {
             Self::Subject(p, tag, g) => {
                 w.u8(5).put(&p.to_bytes()).put(tag).u32(*g);
             }
+            Self::Window(p, e, window, n) => {
+                w.u8(6)
+                    .put(&p.to_bytes())
+                    .put(&e.to_be_bytes())
+                    .put(&window.to_be_bytes())
+                    .u32(*n);
+            }
+            Self::DelegatedStructure(p, e, n) => {
+                w.u8(7).put(&p.to_bytes()).put(&e.to_be_bytes()).u32(*n);
+            }
         }
     }
 
@@ -81,6 +98,8 @@ impl LeafLabel {
             3 => Self::RekeyedEntry(p(r)?, e(r)?, r.u32()?),
             4 => Self::RekeyedStructure(p(r)?, e(r)?, r.u32()?),
             5 => Self::Subject(p(r)?, r.array()?, r.u32()?),
+            6 => Self::Window(p(r)?, e(r)?, u64::from_be_bytes(r.array()?), r.u32()?),
+            7 => Self::DelegatedStructure(p(r)?, e(r)?, r.u32()?),
             _ => return Err(KvError::Corrupt),
         })
     }
@@ -303,8 +322,10 @@ fn unwrap_leaf<S: CipherSuite>(
     Ok(match label {
         LeafLabel::Blinding(_) => LeafKey::Blinding(u(k, ad, c)?),
         LeafLabel::Epoch(..) => LeafKey::Epoch(u(k, ad, c)?),
-        LeafLabel::RekeyedEntry(..) => LeafKey::Entry(u(k, ad, c)?),
-        LeafLabel::RekeyedStructure(..) => LeafKey::Structure(u(k, ad, c)?),
+        LeafLabel::RekeyedEntry(..) | LeafLabel::Window(..) => LeafKey::Entry(u(k, ad, c)?),
+        LeafLabel::RekeyedStructure(..) | LeafLabel::DelegatedStructure(..) => {
+            LeafKey::Structure(u(k, ad, c)?)
+        }
         LeafLabel::Subject(..) => LeafKey::Subject(u(k, ad, c)?),
     })
 }

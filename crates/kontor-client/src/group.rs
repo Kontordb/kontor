@@ -223,7 +223,10 @@ fn take<S: CipherSuite>(
         LeafLabel::RekeyedEntry(p, _, n) | LeafLabel::RekeyedStructure(p, _, n) => {
             n > keys.rekey(&p)
         }
-        LeafLabel::Blinding(_) | LeafLabel::Subject(..) => false,
+        LeafLabel::Blinding(_)
+        | LeafLabel::Subject(..)
+        | LeafLabel::Window(..)
+        | LeafLabel::DelegatedStructure(..) => false,
     };
     // Another member was first with a key this client has also made.
     let late = m.fresh.remove(&label);

@@ -54,7 +54,10 @@ impl<'a, S: CipherSuite> Keys<'a, S> {
         }
         match self.tree.get(&LeafLabel::Epoch(p, e)) {
             Some(LeafKey::Epoch(k)) => Some(KeyRef::Derived(k.structure_key(p))),
-            _ => None,
+            _ => match self.tree.get(&LeafLabel::DelegatedStructure(p, e, n)) {
+                Some(LeafKey::Structure(k)) => Some(KeyRef::Held(k)),
+                _ => None,
+            },
         }
     }
 
@@ -86,8 +89,31 @@ impl<'a, S: CipherSuite> Keys<'a, S> {
 
     /// `N_e,w`: the entry key of a record submitted in epoch `e` and
     /// delegation window `w` (doc 14 §12).
-    pub fn window(&self, p: PartitionId, e: Epoch, w: u64) -> Option<EntryKey<S>> {
-        Some(self.entry(p, e)?.get().window(w))
+    pub fn window(&self, p: PartitionId, e: Epoch, w: u64) -> Option<KeyRef<'a, EntryKey<S>>> {
+        if let Some(n) = self.entry(p, e) {
+            return Some(KeyRef::Derived(n.get().window(w)));
+        }
+        // A delegate holds only its windows' keys.
+        let n = self.tree.rekey(&p);
+        match self.tree.get(&LeafLabel::Window(p, e, w, n)) {
+            Some(LeafKey::Entry(k)) => Some(KeyRef::Held(k)),
+            _ => None,
+        }
+    }
+
+    /// Whether this client is a delegate of partition `p`: it holds window
+    /// keys there, and no epoch key. What lies outside its windows is out
+    /// of its scope, not missing.
+    pub fn delegated(&self, p: PartitionId) -> bool {
+        let mut window = false;
+        for (l, _) in self.tree.iter() {
+            match l {
+                LeafLabel::Epoch(q, _) | LeafLabel::RekeyedEntry(q, ..) if *q == p => return false,
+                LeafLabel::Window(q, ..) if *q == p => window = true,
+                _ => {}
+            }
+        }
+        window
     }
 
     /// The key of a subject's records in that window.
@@ -98,6 +124,6 @@ impl<'a, S: CipherSuite> Keys<'a, S> {
         w: u64,
         s: SubjectRef,
     ) -> Option<EntryKey<S>> {
-        Some(self.window(p, e, w)?.for_subject(self.subject(p, s)?))
+        Some(self.window(p, e, w)?.get().for_subject(self.subject(p, s)?))
     }
 }

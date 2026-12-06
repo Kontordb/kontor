@@ -1094,7 +1094,7 @@ where
     /// The delegation window the node is likely ordering in: its time as
     /// last learned, moved on by the device's clock; without either, the
     /// time of the partition's newest commit.
-    fn window_now(&self, p: PartitionId) -> u64 {
+    pub(crate) fn window_now(&self, p: PartitionId) -> u64 {
         let device = self.local.clock.as_ref().and_then(|c| c.now().ok());
         let device = device.map(|d| d.to_millis());
         let t = match (self.local.node_time, device) {
@@ -1156,7 +1156,7 @@ where
             &committed,
             location,
             (epoch, window),
-            &n,
+            n.get(),
             (submitter.id(), submitter.key()),
             &limits,
             &mut self.local.entropy,
@@ -1489,7 +1489,7 @@ where
             let tx = self.view(p, v).await?;
             let target = tx.records.first().and_then(|r| match &r.content {
                 RecordContent::Known { record, .. } => record.shred_target(),
-                RecordContent::Hidden { .. } => None,
+                RecordContent::Hidden { .. } | RecordContent::OutOfScope => None,
             });
             if let Some(t) = target {
                 let subjects = self.local.subjects(p);
@@ -1613,6 +1613,23 @@ where
                     self.shredded(p, *subject)?;
                 }
             }
+            if tx
+                .records
+                .iter()
+                .any(|r| r.content == RecordContent::OutOfScope)
+            {
+                // A delegate cannot read what was written outside its
+                // windows: the rows it wrote read as absent from here on, not
+                // as their older values.
+                let k = Keys::new(&self.local.keys);
+                let b = k.blinding(p).ok_or(KvError::KeyCustody)?;
+                let written = &tx.statement.statement().write_set;
+                for (key, row) in &mut rows {
+                    if written.binary_search(&b.blind(Blind::Row, key)).is_ok() {
+                        row.value = None;
+                    }
+                }
+            }
             apply_tx(&mut rows, &tx, &in_range);
         }
         Ok(rows)
@@ -1679,6 +1696,23 @@ where
         Ok((rows, end))
     }
 
+    /// A row a delegate cannot read reads as absent, never as an older value
+    /// (D-126). Anyone else is missing a key.
+    fn out_of_scope(
+        &self,
+        p: PartitionId,
+        key: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<Row>), KvError> {
+        if !Keys::new(&self.local.keys).delegated(p) {
+            return Err(KvError::KeyCustody);
+        }
+        let row = Row {
+            value: None,
+            subject: None,
+        };
+        Ok((key, Some(row)))
+    }
+
     /// A row whose subject key is not held is gone if the subject was
     /// shredded. Otherwise this client was never given the key, and must not
     /// take the row for a missing one.
@@ -1711,13 +1745,16 @@ where
                     None => self.view(p, pos).await?.statement.records(),
                 };
                 let k = Keys::new(&self.local.keys);
-                let n = k.window(p, addr.epoch, addr.window);
-                let opened = entry.open(&n.ok_or(KvError::KeyCustody)?)?;
+                let Some(n) = k.window(p, addr.epoch, addr.window) else {
+                    return self.out_of_scope(p, key);
+                };
+                let opened = entry.open(n.get())?;
                 let subject = opened.subject();
                 let opened = match subject {
                     Some(s) if opened.needs_subject_key() => {
                         match k.subject_window(p, addr.epoch, addr.window, s) {
                             Some(sk) => opened.open_subject(&sk)?,
+                            None if k.delegated(p) => return self.out_of_scope(p, key),
                             None => return self.shredded(p, s).map(|()| (key, None)),
                         }
                     }
@@ -1743,6 +1780,9 @@ where
             } => {
                 let k = Keys::new(&self.local.keys);
                 let opened = match subject {
+                    // Merged values are sealed under the epoch's key, which
+                    // a delegate does not hold.
+                    None if k.delegated(p) => return self.out_of_scope(p, key),
                     None => entry.open(k.entry(p, epoch).ok_or(KvError::KeyCustody)?.get())?,
                     Some(s) => match k.subject_entry(p, epoch, s) {
                         Some(sk) => entry.open(&sk)?,

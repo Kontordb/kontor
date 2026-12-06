@@ -197,8 +197,8 @@ impl<S: CipherSuite> Rewrites<S> {
                 || link.log_time != old.link.log_time
                 || link.control != old.link.control
                 || *mapped != (v, *old.manifest.hash(), *vm.hash())
-                || (nm.location, nm.author, nm.seq, nm.epoch)
-                    != (om.location, om.author, om.seq, om.epoch)
+                || (nm.location, nm.author, nm.seq, nm.epoch, nm.window)
+                    != (om.location, om.author, om.seq, om.epoch, om.window)
                 || vm.signed().statement_hash() != old.manifest.signed().statement_hash()
             {
                 return Err(KvError::Corrupt);

@@ -162,10 +162,10 @@ where
                         subject: Some(s), ..
                     } => k
                         .subject(p, *s)
-                        .map(|sec| (old.for_subject(sec), new.for_subject(sec))),
+                        .map(|sec| (old.get().for_subject(sec), new.for_subject(sec))),
                     _ => None,
                 };
-                cts.push(entry.reseal(&old, &new, pair.as_ref().map(|(a, b)| (a, b)))?);
+                cts.push(entry.reseal(old.get(), &new, pair.as_ref().map(|(a, b)| (a, b)))?);
             }
             let envelope = checked.statement.signed().clone();
             let built = repack(
@@ -356,7 +356,10 @@ where
             match l {
                 // Nothing there is to be read any more.
                 l if self.retired(l.partition()) => doomed.push(*l),
-                LeafLabel::RekeyedEntry(p, _, m) | LeafLabel::RekeyedStructure(p, _, m)
+                LeafLabel::RekeyedEntry(p, _, m)
+                | LeafLabel::RekeyedStructure(p, _, m)
+                | LeafLabel::Window(p, _, _, m)
+                | LeafLabel::DelegatedStructure(p, _, m)
                     if *m < rekeys(p) =>
                 {
                     doomed.push(*l)

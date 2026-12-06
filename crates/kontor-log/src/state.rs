@@ -255,14 +255,22 @@ impl<S: CipherSuite> LogState<S> {
         if m.window != log_time.window() {
             return Err(KvError::RetiredEpoch);
         }
-        self.control.writer(&manifest.signed().submitter())?;
-        match s.kind {
-            TxKind::Shred => {
-                self.control.shredder(&s.author)?;
+        // A delegate writes only in the windows of its delegation, and
+        // authors only what it submits itself (D-7).
+        let submitter = manifest.signed().submitter();
+        if self.control.writer(&submitter).is_err() {
+            self.control.delegated_writer(&submitter, &p, m.window)?;
+        }
+        if self.control.writer(&s.author).is_err() {
+            self.control.delegated_writer(&s.author, &p, m.window)?;
+            if s.author != submitter {
+                return Err(KvError::Unauthorized);
             }
-            _ => {
-                self.control.writer(&s.author)?;
-            }
+        }
+        // Only admins with a shred grant shred; the author of anything else
+        // was checked above.
+        if s.kind == TxKind::Shred {
+            self.control.shredder(&s.author)?;
         }
         if manifest.signed().submitter() != s.author && s.kind != TxKind::Mergeable {
             return Err(KvError::Unauthorized);

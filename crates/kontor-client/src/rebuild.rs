@@ -223,6 +223,10 @@ where
                     self.shredded(p, *subject)?;
                     return Ok(Verdict::Mismatch);
                 }
+                // A delegate cannot check records it cannot open: it takes
+                // the declared write set on trust until a rebuild records
+                // the verdict (D-145).
+                RecordContent::OutOfScope => return Ok(Verdict::Applied),
             };
             if let Some(sub) = subject
                 && self.local.subjects(p).retired_before(*sub, tx.position)
@@ -323,7 +327,7 @@ where
                     Origin::LeafRecord { key, addr, .. } => {
                         let n = k.window(p, addr.epoch, addr.window);
                         let n = n.ok_or(KvError::KeyCustody)?;
-                        out.insert(key, e.open(&n)?.subject());
+                        out.insert(key, e.open(n.get())?.subject());
                     }
                     Origin::LeafMerged { key, subject, .. } => {
                         out.insert(key, subject);

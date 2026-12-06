@@ -436,7 +436,8 @@ where
     ) -> Result<Reply<S>, KvError> {
         self.live()?;
         let submitter = signed.submitter();
-        let key = self.state.control.writer(&submitter)?;
+        // A delegate's scope is checked when the transaction is admitted.
+        let key = self.state.control.submitter(&submitter)?;
         let manifest = signed.verify(key)?;
         let p = manifest.manifest().location.partition;
         let checked = {

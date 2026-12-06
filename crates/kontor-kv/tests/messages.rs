@@ -1064,6 +1064,217 @@ fn another_domain_reads_only_what_it_was_given() {
     });
 }
 
+/// A delegate reads the rows written in its windows and nothing else, and
+/// writes only where and while it may (D-7, D-126).
+#[test]
+fn a_delegate_reads_only_its_windows() {
+    use kontor_client::delegation::{Attested, Grant, enclave_binding};
+    /// A report the host checked: it binds these bytes.
+    struct Report(Vec<u8>);
+    impl Attested for Report {
+        fn measurement(&self) -> &[u8] {
+            b"code"
+        }
+        fn report_data(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    run(16, |mut w| async move {
+        let mut e = w.entropy.pop().unwrap();
+        let (secret, public) = kem::generate(&mut e).unwrap();
+        let (wrong, _) = kem::generate(&mut e).unwrap();
+        let erin = Signer::new(sig::generate::<S, _>(&mut e).unwrap());
+        let mut c = w.create().await;
+        c.add_principal(&w.alice, erin.verifying_key(), Role::Delegate)
+            .await
+            .unwrap();
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        // Hour 0: a and b. Hour 1: a again, and c. Hour 2: d.
+        let hour = LogTime::from_u64(1_800_000_000_000).window();
+        put(&mut c, p, &w.dave, b"a", b"0").await;
+        put(&mut c, p, &w.dave, b"b", b"0").await;
+        w.sleep(1).await;
+        put(&mut c, p, &w.dave, b"a", b"1").await;
+        put(&mut c, p, &w.dave, b"c", b"1").await;
+        w.sleep(1).await;
+        put(&mut c, p, &w.dave, b"d", b"2").await;
+        let grant = |windows, write| Grant {
+            delegate: erin.id(),
+            partition: p,
+            windows,
+            write,
+            to: &public,
+            enclave: None,
+        };
+
+        // Only admins delegate, and only to delegates.
+        let r = c.delegate(&w.dave, grant(hour + 1..=hour + 1, false)).await;
+        assert_eq!(r.unwrap_err(), KvError::Unauthorized);
+        let mut to_dave = grant(hour + 1..=hour + 1, false);
+        to_dave.delegate = w.dave.id();
+        assert_eq!(
+            c.delegate(&w.alice, to_dave).await.unwrap_err(),
+            KvError::Unauthorized
+        );
+        let r = c.delegate(&w.alice, grant(hour..=hour + 1000, false)).await;
+        assert_eq!(r.unwrap_err(), KvError::TooLarge);
+        // Bound to attested code, the report must bind the delegate's key.
+        let elsewhere = Report(vec![0; 64]);
+        let mut bound = grant(hour + 1..=hour + 1, false);
+        bound.enclave = Some(&elsewhere);
+        assert_eq!(
+            c.delegate(&w.alice, bound).await.unwrap_err(),
+            KvError::Unauthorized
+        );
+        let report = Report(enclave_binding::<S>(&public).to_vec());
+        let mut bound = grant(hour + 1..=hour + 1, false);
+        bound.enclave = Some(&report);
+        c.delegate(&w.alice, bound).await.unwrap();
+        let d = c.control().delegation(&erin.id(), &p).unwrap();
+        assert!(d.enclave.is_some());
+        let keys = c
+            .delegate(&w.alice, grant(hour + 1..=hour + 1, false))
+            .await
+            .unwrap();
+        assert!(
+            c.control()
+                .delegation(&erin.id(), &p)
+                .unwrap()
+                .enclave
+                .is_none()
+        );
+
+        // The delegate: its own storage, and only the keys it was given.
+        let home = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(6));
+        let remote = Remote::connect(w.wire.share()).await.unwrap();
+        let mut o = Opening::<S, _, _, _>::guest(remote, vec![home.store()], e, Custody::new())
+            .await
+            .unwrap();
+        o.catch_up().await.unwrap();
+        let mut g = o.finish().await.unwrap();
+        assert_eq!(g.get(p, b"a", None).await, Err(KvError::KeyCustody));
+        let r = g.receive_delegation(&keys, erin.id(), &wrong).await;
+        assert_eq!(r, Err(KvError::KeyCustody));
+        let r = g.receive_delegation(&keys, w.dave.id(), &secret).await;
+        assert_eq!(r, Err(KvError::Unauthorized));
+        let mut forged = keys.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        let r = g.receive_delegation(&forged, erin.id(), &secret).await;
+        assert_eq!(r, Err(KvError::Unauthorized));
+        assert_eq!(g.receive_delegation(&keys, erin.id(), &secret).await, Ok(p));
+
+        // Rows written in hour 1 only: b and d read as absent, and a as
+        // written in hour 1, not as its older value.
+        let is = |v: &[u8]| Ok(Some(Value::Bytes(v.to_vec())));
+        assert_eq!(g.get(p, b"a", None).await, is(b"1"));
+        assert_eq!(g.get(p, b"c", None).await, is(b"1"));
+        assert_eq!(g.get(p, b"b", None).await, Ok(None));
+        assert_eq!(g.get(p, b"d", None).await, Ok(None));
+        assert_eq!(seen(&mut g, p).await, [b"a".to_vec(), b"c".to_vec()]);
+        // Rewritten outside its windows, a reads as absent, not as before.
+        put(&mut c, p, &w.dave, b"a", b"2").await;
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"a", None).await, Ok(None));
+        // The same from a tree.
+        let x = c.rebuild(p, &w.alice).await.unwrap();
+        let y = c.rebuild(p, &w.bob).await.unwrap();
+        c.accept(p, x, y).await.unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"a", None).await, Ok(None));
+        assert_eq!(g.get(p, b"c", None).await, is(b"1"));
+        assert_eq!(seen(&mut g, p).await, [b"c".to_vec()]);
+        // It never rebuilds.
+        assert!(g.rebuild(p, &erin).await.is_err());
+
+        // It writes only when its delegation allows, in its windows. It has
+        // no key for this hour yet.
+        assert_eq!(
+            try_put(&mut g, p, &erin, b"e", b"x").await.unwrap_err(),
+            KvError::KeyCustody
+        );
+        // With the keys but no right to write, the node refuses.
+        let keys = c
+            .delegate(&w.alice, grant(hour + 1..=hour + 3, false))
+            .await
+            .unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(g.receive_delegation(&keys, erin.id(), &secret).await, Ok(p));
+        assert_eq!(
+            try_put(&mut g, p, &erin, b"e", b"x").await.unwrap_err(),
+            KvError::Unauthorized
+        );
+        let keys = c
+            .delegate(&w.alice, grant(hour + 1..=hour + 3, true))
+            .await
+            .unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(g.receive_delegation(&keys, erin.id(), &secret).await, Ok(p));
+        try_put(&mut g, p, &erin, b"e", b"x").await.unwrap();
+        c.catch_up().await.unwrap();
+        assert_eq!(c.get(p, b"e", None).await, is(b"x"));
+        assert_eq!(g.get(p, b"e", None).await, is(b"x"));
+        // Past its last window, it has no key.
+        w.sleep(2).await;
+        assert_eq!(
+            try_put(&mut g, p, &erin, b"e", b"y").await.unwrap_err(),
+            KvError::KeyCustody
+        );
+        let keys = c
+            .delegate(&w.alice, grant(hour + 4..=hour + 5, true))
+            .await
+            .unwrap();
+        g.catch_up().await.unwrap();
+        g.receive_delegation(&keys, erin.id(), &secret)
+            .await
+            .unwrap();
+        try_put(&mut g, p, &erin, b"e", b"y").await.unwrap();
+        // Narrowed to earlier hours, the node refuses this one, though the
+        // delegate still has its key.
+        c.delegate(&w.alice, grant(hour + 1..=hour + 3, true))
+            .await
+            .unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(
+            try_put(&mut g, p, &erin, b"e", b"z").await.unwrap_err(),
+            KvError::Unauthorized
+        );
+
+        // Ended early, it is gone from the log, and reads nothing written
+        // after, as the epoch rotated.
+        c.end_delegation(&w.alice, erin.id(), p).await.unwrap();
+        assert!(c.control().delegation(&erin.id(), &p).is_none());
+        g.catch_up().await.unwrap();
+        assert!(try_put(&mut g, p, &erin, b"e", b"w").await.is_err());
+        put(&mut c, p, &w.dave, b"f", b"4").await;
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"e", None).await, is(b"y"));
+        assert_eq!(g.get(p, b"f", None).await, Ok(None));
+    });
+}
+
+/// Writes one row.
+async fn try_put(
+    c: &mut Remotely,
+    p: PartitionId,
+    author: &Signer<S>,
+    k: &[u8],
+    v: &[u8],
+) -> Result<(), KvError> {
+    let mut t = c.begin(p)?;
+    t.put(k, v);
+    c.commit(t, author).await.map(|_| ())
+}
+
+/// The keys of the rows `g` reads in partition `p`.
+async fn seen(g: &mut Remotely, p: PartitionId) -> Vec<Vec<u8>> {
+    let rows = g.scan(p, &[], None, None).await.unwrap();
+    rows.into_iter().map(|(k, _)| k).collect()
+}
+
 /// A parent's floor binds a child once the child accepts it, until the parent
 /// ends the relationship (D-23, D-48).
 #[test]

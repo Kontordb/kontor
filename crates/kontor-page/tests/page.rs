@@ -79,7 +79,9 @@ fn fixture<S: CipherSuite>(page_size: PageSize) -> Fixture<S> {
 fn round_trip<S: CipherSuite>(page_size: PageSize, records: usize, value_len: usize) {
     let mut f = fixture::<S>(page_size);
     let epoch = Epoch::from_u64(4);
-    let n = f.epoch_key.entry_key(LOC.partition);
+    // Sealed in delegation window 7 (D-126).
+    let ne = f.epoch_key.entry_key(LOC.partition);
+    let n = ne.window(7);
     let ns = n.for_subject(&f.subject);
     let sref = SubjectRef {
         tag: [5; 16],
@@ -115,7 +117,7 @@ fn round_trip<S: CipherSuite>(page_size: PageSize, records: usize, value_len: us
         envelope,
         &committed,
         LOC,
-        (epoch, 0),
+        (epoch, 7),
         &n,
         (BOB, &f.bob),
         &f.limits,
@@ -155,6 +157,16 @@ fn round_trip<S: CipherSuite>(page_size: PageSize, records: usize, value_len: us
     let read = read_transaction(&manifest, &pages, &f.limits).unwrap();
     let statement = read.envelope.verify(&f.alice.verifying_key()).unwrap();
     assert_eq!(read.entries.len(), records);
+    // Neither another window's key nor the epoch's opens an entry.
+    let wrong = [ne.window(8), ne.window(6)];
+    for k in wrong.iter().chain([&ne]) {
+        for entry in read_transaction(&manifest, &pages, &f.limits)
+            .unwrap()
+            .entries
+        {
+            assert!(entry.open(k).is_err());
+        }
+    }
     for (entry, want) in read.entries.into_iter().zip(&expected) {
         let opened = entry.open(&n).unwrap();
         let opened = if opened.needs_subject_key() {
