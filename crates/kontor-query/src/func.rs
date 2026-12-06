@@ -87,6 +87,9 @@ fn array(items: Vec<Value>) -> Result<Value, QueryError> {
 /// The functions that take nulls as values. `None` for the others, which are
 /// null when an argument is.
 pub(crate) fn with_nulls(op: Op, args: &[Value]) -> Option<Result<Value, QueryError>> {
+    if let Some(r) = crate::json::with_nulls(op, args) {
+        return Some(r);
+    }
     Some(match (op, args) {
         (Op::ConcatArgs, args) => concat(args, ""),
         (Op::ConcatWs, [Value::Null, ..]) => Ok(Value::Null),
@@ -239,6 +242,9 @@ fn extreme(greatest: bool, args: &[Value]) -> Result<Value, QueryError> {
 
 /// The other functions, whose arguments are not null.
 pub(crate) fn call(op: Op, args: &[Value]) -> Result<Value, QueryError> {
+    if let Some(r) = crate::json::call(op, args) {
+        return r;
+    }
     match (op, args) {
         (Op::Substring, [s, start, rest @ ..]) => substring(s, int(start)?, rest),
         (Op::Position, [s, sub]) => {

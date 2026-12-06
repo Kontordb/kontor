@@ -129,7 +129,7 @@ struct Fit {
 
 /// The tables. Every engine gets the same statements.
 const SCHEMA: &[&str] = &[
-    "CREATE TABLE s.t1 (id INT PRIMARY KEY, a INT, b INT, c TEXT, d DECIMAL(8, 2), f DOUBLE PRECISION, g BOOLEAN, dt DATE)",
+    "CREATE TABLE s.t1 (id INT PRIMARY KEY, a INT, b INT, c TEXT, d DECIMAL(8, 2), f DOUBLE PRECISION, g BOOLEAN, dt DATE, j JSONB)",
     "CREATE TABLE s.t2 (id INT PRIMARY KEY, a INT, c TEXT, d DECIMAL(8, 2))",
     "CREATE TABLE s.t3 (k INT PRIMARY KEY, a INT, c TEXT)",
 ];
@@ -137,6 +137,20 @@ const SCHEMA: &[&str] = &[
 const TEXTS: &[&str] = &["a", "b", "ab", "B", "abc", "", "x y", "a%b", "_z", "Abc"];
 const DECIMALS: &[&str] = &[
     "-3.50", "0.00", "1.25", "2.50", "10.00", "0.01", "-0.75", "99.99",
+];
+/// JSON documents, as `jsonb` reads them.
+const DOCS: &[&str] = &[
+    r#"{"a": 1, "b": "x"}"#,
+    r#"{"a": [1, 2, {"c": null}], "n": 2.50}"#,
+    r#"[1, "a", [true]]"#,
+    r#"{"b": {"a": 3}, "x": []}"#,
+    r#""x""#,
+    "3",
+    "null",
+    "[]",
+    "{}",
+    r#"{"a": "1", "x": [false, 1.0]}"#,
+    r#"[{"a": 2}, null, -1.5]"#,
 ];
 const FLOATS: &[&str] = &["0.5", "-1.25", "3", "1000", "0", "0.1", "-7.5", "2.25"];
 
@@ -163,10 +177,11 @@ fn data(rng: &mut Rng) -> Vec<String> {
         let f = maybe!(rng, (*rng.pick(FLOATS)).to_owned());
         let g = maybe!(rng, (*rng.pick(&["TRUE", "FALSE"])).to_owned());
         let dt = maybe!(rng, format!("DATE '2024-01-{:02}'", rng.int(1, 28)));
-        rows.push(format!("({id}, {a}, {b}, {c}, {d}, {f}, {g}, {dt})"));
+        let j = maybe!(rng, format!("'{}'", rng.pick(DOCS)));
+        rows.push(format!("({id}, {a}, {b}, {c}, {d}, {f}, {g}, {dt}, {j})"));
     }
     out.push(format!(
-        "INSERT INTO s.t1 (id, a, b, c, d, f, g, dt) VALUES {}",
+        "INSERT INTO s.t1 (id, a, b, c, d, f, g, dt, j) VALUES {}",
         rows.join(", ")
     ));
     let mut rows = Vec::new();
@@ -203,6 +218,7 @@ struct Source {
     floats: Vec<&'static str>,
     bools: Vec<&'static str>,
     dates: Vec<&'static str>,
+    jsons: Vec<&'static str>,
 }
 
 fn t1(alias: &'static str) -> Source {
@@ -214,6 +230,7 @@ fn t1(alias: &'static str) -> Source {
         floats: vec!["f"],
         bools: vec!["g"],
         dates: vec!["dt"],
+        jsons: vec!["j"],
     }
 }
 
@@ -226,6 +243,7 @@ fn t2(alias: &'static str) -> Source {
         floats: Vec::new(),
         bools: Vec::new(),
         dates: Vec::new(),
+        jsons: Vec::new(),
     }
 }
 
@@ -238,6 +256,7 @@ fn t3(alias: &'static str) -> Source {
         floats: Vec::new(),
         bools: Vec::new(),
         dates: Vec::new(),
+        jsons: Vec::new(),
     }
 }
 
@@ -341,8 +360,20 @@ impl Gen<'_> {
         let d = depth - 1;
         // SQLite's replace of an empty pattern is not null when the
         // replacement is.
-        let n = if self.fit.sqlite { 6 } else { 9 };
+        let n = if self.fit.sqlite { 6 } else { 10 };
         match self.rng.below(n) {
+            9 => match self.rng.below(2) {
+                0 => format!(
+                    "({} ->> '{}')",
+                    self.json(d),
+                    self.rng.pick(&["a", "b", "x"])
+                ),
+                _ => format!(
+                    "({} ->> {})",
+                    self.json(d),
+                    self.rng.pick(&["0", "1", "-1"])
+                ),
+            },
             5 => format!("nullif({}, {})", self.text(d), self.text(d)),
             6 => format!(
                 "replace({}, {}, {})",
@@ -518,7 +549,20 @@ impl Gen<'_> {
         }
         let d = depth - 1;
         let cmp = *self.rng.pick(&["=", "<>", "<", "<=", ">", ">="]);
-        match self.rng.below(14) {
+        match self.rng.below(if self.fit.sqlite { 14 } else { 16 }) {
+            14 => format!("({} {cmp} {})", self.json(d), self.json(d)),
+            15 => {
+                let kind = *self
+                    .rng
+                    .pick(&["", " OBJECT", " ARRAY", " SCALAR", " VALUE"]);
+                let not = if self.rng.chance(30) { " NOT" } else { "" };
+                let x = match self.rng.below(3) {
+                    0 => self.text(d),
+                    1 => format!("'{}'", self.rng.pick(DOCS)),
+                    _ => format!("CAST({} AS TEXT)", self.json(d)),
+                };
+                format!("({x} IS{not} JSON{kind})")
+            }
             0 | 1 => format!("({} {cmp} {})", self.int(d), self.int(d)),
             2 => format!("({} {cmp} {})", self.text(d), self.text(d)),
             3 => format!("({} {cmp} {})", self.decimal(d), self.int(d)),
@@ -583,12 +627,70 @@ impl Gen<'_> {
 
     /// A value of any type, which the result shows as text.
     fn any(&mut self, depth: u32) -> String {
-        let choices = if self.fit.sqlite { 2 } else { 4 };
+        let choices = if self.fit.sqlite { 2 } else { 5 };
         match self.rng.below(choices) {
             0 => self.int(depth),
             1 => self.text(depth),
             2 => self.decimal(depth),
-            _ => self.float(depth),
+            3 => self.float(depth),
+            _ => self.json(depth),
+        }
+    }
+
+    /// A value that is not a float.
+    fn exact(&mut self, depth: u32) -> String {
+        match self.rng.below(4) {
+            0 => self.int(depth),
+            1 => self.text(depth),
+            2 => self.decimal(depth),
+            _ => self.json(depth),
+        }
+    }
+
+    /// JSON, for PostgreSQL's `jsonb`.
+    fn json(&mut self, depth: u32) -> String {
+        let leaf = depth == 0 || self.rng.chance(40);
+        if leaf {
+            return match self.col(|s| &s.jsons) {
+                Some(c) if self.rng.chance(70) => c,
+                _ => format!("'{}'::jsonb", self.rng.pick(DOCS)),
+            };
+        }
+        let d = depth - 1;
+        let nulls = *self.rng.pick(&["", " NULL ON NULL", " ABSENT ON NULL"]);
+        match self.rng.below(6) {
+            0 => format!(
+                "({} -> '{}')",
+                self.json(d),
+                self.rng.pick(&["a", "b", "n", "x"])
+            ),
+            1 => format!("({} -> {})", self.json(d), self.rng.pick(&["0", "1", "-1"])),
+            2 => {
+                let v = match self.rng.below(3) {
+                    0 => self.int(d),
+                    1 => self.text(d),
+                    _ => self.decimal(d),
+                };
+                format!(
+                    "JSON_OBJECT('a': {v}, 'b' VALUE {}{nulls} RETURNING jsonb)",
+                    self.json(d)
+                )
+            }
+            3 => format!(
+                "JSON_ARRAY({}, {}, {}{nulls} RETURNING jsonb)",
+                self.int(d),
+                self.json(d),
+                self.text(d)
+            ),
+            4 => {
+                let v = match self.rng.below(3) {
+                    0 => self.int(d),
+                    1 => self.text(d),
+                    _ => self.decimal(d),
+                };
+                format!("CAST(JSON_SCALAR({v}) AS JSONB)")
+            }
+            _ => format!("coalesce({}, {})", self.json(d), self.json(d)),
         }
     }
 
@@ -719,7 +821,16 @@ impl Gen<'_> {
         } else {
             String::new()
         };
-        let a = match self.rng.below(if sqlite { 8 } else { 13 }) {
+        let a = match self.rng.below(if sqlite { 8 } else { 15 }) {
+            // Not floats, whose last digits may differ inside JSON text.
+            13 => format!(
+                "JSON_ARRAYAGG({} ORDER BY x.id NULL ON NULL RETURNING jsonb)",
+                self.exact(1)
+            ),
+            14 => format!(
+                "JSON_OBJECTAGG(CAST(x.id AS TEXT) : {} RETURNING jsonb)",
+                self.exact(1)
+            ),
             0 => "count(*)".to_owned(),
             1 => format!("count({})", self.any(1)),
             2 => format!("count(DISTINCT {})", self.int(1)),

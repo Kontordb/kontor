@@ -200,6 +200,16 @@ fn plain(name: &str) -> Result<(), QueryError> {
     Ok(())
 }
 
+/// Whether values of a type can be in a key: JSON cannot, since equal JSON
+/// values can be written in more than one way.
+fn keyable(ty: &Type) -> bool {
+    match ty {
+        Type::Json => false,
+        Type::Array(of) => keyable(of),
+        _ => true,
+    }
+}
+
 /// A type as foreign keys compare them: integers are integers, and text is
 /// text.
 fn family(ty: &Type) -> Type {
@@ -531,6 +541,7 @@ impl Catalog {
         let column = |name: &String| {
             let i = t.column(name)?;
             match t.schema.columns.get(i) {
+                Some(c) if !keyable(&c.ty) => Err(QueryError::Type),
                 Some(c) if !c.nullable => Ok(i),
                 _ => Err(QueryError::Null(name.clone())),
             }
@@ -602,6 +613,9 @@ impl Catalog {
             let i = t.column(c)?;
             if at.contains(&i) {
                 return Err(QueryError::Ambiguous(c.clone()));
+            }
+            if !t.schema.columns.get(i).is_some_and(|c| keyable(&c.ty)) {
+                return Err(QueryError::Type);
             }
             at.push(i);
         }
@@ -877,6 +891,7 @@ impl Catalog {
         let place = |name: &String| {
             let i = position(s, name)?;
             match s.columns.get(i) {
+                Some(c) if !keyable(&c.ty) => Err(QueryError::Type),
                 Some(c) if !c.nullable => Ok(i),
                 _ => Err(QueryError::Null(name.clone())),
             }

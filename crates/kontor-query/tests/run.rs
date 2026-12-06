@@ -974,3 +974,75 @@ fn scalar_functions() {
         assert_eq!(db.fails(sql), error, "{sql}");
     }
 }
+
+/// JSON, with the answers of PostgreSQL 17 for `jsonb`.
+#[test]
+fn json_values() {
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE f",
+        "CREATE TABLE f.one (id INT PRIMARY KEY)",
+        "INSERT INTO f.one (id) VALUES (1)",
+        "CREATE TABLE f.docs (id INT PRIMARY KEY, doc JSON, k TEXT)",
+        r#"INSERT INTO f.docs VALUES (1, '{"a": 1, "b": [1, 2]}', 'a'), (2, '[3, {"x": null}]', 'b'), (3, NULL, 'n'), (4, '{"a": 1.0, "b": [1, 2]}', 'c')"#,
+    ]);
+    for (sql, want) in [
+        (
+            r#"SELECT '{"b": 1, "a": [1, 2.50, null]}'::jsonb FROM f.one"#,
+            r#"{"a": [1, 2.50, null], "b": 1}"#,
+        ),
+        (
+            r#"SELECT '{"a":1}' IS JSON, '[1' IS JSON, '[1]' IS JSON ARRAY, '{"a":1,"a":2}' IS JSON WITH UNIQUE KEYS, 'x' IS NOT JSON FROM f.one"#,
+            "true|false|true|false|true",
+        ),
+        (
+            "SELECT JSON_OBJECT('a': 1, 'b' VALUE 'x', 'c': NULL ABSENT ON NULL RETURNING jsonb), JSON_ARRAY(1, NULL, 'a'), JSON_ARRAY(1, NULL NULL ON NULL) FROM f.one",
+            r#"{"a": 1, "b": "x"}|[1, "a"]|[1, null]"#,
+        ),
+        (
+            r#"SELECT JSON_SCALAR(DATE '2024-01-02'), JSON_SCALAR(1.5), JSON('{"b":1,"a":2}'), JSON_SERIALIZE('[1,  2]') FROM f.one"#,
+            r#""2024-01-02"|1.5|{"a": 2, "b": 1}|[1, 2]"#,
+        ),
+        (
+            r#"SELECT '{"a": {"b": [10, 20]}}'::jsonb -> 'a' -> 'b' ->> -1, '{"a": "x"}'::jsonb ->> 'a', '[1]'::jsonb -> 5 FROM f.one"#,
+            "20|x|NULL",
+        ),
+        (
+            r#"SELECT JSON_OBJECT('a': '{"x": 1}'::jsonb, 'd': TIMESTAMP '2024-01-02 03:04:05') FROM f.one"#,
+            r#"{"a": {"x": 1}, "d": "2024-01-02T03:04:05"}"#,
+        ),
+        (
+            "SELECT JSON_ARRAYAGG(id ORDER BY id DESC), JSON_OBJECTAGG(k : doc), JSON_ARRAYAGG(doc ORDER BY id DESC NULL ON NULL) FROM f.docs",
+            r#"[4, 3, 2, 1]|{"a": {"a": 1, "b": [1, 2]}, "b": [3, {"x": null}], "c": {"a": 1.0, "b": [1, 2]}, "n": null}|[{"a": 1.0, "b": [1, 2]}, null, [3, {"x": null}], {"a": 1, "b": [1, 2]}]"#,
+        ),
+        (
+            "SELECT count(DISTINCT doc), count(*) FILTER (WHERE doc = '[3, {\"x\": null}]') FROM f.docs",
+            "2|1",
+        ),
+        (
+            "SELECT id FROM f.docs WHERE doc -> 'b' ->> 0 = '1' ORDER BY id",
+            "1\n4",
+        ),
+    ] {
+        assert_eq!(db.show(sql).join("\n"), want, "{sql}");
+    }
+    for (sql, error) in [
+        (
+            r#"SELECT JSON('{"a":1,"a":2}' WITH UNIQUE KEYS) FROM f.one"#,
+            QueryError::Format,
+        ),
+        (
+            "SELECT JSON_OBJECT(NULL: 1) FROM f.one",
+            QueryError::Null("key".into()),
+        ),
+        ("SELECT '[1,]'::jsonb FROM f.one", QueryError::Format),
+        (
+            "SELECT CAST('[1]'::jsonb AS INT) FROM f.one",
+            QueryError::Type,
+        ),
+        // Equal JSON can be written in more than one way.
+        ("CREATE TABLE f.bad (j JSON PRIMARY KEY)", QueryError::Type),
+        ("CREATE INDEX by_doc ON f.docs (k, doc)", QueryError::Type),
+    ] {
+        assert_eq!(db.fails(sql), error, "{sql}");
+    }
+}

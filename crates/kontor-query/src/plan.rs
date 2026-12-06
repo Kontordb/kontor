@@ -704,7 +704,7 @@ impl Planner<'_> {
             // and the filter still runs. Intervals and arrays are stored in an
             // order that is not SQL's.
             let stored = column
-                .filter(|c| !matches!(c.ty, Type::Interval | Type::Array(_)))
+                .filter(|c| !matches!(c.ty, Type::Interval | Type::Array(_) | Type::Json))
                 .and_then(|c| fit(&c.ty, v.clone()).ok())
                 .filter(|v| *v != Value::Null);
             if let (true, Some(v)) = (known, stored) {

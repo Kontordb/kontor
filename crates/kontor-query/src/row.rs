@@ -1,6 +1,6 @@
 //! How rows are stored. Keys sort like their values.
 
-use alloc::string::String;
+use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 
 use kontor_ir::value;
@@ -88,6 +88,11 @@ pub(crate) fn write(out: &mut Vec<u8>, v: &Value) {
                 write(out, v);
             }
             out.push(0);
+        }
+        // Its text: JSON is never in a key, so its bytes need not sort.
+        Value::Json(j) => {
+            out.push(13);
+            bytes(out, j.to_string().as_bytes());
         }
     }
 }
@@ -235,6 +240,12 @@ fn read(r: &mut &[u8]) -> Option<Value> {
                 }
             }
             Value::Array(items)
+        }
+        13 => {
+            let text = String::from_utf8(bytes()?).ok()?;
+            let j = kontor_ir::Json::parse(&text).ok()?;
+            // One form for each value.
+            (j.to_string() == text).then_some(Value::Json(j))?
         }
         _ => return None,
     })

@@ -897,6 +897,7 @@ impl Parser {
             }
             "timestamptz" => Type::TimestampTz,
             "interval" => Type::Interval,
+            "json" | "jsonb" => Type::Json,
             _ => return Err(e),
         };
         if self.symbol("[") {
@@ -1470,6 +1471,8 @@ impl Parser {
                 ">" => Some((Op::Gt, 4)),
                 ">=" => Some((Op::Ge, 4)),
                 "||" => Some((Op::Concat, 5)),
+                "->" => Some((Op::JsonField, 5)),
+                "->>" => Some((Op::JsonFieldText, 5)),
                 "+" => Some((Op::Add, 6)),
                 "-" => Some((Op::Sub, 6)),
                 "*" => Some((Op::Mul, 7)),
@@ -1508,8 +1511,20 @@ impl Parser {
                 negate(!not, differs(take(left), Expr::Value(Value::Bool(true))))
             } else if self.word("false") {
                 negate(!not, differs(take(left), Expr::Value(Value::Bool(false))))
+            } else if self.word("json") {
+                let kind = ["value", "scalar", "array", "object"]
+                    .into_iter()
+                    .find(|k| self.word(k))
+                    .unwrap_or("value");
+                let unique = self.unique_keys()?;
+                let args = vec![
+                    take(left),
+                    Expr::Value(Value::Text(kind.into())),
+                    Expr::Value(Value::Bool(unique)),
+                ];
+                negate(not, Expr::Call(Op::IsJson, args))
             } else {
-                return Err(self.error("null, true, false, unknown or distinct from"));
+                return Err(self.error("null, true, false, unknown, json or distinct from"));
             };
             return Ok(Some(e));
         }
@@ -1719,6 +1734,31 @@ impl Parser {
 
     /// `[DISTINCT | ALL] arguments [ORDER BY ...])`, or `*)`.
     fn aggregate_args(&mut self, a: &mut Aggregate) -> Result<(), SqlError> {
+        if a.fold == Fold::JsonArrayAgg {
+            let v = self.plain_expr()?;
+            if self.word("order") {
+                self.need("by")?;
+                a.order = self.list(Self::order_item)?;
+            }
+            let (absent, _) = self.json_clauses(true, false)?;
+            a.args = vec![v, Expr::Value(Value::Bool(absent))];
+            return self.expect(")");
+        }
+        if a.fold == Fold::JsonObjectAgg {
+            let k = self.plain_expr()?;
+            if !self.symbol(":") {
+                self.need("value")?;
+            }
+            let v = self.plain_expr()?;
+            let (absent, unique) = self.json_clauses(false, true)?;
+            a.args = vec![
+                k,
+                v,
+                Expr::Value(Value::Bool(absent)),
+                Expr::Value(Value::Bool(unique)),
+            ];
+            return self.expect(")");
+        }
         if a.fold == Fold::Count && self.symbol("*") {
             return self.expect(")");
         }
@@ -1926,8 +1966,106 @@ impl Parser {
                 }
                 call(op, args)
             }
+            "json" => {
+                let e = self.expr(0)?;
+                let unique = self.unique_keys()?;
+                self.expect(")")?;
+                call(Op::JsonParse, vec![e, Expr::Value(Value::Bool(unique))])
+            }
+            "json_scalar" => {
+                let e = self.expr(0)?;
+                self.expect(")")?;
+                call(Op::JsonScalar, vec![e])
+            }
+            "json_serialize" => {
+                let e = self.expr(0)?;
+                if self.word("returning") {
+                    let at = self.error("text");
+                    if !matches!(self.ty()?, Type::Text | Type::Varchar(_)) {
+                        return Err(at);
+                    }
+                }
+                self.expect(")")?;
+                call(Op::JsonSerialize, vec![e])
+            }
+            "json_object" => {
+                let mut pairs = Vec::new();
+                if !matches!(self.peek(), Token::Symbol(")")) && !self.is("returning") {
+                    for (k, v) in self.list(Self::json_member)? {
+                        pairs.extend([k, v]);
+                    }
+                }
+                let (absent, unique) = self.json_clauses(false, true)?;
+                self.expect(")")?;
+                let mut args = vec![
+                    Expr::Value(Value::Bool(absent)),
+                    Expr::Value(Value::Bool(unique)),
+                ];
+                args.extend(pairs);
+                call(Op::JsonObject, args)
+            }
+            "json_array" => {
+                if self.is("select") || self.is("values") || self.is("with") {
+                    return Err(self.error("values, not a query"));
+                }
+                let mut items = Vec::new();
+                if !matches!(self.peek(), Token::Symbol(")"))
+                    && !self.is("returning")
+                    && !self.is("absent")
+                {
+                    items = self.list(Self::expr0)?;
+                }
+                let (absent, _) = self.json_clauses(true, false)?;
+                self.expect(")")?;
+                let mut args = vec![Expr::Value(Value::Bool(absent))];
+                args.extend(items);
+                call(Op::JsonArray, args)
+            }
             _ => Ok(None),
         }
+    }
+
+    /// `WITH UNIQUE [KEYS]` or `WITHOUT UNIQUE [KEYS]`, if there: whether
+    /// keys must differ.
+    fn unique_keys(&mut self) -> Result<bool, SqlError> {
+        let with = self.is("with") && matches!(self.ahead(1), Token::Word(w) if w == "unique");
+        if !with && !self.is("without") {
+            return Ok(false);
+        }
+        self.skip();
+        self.need("unique")?;
+        let _ = self.word("keys");
+        Ok(with)
+    }
+
+    /// What follows the values of a JSON constructor: `{NULL | ABSENT} ON
+    /// NULL`, then for objects `WITH[OUT] UNIQUE [KEYS]`, then `RETURNING`
+    /// a JSON type. Whether nulls are left out, and whether keys must differ.
+    fn json_clauses(&mut self, absent: bool, object: bool) -> Result<(bool, bool), SqlError> {
+        let mut absent = absent;
+        if self.is("null") || self.is("absent") {
+            absent = self.word("absent");
+            let _ = self.word("null");
+            self.need("on")?;
+            self.need("null")?;
+        }
+        let unique = if object { self.unique_keys()? } else { false };
+        if self.word("returning") {
+            let e = self.error("a JSON type");
+            if self.ty()? != Type::Json {
+                return Err(e);
+            }
+        }
+        Ok((absent, unique))
+    }
+
+    /// `key VALUE value` or `key : value`.
+    fn json_member(&mut self) -> Result<(Expr, Expr), SqlError> {
+        let k = self.expr(0)?;
+        if !self.symbol(":") {
+            self.need("value")?;
+        }
+        Ok((k, self.expr(0)?))
     }
 
     /// A field name for `extract`: a word, or text.
@@ -2036,6 +2174,8 @@ fn fold_named(name: &str) -> Option<Fold> {
         "bool_or" => Fold::BoolOr,
         "string_agg" => Fold::StringAgg,
         "array_agg" => Fold::ArrayAgg,
+        "json_arrayagg" => Fold::JsonArrayAgg,
+        "json_objectagg" => Fold::JsonObjectAgg,
         "var_samp" | "variance" => Fold::VarSamp,
         "var_pop" => Fold::VarPop,
         "stddev_samp" | "stddev" => Fold::StddevSamp,

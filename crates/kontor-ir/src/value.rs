@@ -9,7 +9,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::fmt::Write as _;
 
-use crate::{Type, Value};
+use crate::{Json, Type, Value};
 
 /// Why a value cannot be made or converted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1138,6 +1138,7 @@ pub fn to_text(v: &Value) -> Option<String> {
         Value::Timestamp(t) => format_timestamp(*t),
         Value::TimestampTz(t) => format!("{}+00", format_timestamp(*t)),
         Value::Interval(i) => i.to_string(),
+        Value::Json(j) => j.to_string(),
         Value::Array(a) => {
             let mut s = String::from("{");
             for (i, v) in a.iter().enumerate() {
@@ -1256,6 +1257,7 @@ pub fn parse(s: &str, ty: &Type) -> Result<Value, ValueError> {
         Type::Timestamp => Value::Timestamp(parse_timestamp(s, false).ok_or(f)?),
         Type::TimestampTz => Value::TimestampTz(parse_timestamp(s, true).ok_or(f)?),
         Type::Interval => Value::Interval(Interval::parse(s).ok_or(f)?),
+        Type::Json => Value::Json(Json::parse(s)?),
         Type::Array(of) => {
             let items = parse_array(s).ok_or(f)?;
             let items = items.into_iter().map(|i| match i {
@@ -1373,13 +1375,14 @@ pub fn fit(v: Value, ty: &Type) -> Result<Value, ValueError> {
         }
         (Type::Timestamp, Value::Timestamp(t) | Value::TimestampTz(t)) => Value::Timestamp(t),
         (Type::TimestampTz, Value::Timestamp(t) | Value::TimestampTz(t)) => Value::TimestampTz(t),
-        (Type::Interval, v @ Value::Interval(_)) => v,
+        (Type::Interval, v @ Value::Interval(_)) | (Type::Json, v @ Value::Json(_)) => v,
         (
             Type::Date
             | Type::Time
             | Type::Timestamp
             | Type::TimestampTz
             | Type::Interval
+            | Type::Json
             | Type::Array(_),
             Value::Text(s),
         ) => parse(&s, ty)?,
@@ -1427,6 +1430,12 @@ pub fn cast(v: Value, ty: &Type, explicit: bool) -> Result<Value, ValueError> {
         }),
         (Type::Time, Value::Interval(i)) => Value::Time(i.micros.rem_euclid(DAY)),
         (Type::Time, Value::Timestamp(t) | Value::TimestampTz(t)) => Value::Time(t.rem_euclid(DAY)),
+        // A JSON scalar of the kind, as PostgreSQL casts `jsonb`.
+        (Type::Bool, Value::Json(Json::Bool(b))) => Value::Bool(b),
+        (
+            Type::SmallInt | Type::Int | Type::Decimal(_) | Type::Float,
+            Value::Json(Json::Number(d)),
+        ) => cast(Value::Decimal(d), ty, explicit)?,
         (Type::Array(of), Value::Array(items)) => {
             let items = items.into_iter().map(|v| cast(v, of, explicit));
             Value::Array(items.collect::<Result<_, _>>()?)
@@ -1447,6 +1456,7 @@ fn class(v: &Value) -> u8 {
         Value::Time(_) => 6,
         Value::Interval(_) => 7,
         Value::Array(_) => 8,
+        Value::Json(_) => 9,
     }
 }
 
@@ -1489,12 +1499,13 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, ValueError> {
     let e = ValueError::Type;
     Ok(Some(match (a, b) {
         (Value::Null, _) | (_, Value::Null) => return Ok(None),
-        (Value::Text(s), other) | (other, Value::Text(s)) if matches!(class(other), 5..=7) => {
+        (Value::Text(s), other) | (other, Value::Text(s)) if matches!(class(other), 5..=7 | 9) => {
             let ty = match other {
                 Value::Date(_) => Type::Date,
                 Value::Timestamp(_) => Type::Timestamp,
                 Value::TimestampTz(_) => Type::TimestampTz,
                 Value::Time(_) => Type::Time,
+                Value::Json(_) => Type::Json,
                 _ => Type::Interval,
             };
             let parsed = parse(s, &ty)?;
@@ -1507,6 +1518,7 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, ValueError> {
         }
         _ if class(a) != class(b) => return Err(e),
         (Value::Interval(x), Value::Interval(y)) => x.length().cmp(&y.length()),
+        (Value::Json(x), Value::Json(y)) => crate::json::compare(x, y),
         (Value::Array(x), Value::Array(y)) => {
             for (x, y) in x.iter().zip(y) {
                 match total(x, y) {

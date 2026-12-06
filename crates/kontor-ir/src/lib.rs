@@ -21,8 +21,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+pub mod json;
 mod tree;
 pub mod value;
+pub use json::Json;
 pub use tree::Node;
 pub use value::{Decimal, Float, Interval};
 
@@ -74,6 +76,8 @@ pub enum Value {
     Interval(Interval),
     /// Values of one type, in order.
     Array(Vec<Self>),
+    /// A JSON value.
+    Json(Json),
 }
 
 /// Defines an enum whose variants have names in queries.
@@ -134,6 +138,8 @@ pub enum Type {
     Interval,
     /// Arrays of values of a type.
     Array(Box<Self>),
+    /// JSON values.
+    Json,
 }
 
 /// Names of the types without parameters.
@@ -151,6 +157,7 @@ const TYPES: &[(&str, Type)] = &[
     ("timestamp", Type::Timestamp),
     ("timestamptz", Type::TimestampTz),
     ("interval", Type::Interval),
+    ("json", Type::Json),
 ];
 
 impl fmt::Display for Type {
@@ -354,6 +361,26 @@ named! {
         Encode = "encode",
         /// Text in `hex` or `base64` as bytes.
         Decode = "decode",
+        /// Whether a value is JSON of a kind (`value`, `scalar`, `array` or
+        /// `object`), with each key once in its objects if the third
+        /// argument is true.
+        IsJson = "is-json",
+        /// JSON text as JSON; with the second argument true, each key once.
+        JsonParse = "json-parse",
+        /// A value as a JSON scalar.
+        JsonScalar = "json-scalar",
+        /// JSON as text.
+        JsonSerialize = "json-serialize",
+        /// An object of keys and values, after two truth values: whether
+        /// members whose value is null are left out, and whether keys must
+        /// differ.
+        JsonObject = "json-object",
+        /// An array of the values, after whether nulls are left out.
+        JsonArray = "json-array",
+        /// An object's member or an array's item (PostgreSQL's `->`).
+        JsonField = "json-field",
+        /// The same as text (PostgreSQL's `->>`).
+        JsonFieldText = "json-field-text",
     }
 }
 
@@ -397,6 +424,11 @@ impl Op {
             Self::ArrayToString => (2, 3),
             Self::Replace | Self::SplitPart | Self::MakeDate | Self::MakeTime => (3, 3),
             Self::MakeTimestamp => (6, 6),
+            Self::IsJson => (3, 3),
+            Self::JsonParse | Self::JsonField | Self::JsonFieldText => (2, 2),
+            Self::JsonScalar | Self::JsonSerialize => (1, 1),
+            Self::JsonObject => (2, ANY),
+            Self::JsonArray => (1, ANY),
             Self::And | Self::Or | Self::MakeArray => (0, ANY),
             Self::Coalesce | Self::Greatest | Self::Least => (1, ANY),
             Self::In | Self::Case => (1, ANY),
@@ -429,6 +461,13 @@ named! {
         StringAgg = "string-agg",
         /// The values, nulls too, as an array.
         ArrayAgg = "array-agg",
+        /// The values as a JSON array; nulls are left out if the second
+        /// argument is true.
+        JsonArrayAgg = "json-array-agg",
+        /// Keys and values as a JSON object; members whose value is null
+        /// are left out if the third argument is true, and keys must differ
+        /// if the fourth is.
+        JsonObjectAgg = "json-object-agg",
         /// The variance of a sample.
         VarSamp = "var-samp",
         /// The variance of a population.
@@ -486,7 +525,8 @@ impl Fold {
     pub const fn arity(self) -> (usize, usize) {
         match self {
             Self::Count => (0, 1),
-            Self::StringAgg | Self::NthValue => (2, 2),
+            Self::StringAgg | Self::NthValue | Self::JsonArrayAgg => (2, 2),
+            Self::JsonObjectAgg => (4, 4),
             Self::RowNumber | Self::Rank | Self::DenseRank | Self::PercentRank | Self::CumeDist => {
                 (0, 0)
             }
@@ -1283,6 +1323,7 @@ impl Ir for Value {
                 ],
             ),
             Self::Array(a) => call("array", nodes(a)),
+            Self::Json(j) => text("json", j.to_string()),
         }
     }
 
@@ -1317,6 +1358,7 @@ impl Ir for Value {
                         })
                     }
                     ("array", items) => return all(items).map(Self::Array),
+                    ("json", [Node::Text(s)]) => Json::parse(s).ok().map(Self::Json),
                     _ => None,
                 };
                 // Each value has one form: 1.50 is not 1.5.
@@ -1336,6 +1378,7 @@ const VALUES: &[&str] = &[
     "timestamptz",
     "interval",
     "array",
+    "json",
 ];
 
 impl Ir for Type {

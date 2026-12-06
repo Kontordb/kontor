@@ -22,6 +22,7 @@ value = null / bool / int64 / tstr / bstr
       / [h<"timestamptz">, tstr]    ; the same, in UTC
       / [h<"interval">, int32, int32, int64] ; months, days, microseconds
       / [h<"array">, * value]
+      / [h<"json">, tstr]           ; as jsonb prints it: {"a": 1, "b": [2]}
 ; Each value has one form: the one that it prints as.
 int32 = -2147483648..2147483647
 int64 = -9223372036854775808..9223372036854775807
@@ -65,7 +66,7 @@ type             = h<"bool"> / h<"smallint"> / h<"int"> / h<"decimal"> / h<"floa
                  / [h<"decimal">, 1..38, 0..38]   ; precision, then scale
                  / [h<"varchar">, 1..4294967295]
                  / [h<"char">, 1..4294967295]
-                 / [h<"array">, type]
+                 / [h<"array">, type] / h<"json">
 create-policy    = [h<"create-policy">, name, table, action, expr, enforced]
 action           = h<"all"> / h<"select"> / h<"insert"> / h<"update">
                  / h<"delete">
@@ -102,7 +103,8 @@ order = [expr, h<"asc">] / [expr, h<"desc">]
 aggregate = (fold / [fold, ? h<"distinct">, ? [h<"filter">, expr],
                      ? [h<"sort">, + order]], * expr)
 fold  = h<"count"> / h<"sum"> / h<"min"> / h<"max"> / h<"avg"> / h<"bool-and">
-      / h<"bool-or"> / h<"string-agg"> / h<"array-agg"> / h<"var-samp">
+      / h<"bool-or"> / h<"string-agg"> / h<"array-agg"> / h<"json-array-agg">
+      / h<"json-object-agg"> / h<"var-samp">
       / h<"var-pop"> / h<"stddev-samp"> / h<"stddev-pop">
       ; Only in windows:
       / h<"row-number"> / h<"rank"> / h<"dense-rank"> / h<"percent-rank">
@@ -140,6 +142,8 @@ op   = h<"="> / h<"<>"> / h<"<"> / h<"<="> / h<">"> / h<">="> / h<"+"> / h<"-">
      / h<"make-timestamp"> / h<"array-length"> / h<"cardinality">
      / h<"array-append"> / h<"array-prepend"> / h<"array-cat">
      / h<"array-position"> / h<"array-remove"> / h<"array-to-string">
-     / h<"encode"> / h<"decode">
+     / h<"encode"> / h<"decode"> / h<"is-json"> / h<"json-parse">
+     / h<"json-scalar"> / h<"json-serialize"> / h<"json-object">
+     / h<"json-array"> / h<"json-field"> / h<"json-field-text">
 
 h<text> = #6.39(text)

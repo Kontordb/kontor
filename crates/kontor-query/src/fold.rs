@@ -6,9 +6,10 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use kontor_ir::value::{self, Decimal, Float};
-use kontor_ir::{Fold, Op, Unit, Value};
+use kontor_ir::{Fold, Json, Op, Unit, Value};
 
 use crate::eval::{Env, Expr, Key, Sorted, arith, compare, eval, holds, order_rows, truth};
+use crate::json::{object, to_json};
 use crate::{QueryError, Row};
 
 /// An aggregate, planned.
@@ -88,6 +89,8 @@ enum State {
     Bool(Option<bool>),
     Text(Option<String>),
     Array(Option<Vec<Value>>),
+    /// JSON items, or members by key, and whether keys must differ.
+    Json(Option<Vec<(String, Json)>>, bool),
     /// How many, their mean, and the sum of squared distances from it
     /// (Welford's method); and while every value is exact, their sum and
     /// the sum of their squares.
@@ -114,6 +117,7 @@ impl Acc {
             Fold::BoolAnd | Fold::BoolOr => State::Bool(None),
             Fold::StringAgg => State::Text(None),
             Fold::ArrayAgg => State::Array(None),
+            Fold::JsonArrayAgg | Fold::JsonObjectAgg => State::Json(None, false),
             _ => State::Moments(
                 0,
                 0.0,
@@ -149,6 +153,29 @@ impl Acc {
 
     fn add(&mut self, args: &[Value]) -> Result<(), QueryError> {
         let v = args.first().cloned().unwrap_or(Value::Bool(true));
+        if let State::Json(items, once) = &mut self.state {
+            let items = items.get_or_insert_with(Vec::new);
+            let (k, v, absent) = match (self.fold, args) {
+                (Fold::JsonArrayAgg, [v, absent]) => (String::new(), v, absent),
+                (_, [k, v, absent, unique]) => match k {
+                    _ if *unique == Value::Bool(true) && !*once => {
+                        *once = true;
+                        return self.add(args);
+                    }
+                    Value::Null => return Err(QueryError::Null("key".into())),
+                    k => (value::to_text(k).unwrap_or_default(), v, absent),
+                },
+                _ => return Err(QueryError::Shape),
+            };
+            // Objects leave out JSON nulls too, as PostgreSQL's do.
+            let object = self.fold == Fold::JsonObjectAgg;
+            let null = matches!(v, Value::Null) || (object && matches!(v, Value::Json(Json::Null)));
+            if null && *absent == Value::Bool(true) {
+                return Ok(());
+            }
+            items.push((k, to_json(v)?));
+            return Ok(());
+        }
         if v == Value::Null && self.fold != Fold::ArrayAgg {
             return Ok(());
         }
@@ -205,6 +232,7 @@ impl Acc {
                 }
             }
             State::Array(items) => items.get_or_insert_with(Vec::new).push(v),
+            State::Json(..) => return Err(QueryError::Corrupt),
             State::Moments(n, mean, m2, exact) => {
                 let x = float(&v)?;
                 let d = match &v {
@@ -258,6 +286,11 @@ impl Acc {
             State::Bool(b) => b.map_or(Value::Null, Value::Bool),
             State::Text(t) => t.clone().map_or(Value::Null, Value::Text),
             State::Array(items) => items.clone().map_or(Value::Null, Value::Array),
+            State::Json(None, _) => Value::Null,
+            State::Json(Some(items), _) if self.fold == Fold::JsonArrayAgg => {
+                Value::Json(Json::Array(items.iter().map(|(_, j)| j.clone()).collect()))
+            }
+            State::Json(Some(members), unique) => Value::Json(object(members.clone(), *unique)?),
             State::Moments(n, _, m2, exact) => {
                 let sample = matches!(self.fold, Fold::VarSamp | Fold::StddevSamp);
                 let least = if sample { 2 } else { 1 };

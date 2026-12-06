@@ -94,6 +94,7 @@ SELECT id, amount FROM shop.orders WHERE amount > $1 AND note = $2;
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | An instant, shown in UTC |
 | `INTERVAL` | | Months, days and microseconds |
 | `type[]` | `type ARRAY` | Arrays of one dimension of any type above |
+| `JSON` | `JSONB` | JSON values; see [JSON](#json) |
 
 **Literals of these types.** `1.5` and `.5` are decimals; `1e3` and `2.5E-4`
 are floats. Dates, times and intervals are written as text after their type:
@@ -360,6 +361,54 @@ FROM shop.orders;
 Window functions may appear only in the select list and `ORDER BY`, and not
 inside an aggregate or another window function. Named windows (`WINDOW w AS
 (...)`) and `EXCLUDE` are not supported yet.
+
+## JSON
+
+`JSON` holds JSON values as PostgreSQL's `jsonb` does: an object keeps
+each key once, the last one given, in an order of its own (shorter keys
+first); numbers are exact and keep their scale, so `1.50` stays `1.50`; and
+the text it prints is `{"a": 1, "b": [true, null]}`. Text becomes JSON
+where it is stored in a `JSON` column, compared with JSON, or cast with
+`CAST(t AS JSON)` or `t::jsonb`; it must be JSON as RFC 8259 has it.
+
+```sql
+CREATE TABLE shop.events (id INT PRIMARY KEY, body JSON);
+INSERT INTO shop.events VALUES (1, '{"kind": "sale", "items": [{"sku": "a1", "n": 2}]}');
+SELECT body -> 'items' -> 0 ->> 'sku' FROM shop.events WHERE body ->> 'kind' = 'sale';
+```
+
+| Form | What it gives |
+|---|---|
+| `x IS [NOT] JSON [VALUE \| SCALAR \| ARRAY \| OBJECT] [WITH UNIQUE [KEYS]]` | Whether text is JSON of that kind; with `WITH UNIQUE`, whether each object in it has each key once. |
+| `JSON(text [WITH UNIQUE [KEYS]])` | The JSON that text is. |
+| `JSON_SCALAR(v)` | A number, string or truth value as JSON. Dates and times become strings in ISO 8601, such as `"2024-01-02T03:04:05"`. |
+| `JSON_SERIALIZE(j)` | JSON as text. |
+| `JSON_OBJECT(k : v, k VALUE v, ... [NULL \| ABSENT ON NULL] [WITH UNIQUE [KEYS]])` | An object. `ABSENT ON NULL` leaves out members whose value is null, SQL's or JSON's; `NULL ON NULL`, the default, keeps them. |
+| `JSON_ARRAY(v, ... [ABSENT \| NULL ON NULL])` | An array. `ABSENT ON NULL`, the default here, leaves out SQL nulls. |
+| `JSON_ARRAYAGG(v [ORDER BY ...] [ABSENT \| NULL ON NULL])` | An aggregate: the values as an array, in the order given. |
+| `JSON_OBJECTAGG(k : v [NULL \| ABSENT ON NULL] [WITH UNIQUE [KEYS]])` | An aggregate: an object of the keys and values. |
+| `j -> 'key'`, `j -> n` | An object's member, or an array's item from 0; negative `n` counts from the end. A scalar is an array of one, as in PostgreSQL. Null if there is none. |
+| `j ->> 'key'`, `j ->> n` | The same as text: a string without its quotes, JSON null as SQL null. |
+
+The constructors take `RETURNING JSON` (or `JSONB`), and give JSON in any
+case. A value that goes into JSON becomes what PostgreSQL's `to_jsonb`
+makes of it: numbers stay numbers, JSON stays JSON, arrays become arrays,
+and anything else becomes a string of its text. A key that is null, or the
+same key twice where keys must differ, is an error.
+
+JSON values compare as `jsonb` does: objects, then arrays, then truth
+values, numbers, strings and null, with more members or items first; an
+empty array at the top comes before everything else. Equal numbers are
+equal whatever their scale, so `DISTINCT` and `GROUP BY` keep one of
+`{"a": 1}` and `{"a": 1.0}`. JSON cannot be in a primary key, a sealing, a
+data subject or an index, since equal values can be written more than one
+way.
+
+**Where it differs.** A JSON number has at most 38 digits, as a decimal
+does; PostgreSQL keeps more. Text cannot hold `\u0000`, and arrays and
+objects nest at most 256 deep. `JSON_SERIALIZE` and `JSON(text)` give the
+text as `jsonb` prints it, where PostgreSQL's `json` keeps the text as it
+was written.
 
 ## SELECT
 
@@ -814,8 +863,10 @@ Each of these is refused by the parser or the planner:
   `percentile_cont`.
 - Functions other than those listed, such as `overlay`, `format`, `to_char`,
   `age`, `generate_series` and `now()`.
-- The `JSON` type.
-- JSON, graph (SQL/PGQ), time-series and vector queries
+- SQL/JSON path queries: `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS` and
+  `JSON_TABLE`; `JSON_ARRAY` of a query; `FORMAT JSON`; PostgreSQL's other
+  JSON operators and functions, such as `@>`, `?` and `jsonb_set`.
+- Graph (SQL/PGQ), time-series and vector queries
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
 - `SIMILAR TO`, regular expressions; `SELECT ... FOR UPDATE`;
   `FETCH ... WITH TIES`.

@@ -185,6 +185,38 @@ const GOOD: &[(&str, &str)] = &[
         "(seal a.b (subject who person))",
     ),
     ("SEAL a.b BY SUBJECT ()", "(seal a.b (subject))"),
+    (
+        "SELECT j -> 'a' ->> 0 FROM a.b",
+        "(select (scan a.b b) (project (column1 (json-field-text (json-field j \"a\") 0))))",
+    ),
+    (
+        "SELECT x IS NOT JSON OBJECT WITH UNIQUE KEYS FROM a.b",
+        "(select (scan a.b b) (project (column1 (not (is-json x \"object\" true)))))",
+    ),
+    (
+        "SELECT x IS JSON FROM a.b",
+        "(select (scan a.b b) (project (column1 (is-json x \"value\" false))))",
+    ),
+    (
+        "SELECT JSON('[1]' WITH UNIQUE), JSON_SCALAR(1), JSON_SERIALIZE(j RETURNING TEXT) FROM a.b",
+        "(select (scan a.b b) (project (column1 (json-parse \"[1]\" true)) (column2 (json-scalar 1)) (column3 (json-serialize j))))",
+    ),
+    (
+        "SELECT JSON_OBJECT('a' : 1, 'b' VALUE x ABSENT ON NULL WITH UNIQUE KEYS RETURNING JSONB) FROM a.b",
+        "(select (scan a.b b) (project (column1 (json-object true true \"a\" 1 \"b\" x))))",
+    ),
+    (
+        "SELECT JSON_OBJECT(), JSON_ARRAY(), JSON_ARRAY(1, x NULL ON NULL) FROM a.b",
+        "(select (scan a.b b) (project (column1 (json-object false false)) (column2 (json-array true)) (column3 (json-array false 1 x))))",
+    ),
+    (
+        "SELECT JSON_ARRAYAGG(x ORDER BY y DESC NULL ON NULL), JSON_OBJECTAGG(k : v WITH UNIQUE) FROM a.b",
+        "(select (scan a.b b) (group () ($0 (json-array-agg (sort (y desc))) x false) ($1 json-object-agg k v false true)) (project (column1 $0) (column2 $1)))",
+    ),
+    (
+        "SELECT CAST(x AS JSON), x::jsonb FROM a.b",
+        "(select (scan a.b b) (project (column1 (cast x json)) (column2 (cast x json))))",
+    ),
 ];
 
 #[test]

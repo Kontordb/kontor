@@ -14,6 +14,10 @@ Decision IDs (`D-n`) refer to the specification,
   (adding, dropping and renaming columns, renaming tables, defaults and
   `DROP NOT NULL`), `DROP VIEW`, `DROP INDEX`, `DROP POLICY`, `DROP
   KEYSPACE`, and `IF [NOT] EXISTS`.
+- The `JSON` type (SQL:2023), kept as PostgreSQL's `jsonb` keeps it, with
+  `IS JSON`, `JSON()`, `JSON_SCALAR`, `JSON_SERIALIZE`, `JSON_OBJECT`,
+  `JSON_ARRAY`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, and PostgreSQL's `->` and
+  `->>`. The differential tests generate JSON for PostgreSQL too.
 - Resealing (D-81): `SEAL table BY (columns)` and `SEAL table BY SUBJECT
   (column)` change how a table with rows is sealed. `kontor reseal`, or
   `kontor tend`, moves its rows to their new partitions, then retires the
