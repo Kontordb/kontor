@@ -9,6 +9,9 @@ Decision IDs (`D-n`) refer to the specification,
 
 - `kontor --help` and `kontor-server --help` (or `-h`) print how to use them.
   A mistake in the options now points there.
+- `kontor import` loads rows into a table, from CSV (as PostgreSQL's
+  `COPY ... CSV HEADER` writes it; `\N` is null too) or from a table of an
+  SQLite file, through the `sqlite3` program.
 
 ### Changed
 

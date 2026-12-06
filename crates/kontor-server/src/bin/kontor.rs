@@ -15,6 +15,11 @@
 //! subject of that kind (`SEALED BY SUBJECT (column) AS kind`; without `AS`,
 //! the kind is the table's name, as `keyspace.table`). Run `tend` daily.
 //!
+//! `import` loads rows into a table that exists: CSV on standard input, with a
+//! header that names the columns, or a table of an SQLite file, which it reads
+//! with the `sqlite3` program. Rows commit in batches, so a mistake halfway
+//! leaves the rows before it; it says how many.
+//!
 //! Another device, or another person's, sends an application. Once an admin has
 //! added it, it can use `sql`. Make sure who sent it: it can read everything.
 //! `remove` takes the members as `add` named them, and keeps new data from them.
@@ -31,7 +36,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use core::net::SocketAddr;
-use std::io::{BufRead as _, Read as _, Write as _};
+use std::io::{BufRead, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -46,13 +51,14 @@ use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{
     FileBlockStore, FileSecrets, HttpWitness, OsEntropy, SystemWallClock, TlsDialer, TransportKey,
 };
-use kontor_ir::{Statement, Value};
+use kontor_ir::{Column, Statement, Table, Value};
 use kontor_log::KvError;
 use kontor_log::check::PageSource as _;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Role, id_of};
 use kontor_log::recovery::{Holder, Kind, Plan};
 use kontor_mls::MlsMember;
+use kontor_server::import::{self, Csv};
 use kontor_server::{hex, key_bytes};
 use kontor_types::{DomainId, PageSize};
 use kontor_wire::{Dialed, Kept, Remote, RemoteWitness};
@@ -72,6 +78,8 @@ const USAGE: &str = include_str!("../usage/kontor.txt");
 const BEHIND: usize = 1000;
 /// Milliseconds.
 const DAY: u64 = 86_400_000;
+/// Rows that `import` writes in one transaction.
+const BATCH: usize = 256;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -124,12 +132,15 @@ struct Options {
     dir: PathBuf,
     /// Options by name, for `init` to keep.
     set: BTreeMap<String, String>,
+    /// Options of `import`, which are not kept.
+    import: BTreeMap<String, String>,
     words: Vec<String>,
 }
 
 /// The options, or `None` when help was asked for.
 fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, Failure> {
     let (mut set, mut words) = (BTreeMap::new(), Vec::new());
+    let mut import = BTreeMap::new();
     let mut args = args.skip(1);
     while let Some(a) = args.next() {
         if a == "--help" || a == "-h" {
@@ -144,6 +155,10 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, Failur
                 let v = args.next().ok_or(format!("{a} needs a value"))?;
                 set.insert(name.into(), v);
             }
+            Some(name @ ("sqlite" | "from")) => {
+                let v = args.next().ok_or(format!("{a} needs a value"))?;
+                import.insert(name.into(), v);
+            }
             Some(_) => return Err(format!("unknown option {a}").into()),
         }
     }
@@ -151,6 +166,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, Failur
     Ok(Some(Options {
         dir: dir.into(),
         set,
+        import,
         words,
     }))
 }
@@ -457,6 +473,114 @@ impl Device {
         self.attest(&mut c).await
     }
 
+    /// Loads rows into a table: from CSV on standard input, or from a table
+    /// of an SQLite file. Each batch of rows commits on its own.
+    async fn import(&self, name: &str, sqlite: Option<(&str, &str)>) -> Result<(), Failure> {
+        let (keyspace, table) = name
+            .split_once('.')
+            .ok_or("name the table as keyspace.table")?;
+        let table = Table {
+            keyspace: keyspace.into(),
+            name: table.into(),
+        };
+        let c = Box::pin(self.open()).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let mut db = Database::new(c)?;
+        Box::pin(db.refresh()).await?;
+        let t = db.catalog().table(&table)?;
+        let columns = t.schema.columns.clone();
+        let sealed: Vec<String> = t.schema.sealed.clone();
+        let (mut source, mut child, header) = match sqlite {
+            None => {
+                let stdin: Box<dyn BufRead> = Box::new(std::io::stdin().lock());
+                (Csv::new(stdin), None, true)
+            }
+            Some((file, from)) => {
+                let (out, child) = sqlite3(file, from, &columns)?;
+                (Csv::new(out), Some(child), false)
+            }
+        };
+        // The columns in the order of the fields.
+        let order: Vec<Column> = if header {
+            let names = source.record()?.ok_or("there is no header")?;
+            let mut order = Vec::new();
+            for n in names {
+                let n = n.ok_or("a column in the header has no name")?;
+                let c = columns
+                    .iter()
+                    .find(|c| c.name == n || c.name.eq_ignore_ascii_case(&n));
+                order.push(c.ok_or(format!("{name} has no column {n}"))?.clone());
+            }
+            order
+        } else {
+            columns
+        };
+        let partition: Vec<Option<usize>> = sealed
+            .iter()
+            .map(|s| order.iter().position(|c| &c.name == s))
+            .collect();
+        let mut batches: BTreeMap<Vec<Value>, Vec<Vec<Value>>> = BTreeMap::new();
+        let mut done = 0usize;
+        let mut load = async |db: &mut Database<S, Node, FileBlockStore, OsEntropy>,
+                              rows: Vec<Vec<Value>>|
+               -> Result<(), Failure> {
+            let n = rows.len();
+            let (s, params) = insert(name, &order, rows)?;
+            Box::pin(db.run(&self.me, &s, &params)).await?;
+            done = done.saturating_add(n);
+            let both = [&self.me, &self.second];
+            let _ = Box::pin(db.client(domain)?.rebuild_all(both, BEHIND)).await;
+            Ok(())
+        };
+        let read = async {
+            while let Some(fields) = source.record()? {
+                let at = source.line();
+                if fields.len() != order.len() {
+                    return Err(
+                        format!("line {at}: {} fields, not {}", fields.len(), order.len()).into(),
+                    );
+                }
+                let mut row = Vec::with_capacity(fields.len());
+                for (f, c) in fields.iter().zip(&order) {
+                    let v = match sqlite {
+                        None => import::value(f.as_deref(), c.ty),
+                        Some(_) => import::sqlite(f.as_deref().unwrap_or_default(), c.ty),
+                    };
+                    row.push(v.map_err(|e| format!("line {at}, column {}: {e}", c.name))?);
+                }
+                let key: Vec<Value> = partition
+                    .iter()
+                    .map(|p| p.and_then(|p| row.get(p)).cloned().unwrap_or(Value::Null))
+                    .collect();
+                let batch = batches.entry(key.clone()).or_default();
+                batch.push(row);
+                if batch.len() >= BATCH {
+                    let rows = batches.remove(&key).unwrap_or_default();
+                    load(&mut db, rows).await?;
+                }
+            }
+            for (_, rows) in core::mem::take(&mut batches) {
+                load(&mut db, rows).await?;
+            }
+            Ok::<_, Failure>(())
+        }
+        .await;
+        if let Some(mut child) = child.take() {
+            // It may be waiting for us to read on.
+            if read.is_err() {
+                let _ = child.kill();
+            }
+            if !child.wait()?.success() && read.is_ok() {
+                return Err("sqlite3 failed".into());
+            }
+        }
+        drop(load);
+        read.map_err(|e| format!("{e} ({done} rows were imported before)"))?;
+        say(&format!("{done} rows"))?;
+        let mut c = db.detach(domain).ok_or(KvError::Missing)?;
+        self.attest(&mut c).await
+    }
+
     async fn sql(&self, given: Option<&str>) -> Result<(), Failure> {
         let c = Box::pin(self.open()).await?;
         let domain = c.control().domain().ok_or(KvError::Missing)?;
@@ -517,6 +641,75 @@ fn distrust(e: KvError) -> Failure {
         KvError::Fork => "the node shows another history than the witness knows".into(),
         e => format!("the witness does not confirm this: {e}").into(),
     }
+}
+
+/// An `INSERT` of `rows` into `table`, with the values as parameters.
+fn insert(
+    table: &str,
+    columns: &[Column],
+    rows: Vec<Vec<Value>>,
+) -> Result<(Statement, Vec<Value>), Failure> {
+    let names: Vec<String> = columns
+        .iter()
+        .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
+        .collect();
+    let mut sql = format!("INSERT INTO {table} ({}) VALUES ", names.join(", "));
+    let mut params = Vec::new();
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        let mut marks = Vec::new();
+        for v in row {
+            params.push(v);
+            marks.push(format!("${}", params.len()));
+        }
+        sql.push('(');
+        sql.push_str(&marks.join(", "));
+        sql.push(')');
+    }
+    Ok((kontor_sql::parse(&sql)?, params))
+}
+
+/// Runs `sqlite3` to read the `columns` of `table` in `file`, as SQL
+/// literals in CSV.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the composition root runs sqlite3, so that no SQLite library is linked in"
+)]
+fn sqlite3(
+    file: &str,
+    table: &str,
+    columns: &[Column],
+) -> Result<(Box<dyn BufRead>, std::process::Child), Failure> {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let fields: Vec<String> = columns
+        .iter()
+        .map(|c| format!("quote({})", quote(&c.name)))
+        .collect();
+    let query = format!("SELECT {} FROM {}", fields.join(", "), quote(table));
+    // A file whose name starts with a hyphen is not an option.
+    let file = if file.starts_with('-') {
+        format!("./{file}")
+    } else {
+        file.to_owned()
+    };
+    let mut child = std::process::Command::new("sqlite3")
+        .args([
+            "-readonly",
+            "-batch",
+            "-bail",
+            "-csv",
+            "-noheader",
+            &file,
+            &query,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run sqlite3: {e}"))?;
+    let out = child.stdout.take().ok_or("sqlite3 has no output")?;
+    Ok((Box::new(std::io::BufReader::new(out)), child))
 }
 
 fn say(line: &str) -> Result<(), Failure> {
@@ -582,8 +775,13 @@ async fn run(o: Options) -> Result<(), Failure> {
             _ => Err("use: forget <kind> <data subject>".into()),
         },
         (Some("sql"), s) => d.sql(s).await,
+        (Some("import"), Some(table)) if rest.len() == 1 => {
+            let from = o.import.get("from").map_or(table, String::as_str);
+            let sqlite = o.import.get("sqlite").map(|file| (file.as_str(), from));
+            d.import(table, sqlite).await
+        }
         _ => {
-            Err("use: key, init, sql, forget, tend, recover, apply, add, members or remove (see --help)".into())
+            Err("use: key, init, sql, import, forget, tend, recover, apply, add, members or remove (see --help)".into())
         }
     }
 }

@@ -1,4 +1,7 @@
-//! What the programs share: how they write public keys.
+//! What the programs share: how they write public keys, and how `kontor`
+//! reads files to import.
+
+pub mod import;
 
 use core::fmt::Write as _;
 

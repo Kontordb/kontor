@@ -393,3 +393,112 @@ fn the_programs_show_how_to_use_them() {
         );
     }
 }
+
+#[test]
+fn rows_are_imported() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("import");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let me = dir.join("me");
+    let (id, log) = new_device(&me);
+    let server = node(&dir, "127.0.0.1:0", &[id]);
+    let notary = witness(&dir, "127.0.0.1:0", &[id], &[&log]);
+    let w = format!("witness.test={}", at(&notary));
+    kontor(&me, &["init", "--node", &at(&server), "--witness", &w], "").unwrap();
+    let sql = "CREATE KEYSPACE app;
+        CREATE TABLE app.people (id INT PRIMARY KEY, name TEXT NOT NULL, active BOOL,
+            tag BYTES, ref UUID, region TEXT NOT NULL) SEALED BY (region);
+        CREATE PARTITION OF app.people FOR ('eu');
+        CREATE PARTITION OF app.people FOR ('us');";
+    kontor(&me, &["sql"], sql).unwrap();
+
+    // As PostgreSQL's COPY writes it, with the columns in another order.
+    let csv = "region,id,name,active,tag,ref\r\n\
+        eu,1,\"Ada, \"\"the first\"\"\",t,\\x00ff,00010203-0405-0607-0809-0a0b0c0d0e0f\r\n\
+        us,2,\"two\nlines\",f,,\r\n\
+        eu,3,\"\",,\\x,\r\n";
+    let import = ["import", "app.people"];
+    assert_eq!(kontor(&me, &import, csv).unwrap(), "3 rows\n");
+    let all = [
+        "sql",
+        "SELECT id, name, active, tag, ref, region FROM app.people ORDER BY id",
+    ];
+    let want = "id\tname\tactive\ttag\tref\tregion\n\
+        1\tAda, \"the first\"\ttrue\t00ff\t000102030405060708090a0b0c0d0e0f\teu\n\
+        2\ttwo\nlines\tfalse\tNULL\tNULL\tus\n\
+        3\t\tNULL\t\tNULL\teu\n";
+    assert_eq!(kontor(&me, &all, "").unwrap(), want);
+
+    // A mistake names its line, and what was imported before it.
+    let bad = "id,name,region\n4,d,eu\n5,e,eu,extra\n";
+    let e = kontor(&me, &import, bad).unwrap_err();
+    assert!(e.contains("line 3: 4 fields, not 3"), "{e}");
+    assert!(
+        kontor(&me, &import, "id,nope\n")
+            .unwrap_err()
+            .contains("no column nope")
+    );
+
+    // From a table of an SQLite file, through the sqlite3 program.
+    let file = dir.join("old.db");
+    let made = Command::new("sqlite3")
+        .arg(&file)
+        .arg(
+            "CREATE TABLE people (id INTEGER, name TEXT, active INTEGER, tag BLOB, ref BLOB, region TEXT);
+             INSERT INTO people VALUES (10, 'it''s', 1, X'0aff', NULL, 'us'), (11, 'k', NULL, NULL, NULL, 'eu');",
+        )
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let from = [
+        "import",
+        "app.people",
+        "--sqlite",
+        file.to_str().unwrap(),
+        "--from",
+        "people",
+    ];
+    assert_eq!(kontor(&me, &from, "").unwrap(), "2 rows\n");
+    let missing = [
+        "import",
+        "app.people",
+        "--sqlite",
+        file.to_str().unwrap(),
+        "--from",
+        "nope",
+    ];
+    assert!(
+        kontor(&me, &missing, "")
+            .unwrap_err()
+            .contains("no such table")
+    );
+    // One that does not fit fails, and sqlite3 is not left waiting.
+    let wrong = Command::new("sqlite3")
+        .arg(&file)
+        .arg(
+            "CREATE TABLE many (id, name, active, tag, ref, region);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+             INSERT INTO many SELECT 'x' || i, 'n', NULL, NULL, NULL, 'eu' FROM n;",
+        )
+        .status()
+        .unwrap();
+    assert!(wrong.success());
+    let many = [
+        "import",
+        "app.people",
+        "--sqlite",
+        file.to_str().unwrap(),
+        "--from",
+        "many",
+    ];
+    assert!(kontor(&me, &many, "").unwrap_err().contains("not int: x1"));
+    let some = [
+        "sql",
+        "SELECT id, name, active, tag FROM app.people WHERE id >= 10 ORDER BY id",
+    ];
+    assert_eq!(
+        kontor(&me, &some, "").unwrap(),
+        "id\tname\tactive\ttag\n10\tit's\ttrue\t0aff\n11\tk\tNULL\tNULL\n"
+    );
+    drop((server, notary));
+}

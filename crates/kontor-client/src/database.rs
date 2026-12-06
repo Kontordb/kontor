@@ -268,7 +268,7 @@ where
     }
 
     /// Catches up with the log, and with changes to the tables.
-    async fn refresh(&mut self) -> Result<(), DbError> {
+    pub async fn refresh(&mut self) -> Result<(), DbError> {
         for c in self.clients.values_mut() {
             Box::pin(c.catch_up()).await?;
         }
