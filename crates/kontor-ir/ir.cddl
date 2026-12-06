@@ -85,6 +85,7 @@ type             = h<"bool"> / h<"smallint"> / h<"int"> / h<"decimal"> / h<"floa
                  / [h<"varchar">, 1..4294967295]
                  / [h<"char">, 1..4294967295]
                  / [h<"array">, type] / h<"json">
+                 / h<"vector"> / [h<"vector">, 1..16000]
 create-policy    = [h<"create-policy">, name, table, action, expr, enforced]
 action           = h<"all"> / h<"select"> / h<"insert"> / h<"update">
                  / h<"delete">

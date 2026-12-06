@@ -56,6 +56,11 @@ Decision IDs (`D-n`) refer to the specification,
   shreds them. `kontor tend` packs the rows of closed chunks into compressed
   column pages (deltas of deltas, XOR floats, dictionaries, bitmaps), which
   reads and writes see through.
+- Vectors (W6): `VECTOR(n)` of 32-bit floats as pgvector has them, with
+  the distance operators `<->`, `<=>`, `<#>` and `<+>`, their functions,
+  `vector_dims`, `vector_norm`, `l2_normalize` and element-wise arithmetic.
+  The differential tests compare them with pgvector, whose image the CI's
+  PostgreSQL now runs.
 - A scan narrows by what the query says of a column equal to it in the same
   conjunction (`a.id = b.id AND a.id = 3` narrows both), and a query that
   reads one range of a table twice loads it once.

@@ -941,6 +941,16 @@ impl Parser {
             "timestamptz" => Type::TimestampTz,
             "interval" => Type::Interval,
             "json" | "jsonb" => Type::Json,
+            "vector" => {
+                if self.symbol("(") {
+                    let max = u32::try_from(kontor_ir::value::MAX_DIMS).unwrap_or(u32::MAX);
+                    let n = self.size(1..=max)?;
+                    self.expect(")")?;
+                    Type::Vector(Some(n))
+                } else {
+                    Type::Vector(None)
+                }
+            }
             _ => return Err(e),
         };
         if self.symbol("[") {
@@ -1948,6 +1958,10 @@ impl Parser {
                 ">" => Some((Op::Gt, 4)),
                 ">=" => Some((Op::Ge, 4)),
                 "||" => Some((Op::Concat, 5)),
+                "<->" => Some((Op::L2Distance, 5)),
+                "<=>" => Some((Op::CosineDistance, 5)),
+                "<#>" => Some((Op::NegativeInnerProduct, 5)),
+                "<+>" => Some((Op::L1Distance, 5)),
                 "->" => Some((Op::JsonField, 5)),
                 "->>" => Some((Op::JsonFieldText, 5)),
                 "+" => Some((Op::Add, 6)),
@@ -2921,6 +2935,13 @@ fn function_named(name: &str) -> Option<Op> {
         "date_part" => Op::DatePart,
         "date_trunc" => Op::DateTrunc,
         "date_bin" => Op::DateBin,
+        "l2_distance" => Op::L2Distance,
+        "cosine_distance" => Op::CosineDistance,
+        "inner_product" => Op::InnerProduct,
+        "l1_distance" => Op::L1Distance,
+        "vector_dims" => Op::VectorDims,
+        "vector_norm" | "l2_norm" => Op::VectorNorm,
+        "l2_normalize" => Op::L2Normalize,
         "time_bucket" => Op::TimeBucket,
         "make_date" => Op::MakeDate,
         "make_time" => Op::MakeTime,

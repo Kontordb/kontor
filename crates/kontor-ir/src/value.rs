@@ -475,7 +475,15 @@ impl fmt::Display for Float {
         if x.is_infinite() {
             return f.write_str(if x > 0.0 { "Infinity" } else { "-Infinity" });
         }
-        let sci = format!("{x:e}");
+        shortest(f, &format!("{x:e}"), 15)
+    }
+}
+
+/// The shortest digits that read back, as PostgreSQL prints a float: with an
+/// exponent below 10^-4 or from 10^`upto`.
+fn shortest(f: &mut fmt::Formatter<'_>, sci: &str, upto: i32) -> fmt::Result {
+    {
+        let sci = sci.to_string();
         let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
         let exp: i32 = exp.parse().unwrap_or(0);
         let (sign, mantissa) = match mantissa.strip_prefix('-') {
@@ -484,7 +492,7 @@ impl fmt::Display for Float {
         };
         let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
         f.write_str(sign)?;
-        if !(-4..15).contains(&exp) {
+        if !(-4..upto).contains(&exp) {
             let (first, rest) = digits.split_at(1.min(digits.len()));
             f.write_str(first)?;
             if !rest.is_empty() {
@@ -515,6 +523,16 @@ impl fmt::Display for Float {
 )]
 pub const fn int_to_f64(n: i64) -> f64 {
     n as f64
+}
+
+/// The nearest 32-bit float, or an infinite one.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "rounding to the nearest float is what a vector's elements do"
+)]
+pub const fn to_f32(x: f64) -> f32 {
+    x as f32
 }
 
 /// The whole part of a number. `core` has no `f64::trunc`.
@@ -1117,6 +1135,83 @@ pub fn between(a: i64, b: i64) -> Option<Interval> {
     })
 }
 
+/// The most dimensions a vector has, as in pgvector.
+pub const MAX_DIMS: usize = 16_000;
+
+/// A vector of 32-bit floats, none of them infinite or NaN, as pgvector
+/// keeps it. Vectors compare by their elements in turn, then by length.
+#[derive(Clone, Debug)]
+pub struct Vector(Vec<f32>);
+
+impl Vector {
+    /// The vector of these elements, if they are finite and there are 1 to
+    /// [`MAX_DIMS`] of them.
+    pub fn new(v: Vec<f32>) -> Option<Self> {
+        (!v.is_empty() && v.len() <= MAX_DIMS && v.iter().all(|x| x.is_finite())).then_some(Self(v))
+    }
+
+    /// Its elements.
+    pub fn get(&self) -> &[f32] {
+        &self.0
+    }
+
+    /// Reads `[1, 2.5, -3]`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let inner = s.trim().strip_prefix('[')?.strip_suffix(']')?;
+        let items = inner.split(',').map(|x| x.trim().parse::<f32>().ok());
+        Self::new(items.collect::<Option<_>>()?)
+    }
+}
+
+impl PartialEq for Vector {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Vector {}
+
+impl PartialOrd for Vector {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Vector {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for (a, b) in self.0.iter().zip(&other.0) {
+            match a.partial_cmp(b) {
+                Some(Ordering::Equal) | None => {}
+                Some(o) => return o,
+            }
+        }
+        self.0.len().cmp(&other.0.len())
+    }
+}
+
+impl core::hash::Hash for Vector {
+    fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
+        self.0.len().hash(h);
+        for x in &self.0 {
+            // -0 is 0.
+            (if *x == 0.0 { 0 } else { x.to_bits() }).hash(h);
+        }
+    }
+}
+
+impl fmt::Display for Vector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[")?;
+        for (i, x) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            shortest(f, &format!("{x:e}"), 6)?;
+        }
+        f.write_str("]")
+    }
+}
+
 /// Its text, as `CAST(v AS TEXT)` gives it. None for null.
 pub fn to_text(v: &Value) -> Option<String> {
     Some(match v {
@@ -1139,6 +1234,7 @@ pub fn to_text(v: &Value) -> Option<String> {
         Value::TimestampTz(t) => format!("{}+00", format_timestamp(*t)),
         Value::Interval(i) => i.to_string(),
         Value::Json(j) => j.to_string(),
+        Value::Vector(v) => v.to_string(),
         Value::Array(a) => {
             let mut s = String::from("{");
             for (i, v) in a.iter().enumerate() {
@@ -1258,6 +1354,7 @@ pub fn parse(s: &str, ty: &Type) -> Result<Value, ValueError> {
         Type::TimestampTz => Value::TimestampTz(parse_timestamp(s, true).ok_or(f)?),
         Type::Interval => Value::Interval(Interval::parse(s).ok_or(f)?),
         Type::Json => Value::Json(Json::parse(s)?),
+        Type::Vector(n) => fit(Value::Vector(Vector::parse(s).ok_or(f)?), &Type::Vector(*n))?,
         Type::Array(of) => {
             let items = parse_array(s).ok_or(f)?;
             let items = items.into_iter().map(|i| match i {
@@ -1390,6 +1487,24 @@ pub fn fit(v: Value, ty: &Type) -> Result<Value, ValueError> {
             let items = items.into_iter().map(|v| fit(v, of));
             Value::Array(items.collect::<Result<_, _>>()?)
         }
+        (Type::Vector(n), Value::Vector(v)) => {
+            if n.is_some_and(|n| usize::try_from(n).ok() != Some(v.get().len())) {
+                return Err(ValueError::Range);
+            }
+            Value::Vector(v)
+        }
+        (Type::Vector(_), Value::Text(s)) => parse(&s, ty)?,
+        // An array of numbers, without nulls.
+        (Type::Vector(n), Value::Array(items)) => {
+            let x = items.into_iter().map(|v| match v {
+                Value::Int(n) => Ok(to_f32(int_to_f64(n))),
+                Value::Decimal(d) => Ok(to_f32(d.to_f64())),
+                Value::Float(x) => Ok(to_f32(x.get())),
+                _ => Err(ValueError::Type),
+            });
+            let v = Vector::new(x.collect::<Result<_, _>>()?).ok_or(ValueError::Range)?;
+            fit(Value::Vector(v), &Type::Vector(*n))?
+        }
         _ => return Err(e),
     })
 }
@@ -1440,6 +1555,12 @@ pub fn cast(v: Value, ty: &Type, explicit: bool) -> Result<Value, ValueError> {
             let items = items.into_iter().map(|v| cast(v, of, explicit));
             Value::Array(items.collect::<Result<_, _>>()?)
         }
+        (Type::Array(of), Value::Vector(v)) if **of == Type::Float => Value::Array(
+            v.get()
+                .iter()
+                .map(|x| Value::Float(Float::new(f64::from(*x))))
+                .collect(),
+        ),
         (ty, v) => fit(v, ty)?,
     })
 }
@@ -1457,6 +1578,7 @@ fn class(v: &Value) -> u8 {
         Value::Interval(_) => 7,
         Value::Array(_) => 8,
         Value::Json(_) => 9,
+        Value::Vector(_) => 10,
     }
 }
 
@@ -1499,13 +1621,16 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, ValueError> {
     let e = ValueError::Type;
     Ok(Some(match (a, b) {
         (Value::Null, _) | (_, Value::Null) => return Ok(None),
-        (Value::Text(s), other) | (other, Value::Text(s)) if matches!(class(other), 5..=7 | 9) => {
+        (Value::Text(s), other) | (other, Value::Text(s))
+            if matches!(class(other), 5..=7 | 9 | 10) =>
+        {
             let ty = match other {
                 Value::Date(_) => Type::Date,
                 Value::Timestamp(_) => Type::Timestamp,
                 Value::TimestampTz(_) => Type::TimestampTz,
                 Value::Time(_) => Type::Time,
                 Value::Json(_) => Type::Json,
+                Value::Vector(_) => Type::Vector(None),
                 _ => Type::Interval,
             };
             let parsed = parse(s, &ty)?;

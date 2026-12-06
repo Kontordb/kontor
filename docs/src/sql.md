@@ -95,6 +95,7 @@ SELECT id, amount FROM shop.orders WHERE amount > $1 AND note = $2;
 | `INTERVAL` | | Months, days and microseconds |
 | `type[]` | `type ARRAY` | Arrays of one dimension of any type above |
 | `JSON` | `JSONB` | JSON values; see [JSON](#json) |
+| `VECTOR(n)` | `VECTOR` (any length) | Vectors of 1 to 16000 finite 32-bit floats, as pgvector has them; see [vectors](#vectors) |
 
 **Literals of these types.** `1.5` and `.5` are decimals; `1e3` and `2.5E-4`
 are floats. Dates, times and intervals are written as text after their type:
@@ -193,7 +194,7 @@ From loosest to tightest binding:
 | 2 | `AND` |
 | 3 | `NOT` |
 | 4 | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL \| TRUE \| FALSE \| UNKNOWN`, `IS [NOT] DISTINCT FROM`, `[NOT] IN`, `[NOT] LIKE`, `[NOT] ILIKE`, `[NOT] BETWEEN ... AND ...` |
-| 5 | `\|\|` (text concatenation) |
+| 5 | `\|\|` (text concatenation), `<->`, `<=>`, `<#>`, `<+>` (vector distances) |
 | 6 | `+`, `-` |
 | 7 | `*`, `/`, `%` |
 | 8 | unary `-` and `+` |
@@ -576,6 +577,28 @@ edges with the edge table's keys or indexes where the pattern fixes the
 vertex's key, as `(a WHERE a.id = 3)` does. A pattern becomes one join for
 each way of picking a table for each element; one that would need more than
 4096 joins is refused, as is any query inside `GRAPH_TABLE`.
+
+## Vectors
+
+`VECTOR(n)` holds vectors of `n` 32-bit floats, written `'[1, 2.5, -3]'`, or
+cast from an array of numbers. They print as pgvector prints them, with the
+fewest digits that read back. A vector cannot be a key or in an index yet.
+
+| Operator or function | Result |
+|---|---|
+| `a <-> b`, `l2_distance(a, b)` | Euclidean distance |
+| `a <=> b`, `cosine_distance(a, b)` | One minus the cosine of the angle; NaN for a vector of zeros |
+| `a <#> b` | The inner product, negated, so that nearer sorts first |
+| `inner_product(a, b)` | The inner product |
+| `a <+> b`, `l1_distance(a, b)` | Taxicab distance |
+| `a + b`, `a - b`, `a * b` | Element by element |
+| `vector_dims(a)`, `vector_norm(a)`, `l2_normalize(a)` | Dimensions, Euclidean length, and the vector scaled to length 1 |
+
+Vectors of different lengths are refused. Distances are summed in single
+precision, in order; pgvector lets its compiler reorder and fuse the sums,
+so the last digits can differ from it. The differential tests compare
+generated vector queries with pgvector to within that rounding.
+`ORDER BY v <-> '[...]' LIMIT k` finds the nearest rows exactly.
 
 ## Gap filling
 
@@ -1157,8 +1180,8 @@ Each of these is refused by the parser or the planner:
 - `JSON_ARRAY` of a query; `FORMAT JSON` outside the columns of
   `JSON_TABLE`; `JSON_TABLE`'s `PLAN` clauses; PostgreSQL's
   other JSON operators and functions, such as `@>`, `?` and `jsonb_set`.
-- Vector queries
-  ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+- Vector indexes; `halfvec`, `sparsevec` and `bit` vectors; `avg` and `sum`
+  of vectors; `subvector` and casts from vectors but to `real[]`.
 - In graphs: `ALTER PROPERTY GRAPH`; unbounded quantifiers (`*`, `+`,
   `{m,}`); quantified and parenthesized path patterns other than single
   edges; path variables, `ANY`, `ALL` and `SHORTEST`; `~[...]~` edges;

@@ -27,7 +27,7 @@ mod tree;
 pub mod value;
 pub use json::Json;
 pub use tree::Node;
-pub use value::{Decimal, Float, Interval};
+pub use value::{Decimal, Float, Interval, Vector};
 
 /// Why something is not a query.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,6 +79,8 @@ pub enum Value {
     Array(Vec<Self>),
     /// A JSON value.
     Json(Json),
+    /// A vector of 32-bit floats.
+    Vector(value::Vector),
 }
 
 /// Defines an enum whose variants have names in queries.
@@ -141,6 +143,8 @@ pub enum Type {
     Array(Box<Self>),
     /// JSON values.
     Json,
+    /// Vectors of 32-bit floats, of so many dimensions if it says.
+    Vector(Option<u32>),
 }
 
 /// Names of the types without parameters.
@@ -159,6 +163,7 @@ const TYPES: &[(&str, Type)] = &[
     ("timestamptz", Type::TimestampTz),
     ("interval", Type::Interval),
     ("json", Type::Json),
+    ("vector", Type::Vector(None)),
 ];
 
 impl fmt::Display for Type {
@@ -168,6 +173,7 @@ impl fmt::Display for Type {
             Self::Varchar(n) => write!(f, "varchar({n})"),
             Self::Char(n) => write!(f, "char({n})"),
             Self::Array(t) => write!(f, "{t}[]"),
+            Self::Vector(Some(n)) => write!(f, "vector({n})"),
             t => {
                 let name = TYPES.iter().find(|(_, x)| x == t).map_or("?", |(n, _)| n);
                 f.write_str(name)
@@ -344,6 +350,22 @@ named! {
         /// `time_bucket`, whose origin is 2000-01-03, a Monday, or for
         /// widths in months 2000-01-01.
         TimeBucket = "time-bucket",
+        /// The Euclidean distance between two vectors (pgvector's `<->`).
+        L2Distance = "l2-distance",
+        /// One minus the cosine of the angle between two vectors (`<=>`).
+        CosineDistance = "cosine-distance",
+        /// The inner product of two vectors, negated (`<#>`).
+        NegativeInnerProduct = "negative-inner-product",
+        /// The inner product of two vectors.
+        InnerProduct = "inner-product",
+        /// The taxicab distance between two vectors (`<+>`).
+        L1Distance = "l1-distance",
+        /// How many dimensions a vector has.
+        VectorDims = "vector-dims",
+        /// A vector's Euclidean length.
+        VectorNorm = "vector-norm",
+        /// A vector scaled to length 1, or a vector of zeros as it is.
+        L2Normalize = "l2-normalize",
         /// The date of a year, month and day.
         MakeDate = "make-date",
         /// The time of an hour, minute and second.
@@ -432,6 +454,12 @@ impl Op {
             Self::Like | Self::ILike | Self::Substring | Self::Lpad | Self::Rpad => (2, 3),
             Self::ArrayToString => (2, 3),
             Self::Replace | Self::SplitPart | Self::MakeDate | Self::MakeTime => (3, 3),
+            Self::L2Distance
+            | Self::CosineDistance
+            | Self::NegativeInnerProduct
+            | Self::InnerProduct
+            | Self::L1Distance => (2, 2),
+            Self::VectorDims | Self::VectorNorm | Self::L2Normalize => (1, 1),
             Self::DateBin => (3, 3),
             Self::TimeBucket => (2, 3),
             Self::MakeTimestamp => (6, 6),
@@ -1677,6 +1705,7 @@ impl Ir for Value {
             ),
             Self::Array(a) => call("array", nodes(a)),
             Self::Json(j) => text("json", j.to_string()),
+            Self::Vector(v) => text("vector", v.to_string()),
         }
     }
 
@@ -1712,6 +1741,7 @@ impl Ir for Value {
                     }
                     ("array", items) => return all(items).map(Self::Array),
                     ("json", [Node::Text(s)]) => Json::parse(s).ok().map(Self::Json),
+                    ("vector", [Node::Text(s)]) => value::Vector::parse(s).map(Self::Vector),
                     _ => None,
                 };
                 // Each value has one form: 1.50 is not 1.5.
@@ -1732,6 +1762,7 @@ const VALUES: &[&str] = &[
     "interval",
     "array",
     "json",
+    "vector",
 ];
 
 impl Ir for Type {
@@ -1742,6 +1773,7 @@ impl Ir for Type {
             Self::Varchar(n) => call("varchar", [int(*n)]),
             Self::Char(n) => call("char", [int(*n)]),
             Self::Array(t) => call("array", [t.node()]),
+            Self::Vector(Some(n)) => call("vector", [int(*n)]),
             t => Node::name(TYPES.iter().find(|(_, x)| x == t).map_or("?", |(n, _)| n)),
         }
     }
@@ -1776,6 +1808,13 @@ impl Ir for Type {
                 ("varchar", [Node::Int(n)]) => Self::Varchar(length(n)?),
                 ("char", [Node::Int(n)]) => Self::Char(length(n)?),
                 ("array", [t]) => Self::Array(Box::new(Self::read(t)?)),
+                ("vector", [Node::Int(n)]) => {
+                    let n = length(n)?;
+                    if usize::try_from(n).map_or(true, |n| n > value::MAX_DIMS) {
+                        return Err(IrError::Shape);
+                    }
+                    Self::Vector(Some(n))
+                }
                 _ => return Err(IrError::Shape),
             },
         })

@@ -324,6 +324,25 @@ pub(crate) fn arith(op: Op, a: &Value, b: &Value) -> Result<Value, QueryError> {
     };
     let midnight = |d: &i32| i64::from(*d).checked_mul(DAY).ok_or(range.clone());
     Ok(match (op, a, b) {
+        (Op::Add | Op::Sub | Op::Mul, Value::Vector(_), Value::Vector(_) | Value::Text(_))
+        | (Op::Add | Op::Sub | Op::Mul, Value::Text(_), Value::Vector(_)) => {
+            let as_vector = |v: &Value| match v {
+                Value::Vector(v) => Ok(v.clone()),
+                Value::Text(s) => kontor_ir::Vector::parse(s).ok_or(QueryError::Format),
+                _ => Err(QueryError::Type),
+            };
+            let (x, y) = (as_vector(a)?, as_vector(b)?);
+            let (x, y) = (x.get(), y.get());
+            if x.len() != y.len() {
+                return Err(range);
+            }
+            let each = x.iter().zip(y).map(|(x, y)| match op {
+                Op::Add => x + y,
+                Op::Sub => x - y,
+                _ => x * y,
+            });
+            crate::func::vector_of(each.collect())?
+        }
         (Op::Add, Int(x), Int(y)) => int(x.checked_add(*y))?,
         (Op::Sub, Int(x), Int(y)) => int(x.checked_sub(*y))?,
         (Op::Mul, Int(x), Int(y)) => int(x.checked_mul(*y))?,

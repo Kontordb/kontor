@@ -496,6 +496,28 @@ pub(crate) fn call(op: Op, args: &[Value]) -> Result<Value, QueryError> {
         }
         (Op::DateTrunc, [field, x]) => date_trunc(&text(field)?.to_ascii_lowercase(), x),
         (Op::DateBin, [stride, x, origin]) => date_bin(stride, x, origin),
+        (
+            Op::L2Distance
+            | Op::CosineDistance
+            | Op::NegativeInnerProduct
+            | Op::InnerProduct
+            | Op::L1Distance,
+            [a, b],
+        ) => distance(op, &vector(a)?, &vector(b)?),
+        (Op::VectorDims, [v]) => count(vector(v)?.len()),
+        (Op::VectorNorm, [v]) => Ok(Value::Float(Float::new(norm(&vector(v)?)))),
+        (Op::L2Normalize, [v]) => {
+            let v = vector(v)?;
+            let n = norm(&v);
+            let x = v.iter().map(|x| {
+                if n > 0.0 {
+                    value::to_f32(f64::from(*x) / n)
+                } else {
+                    *x
+                }
+            });
+            vector_of(x.collect())
+        }
         (Op::TimeBucket, [width, x]) => time_bucket(width, x, None),
         (Op::TimeBucket, [width, x, origin]) => time_bucket(width, x, Some(origin)),
         (Op::MakeDate, [y, m, d]) => {
@@ -783,6 +805,81 @@ fn date_field(field: &str, day: i32, time: Option<i64>) -> Result<(i128, u8), Qu
         ("microseconds" | "microsecond", Some(t)) => whole(parts(t).2),
         _ => Err(QueryError::Format),
     }
+}
+
+/// A vector's elements; text is read as a vector, as PostgreSQL reads a
+/// literal of no type.
+fn vector(v: &Value) -> Result<alloc::borrow::Cow<'_, [f32]>, QueryError> {
+    match v {
+        Value::Vector(v) => Ok(alloc::borrow::Cow::Borrowed(v.get())),
+        Value::Text(s) => {
+            let v = kontor_ir::Vector::parse(s).ok_or(QueryError::Format)?;
+            Ok(alloc::borrow::Cow::Owned(v.get().to_vec()))
+        }
+        _ => Err(QueryError::Type),
+    }
+}
+
+/// A vector of these elements, which must be finite.
+pub(crate) fn vector_of(x: Vec<f32>) -> Result<Value, QueryError> {
+    kontor_ir::Vector::new(x)
+        .map(Value::Vector)
+        .ok_or(QueryError::Range)
+}
+
+/// A vector's Euclidean length, summed in doubles as pgvector does.
+fn norm(v: &[f32]) -> f64 {
+    let sum: f64 = v.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
+    libm::sqrt(sum)
+}
+
+/// A distance between vectors of the same length, summed in single
+/// precision in order, as pgvector does.
+fn distance(op: Op, a: &[f32], b: &[f32]) -> Result<Value, QueryError> {
+    if a.len() != b.len() {
+        return Err(QueryError::Range);
+    }
+    let pairs = a.iter().zip(b);
+    let d = match op {
+        Op::L2Distance => {
+            let mut sum = 0.0f32;
+            for (x, y) in pairs {
+                let diff = x - y;
+                sum += diff * diff;
+            }
+            libm::sqrt(f64::from(sum))
+        }
+        Op::InnerProduct | Op::NegativeInnerProduct => {
+            let mut sum = 0.0f32;
+            for (x, y) in pairs {
+                sum += x * y;
+            }
+            let sum = f64::from(sum);
+            if op == Op::InnerProduct { sum } else { -sum }
+        }
+        Op::L1Distance => {
+            let mut sum = 0.0f32;
+            for (x, y) in pairs {
+                sum += (x - y).abs();
+            }
+            f64::from(sum)
+        }
+        _ => {
+            let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+            for (x, y) in pairs {
+                dot += x * y;
+                na += x * x;
+                nb += y * y;
+            }
+            let similarity = f64::from(dot) / libm::sqrt(f64::from(na) * f64::from(nb));
+            if similarity.is_nan() {
+                f64::NAN
+            } else {
+                1.0 - similarity.clamp(-1.0, 1.0)
+            }
+        }
+    };
+    Ok(Value::Float(Float::new(d)))
 }
 
 /// A stride without months, in microseconds, which must be positive.

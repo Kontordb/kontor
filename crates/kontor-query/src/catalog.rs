@@ -344,7 +344,7 @@ fn plain(name: &str) -> Result<(), QueryError> {
 /// values can be written in more than one way.
 fn keyable(ty: &Type) -> bool {
     match ty {
-        Type::Json => false,
+        Type::Json | Type::Vector(_) => false,
         Type::Array(of) => keyable(of),
         _ => true,
     }

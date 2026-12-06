@@ -2634,3 +2634,213 @@ fn gap_filling_against_postgresql() {
     eprintln!("gap filling made {rows} rows in all");
     report(&run);
 }
+
+/// A vector literal of `n` elements: small numbers, often repeated, and
+/// sometimes ones that 32-bit floats round.
+fn vector_literal(rng: &mut Rng, n: usize) -> String {
+    let items: Vec<String> = (0..n)
+        .map(|_| match rng.below(6) {
+            0 => format!("{}", rng.int(-3, 3)),
+            1 => format!("{}.25", rng.int(-3, 3)),
+            2 => (*rng.pick(&[
+                "0.1",
+                "1e-3",
+                "1234.5678",
+                "-0",
+                "3.14159265358979",
+                "1e7",
+                "2.5e-5",
+            ]))
+            .to_owned(),
+            _ => format!("{}.{}", rng.int(-9, 9), rng.int(0, 99)),
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+#[test]
+fn vectors_against_pgvector() {
+    let Ok(conn) = std::env::var("KONTOR_DIFF_PG") else {
+        eprintln!("KONTOR_DIFF_PG is not set: skipped");
+        return;
+    };
+    // Only where pgvector is installed.
+    if !matches!(
+        postgres_long(&conn, "CREATE EXTENSION IF NOT EXISTS vector"),
+        Answer::Rows(_)
+    ) {
+        // The CI's PostgreSQL has it, and says so.
+        assert!(
+            std::env::var("KONTOR_DIFF_PGVECTOR").is_err(),
+            "pgvector is not installed"
+        );
+        eprintln!("pgvector is not installed: vectors are not compared");
+        return;
+    }
+    let first: u64 = std::env::var("KONTOR_DIFF_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let queries: usize = std::env::var("KONTOR_DIFF_QUERIES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(400);
+    let mut rng = Rng(first);
+    let mut statements = vec![
+        "CREATE TABLE vs.v (id INT PRIMARY KEY, a VECTOR(3), b VECTOR(3), c VECTOR)".to_owned(),
+    ];
+    for id in 0..rng.int(1, 25) {
+        let cell = |rng: &mut Rng, n: usize| {
+            if rng.chance(10) {
+                "NULL".to_owned()
+            } else {
+                format!("'{}'", vector_literal(rng, n))
+            }
+        };
+        let (a, b) = (cell(&mut rng, 3), cell(&mut rng, 3));
+        let n = *rng.pick(&[2usize, 3, 3]);
+        let c = cell(&mut rng, n);
+        statements.push(format!("INSERT INTO vs.v VALUES ({id}, {a}, {b}, {c})"));
+    }
+    let mut db = Db::default();
+    db.run("CREATE KEYSPACE vs").unwrap();
+    for s in &statements {
+        db.run(s).unwrap();
+    }
+    let mut script = String::from(
+        "DROP SCHEMA IF EXISTS vs CASCADE; CREATE SCHEMA vs; SET client_min_messages = warning;\n",
+    );
+    for s in &statements {
+        script.push_str(s);
+        script.push_str(";\n");
+    }
+    let out = Command::new("psql")
+        .args([
+            conn.as_str(),
+            "-X",
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            &script,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut run = Run {
+        other: "pgvector",
+        checked: 0,
+        failures: Vec::new(),
+        lenient: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for i in 0..queries {
+        let col = |rng: &mut Rng| (*rng.pick(&["x.a", "x.b", "x.c", "x.a", "x.b"])).to_owned();
+        let vec = |rng: &mut Rng| {
+            if rng.chance(70) {
+                col(rng)
+            } else {
+                let n = *rng.pick(&[3usize, 3, 2]);
+                format!("'{}'::vector", vector_literal(rng, n))
+            }
+        };
+        let e = match rng.below(14) {
+            0..=4 => {
+                let op = *rng.pick(&["<->", "<=>", "<#>", "<+>"]);
+                format!("({} {op} {})", vec(&mut rng), vec(&mut rng))
+            }
+            5 => {
+                let f = *rng.pick(&[
+                    "l2_distance",
+                    "cosine_distance",
+                    "inner_product",
+                    "l1_distance",
+                ]);
+                format!("{f}({}, {})", vec(&mut rng), vec(&mut rng))
+            }
+            6 => format!("vector_dims({})", vec(&mut rng)),
+            7 => format!("vector_norm({})", vec(&mut rng)),
+            8 => format!("l2_normalize({})", vec(&mut rng)),
+            9 => {
+                let op = *rng.pick(&["+", "-", "*"]);
+                format!("({} {op} {})", vec(&mut rng), vec(&mut rng))
+            }
+            10 => {
+                let op = *rng.pick(&["=", "<>", "<", ">=", "IS DISTINCT FROM"]);
+                format!("({} {op} {})", vec(&mut rng), vec(&mut rng))
+            }
+            11 => format!(
+                "CAST(ARRAY[{}, {}, {}] AS VECTOR(3))",
+                rng.int(-5, 5),
+                rng.int(-5, 5),
+                rng.pick(&["0.5", "2", "1e3"])
+            ),
+            12 => format!("CAST({} AS VECTOR(3))", vec(&mut rng)),
+            _ => vec(&mut rng),
+        };
+        let sql = if rng.chance(25) {
+            let k = rng.int(1, 6);
+            let op = *rng.pick(&["<->", "<=>", "<#>", "<+>"]);
+            let q = vector_literal(&mut rng, 3);
+            format!(
+                "SELECT x.id, {e} FROM vs.v x WHERE x.a IS NOT NULL ORDER BY x.a {op} '{q}', x.id LIMIT {k}"
+            )
+        } else {
+            format!("SELECT x.id, {e} FROM vs.v x")
+        };
+        let sql = wrapped(&sql, 2);
+        let (a, b) = (kontor(&mut db, &sql), postgres_long(&conn, &sql));
+        run.checked += 1;
+        match (&a, &b) {
+            (Answer::Failed(_), Answer::Failed(_)) => {}
+            (Answer::Rows(_), Answer::Failed(e)) if e.contains("division by zero") => {}
+            _ if !near_rows(&a, &b) => run
+                .failures
+                .push(format!("#{i} {sql}\n  kontor: {a:?}\n  pgvector: {b:?}")),
+            _ => {}
+        }
+    }
+    report(&run);
+}
+
+/// Whether two answers agree but for the rounding of 32-bit floats, which
+/// pgvector sums in an order (and with fused operations) its build chooses.
+fn near_rows(a: &Answer, b: &Answer) -> bool {
+    let num = |s: &str| s.parse::<f64>().ok();
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-5 * x.abs().max(y.abs()).max(1.0);
+    let cell = |p: &str, q: &str| {
+        if same(p, q) {
+            return true;
+        }
+        if let (Some(x), Some(y)) = (num(p), num(q)) {
+            return close(x, y);
+        }
+        let items = |s: &str| -> Option<Vec<f64>> {
+            s.strip_prefix('[')?
+                .strip_suffix(']')?
+                .split(',')
+                .map(num)
+                .collect()
+        };
+        match (items(p), items(q)) {
+            (Some(x), Some(y)) => {
+                x.len() == y.len() && x.iter().zip(&y).all(|(x, y)| close(*x, *y))
+            }
+            _ => false,
+        }
+    };
+    match (a, b) {
+        (Answer::Rows(a), Answer::Rows(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| cell(p, q)))
+        }
+        (Answer::Failed(_), Answer::Failed(_)) => true,
+        _ => false,
+    }
+}

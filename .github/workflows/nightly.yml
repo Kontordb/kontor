@@ -121,7 +121,7 @@ jobs:
     timeout-minutes: 60
     services:
       postgres:
-        image: postgres:17-alpine
+        image: pgvector/pgvector:pg17
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: ["5432:5432"]
@@ -140,6 +140,7 @@ jobs:
         run: cargo test -p kontor-query --test differential --locked -- --nocapture
         env:
           KONTOR_DIFF_PG: host=localhost user=postgres dbname=kdiff
+          KONTOR_DIFF_PGVECTOR: "1"
           KONTOR_DIFF_SQLITE: "1"
           KONTOR_DIFF_SEED: ${{ github.run_number }}
           KONTOR_DIFF_QUERIES: "20000"

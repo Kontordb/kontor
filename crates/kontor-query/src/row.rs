@@ -91,6 +91,15 @@ pub(crate) fn write(out: &mut Vec<u8>, v: &Value) {
             }
             out.push(0);
         }
+        // Never in a key either: its length and its floats' bits.
+        Value::Vector(v) => {
+            out.push(14);
+            let n = u32::try_from(v.get().len()).unwrap_or(u32::MAX);
+            out.extend(n.to_be_bytes());
+            for x in v.get() {
+                out.extend(x.to_bits().to_be_bytes());
+            }
+        }
         // Its text: JSON is never in a key, so its bytes need not sort.
         Value::Json(j) => {
             out.push(13);
@@ -248,6 +257,14 @@ pub(crate) fn read(r: &mut &[u8]) -> Option<Value> {
             let j = kontor_ir::Json::parse(&text).ok()?;
             // One form for each value.
             (j.to_string() == text).then_some(Value::Json(j))?
+        }
+        14 => {
+            let n = usize::try_from(u32::from_be_bytes(chunk(r)?)).ok()?;
+            if n > kontor_ir::value::MAX_DIMS {
+                return None;
+            }
+            let x = (0..n).map(|_| Some(f32::from_bits(u32::from_be_bytes(chunk(r)?))));
+            Value::Vector(kontor_ir::Vector::new(x.collect::<Option<_>>()?)?)
         }
         _ => return None,
     })
