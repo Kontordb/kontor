@@ -463,6 +463,51 @@ time methods (`.datetime()`, `.date()` and the like) for now; the `id`
 that `.keyvalue()` gives numbers the objects it is applied to from 0, where
 PostgreSQL gives a position in its storage.
 
+### JSON_TABLE
+
+`JSON_TABLE` makes rows from JSON, and goes in `FROM`. After a comma,
+`CROSS JOIN`, `JOIN ... ON` or `LEFT JOIN ... ON TRUE`, it can use the
+columns of what comes before it, and gives each of those rows the rows it
+makes from it; `LEFT JOIN` keeps a row it makes none from, with nulls.
+
+```sql
+SELECT o.id, item.*
+FROM shop.orders o,
+     JSON_TABLE(o.body, '$.items[*]' COLUMNS (
+         n FOR ORDINALITY,
+         sku TEXT PATH '$.sku',
+         qty INT PATH '$.qty' DEFAULT 1 ON EMPTY,
+         tags JSON PATH '$.tags' WITH WRAPPER,
+         gift BOOL EXISTS PATH '$.gift',
+         NESTED PATH '$.parts[*]' COLUMNS (part TEXT PATH '$')
+     )) AS item;
+```
+
+```text
+JSON_TABLE(json, path [AS name] [PASSING value AS name, ...]
+           COLUMNS (column, ...) [{ERROR | EMPTY [ARRAY]} ON ERROR])
+  [[AS] alias [(name, ...)]]
+
+column:
+  name FOR ORDINALITY
+  name type [FORMAT JSON] [PATH path] [wrapper] [quotes] [... ON EMPTY] [... ON ERROR]
+  name type EXISTS [PATH path] [... ON ERROR]
+  NESTED [PATH] path [AS name] COLUMNS (column, ...)
+```
+
+Each item the path finds is a row. A column is `JSON_VALUE` of its path in
+the item, or `JSON_QUERY` when its type is JSON or it has `FORMAT JSON`, a
+wrapper or quotes; with `EXISTS` it is `JSON_EXISTS`. Its path is `$.name`
+if it has none, and the table's `PASSING` values are its variables too.
+`FOR ORDINALITY` numbers the rows from 1, at most once in a `COLUMNS` list.
+A `NESTED` path makes rows from each item of its own, numbered on their
+own; the row of the item it is in repeats for each, and is kept once with
+nulls when there are none. The rows of two `NESTED` paths side by side
+follow one another, each with nulls in the other's columns. A null `json`
+makes no rows; an error in a path makes none unless the table says
+`ERROR ON ERROR`, which is not its columns' (theirs is null by default).
+Names of columns and paths have to differ.
+
 ## SELECT
 
 ```text
@@ -487,7 +532,8 @@ SELECT 1 + 2, 'a' || 'b', lower('ABC');
 ```
 
 **FROM and joins.** A source is a table with an optional alias, a name from
-`WITH`, or a subquery in parentheses with a required alias. An alias may be
+`WITH`, a subquery in parentheses with a required alias, or
+[`JSON_TABLE`](#json_table). An alias may be
 followed by names for the source's columns in parentheses:
 `(VALUES (1, 'a')) AS t (id, name)`. Sources are joined with:
 
@@ -916,7 +962,8 @@ Each of these is refused by the parser or the planner:
   `percentile_cont`.
 - Functions other than those listed, such as `overlay`, `format`, `to_char`,
   `age`, `generate_series` and `now()`.
-- `JSON_TABLE`; `JSON_ARRAY` of a query; `FORMAT JSON`; PostgreSQL's
+- `JSON_ARRAY` of a query; `FORMAT JSON` outside the columns of
+  `JSON_TABLE`; `JSON_TABLE`'s `PLAN` clauses; PostgreSQL's
   other JSON operators and functions, such as `@>`, `?` and `jsonb_set`.
 - Graph (SQL/PGQ), time-series and vector queries
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).

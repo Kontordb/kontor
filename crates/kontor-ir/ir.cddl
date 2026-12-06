@@ -91,6 +91,7 @@ step  = [h<"scan">, table, name]
       / [h<"intersect">, query, every]
       / [h<"except">, query, every]
       / [h<"rename">, + name]
+      / [h<"json-table">, name, h<"inner"> / h<"left">, json-table]
       / [h<"recursive">, name, [* name], every, query, query, name] ; first only
       / [h<"work">, name, name]                ; first only, in a recursive step
 join  = h<"inner"> / h<"left"> / h<"right"> / h<"full">
@@ -122,12 +123,26 @@ expr = value
      / [h<"exists">, query]
      / [h<"within">, expr, query]
      / [h<"cast">, expr, type]
-     / [h<"json-exists">, expr, path, passing, on-fail]
-     / [h<"json-value">, expr, path, passing, type, on-fail, on-fail]
-     / [h<"json-query">, expr, path, passing, type, wrapper,
-        h<"keep"> / h<"omit">, on-fail, on-fail]  ; quotes, on empty, on error
+     / [h<"json-exists">, expr, path, passing, json-exists]
+     / [h<"json-value">, expr, path, passing, json-value]
+     / [h<"json-query">, expr, path, passing, json-query]
      / [op, * expr]
 path    = tstr                      ; SQL/JSON path, as PostgreSQL prints it
+; What a function or a column of JSON_TABLE gives: its type, then for
+; json-query its wrapper and quotes, then on empty (not for json-exists) and
+; on error.
+json-exists = (type, on-fail)
+json-value  = (type, on-fail, on-fail)
+json-query  = (type, wrapper, h<"keep"> / h<"omit">, on-fail, on-fail)
+; JSON_TABLE, after the rows it may refer to: its JSON, the path to the
+; items that become rows, the values for its variables, whether an error in
+; that path is one (else no rows), and its columns.
+json-table = (expr, path, passing, h<"error"> / h<"empty">, + table-column)
+table-column = [h<"ordinality">, name]
+             / [h<"column">, name, h<"json-exists">, path, json-exists]
+             / [h<"column">, name, h<"json-value">, path, json-value]
+             / [h<"column">, name, h<"json-query">, path, json-query]
+             / [h<"nested">, path, + table-column]
 passing = [h<"passing">, * named]
 wrapper = h<"without"> / h<"conditional"> / h<"unconditional">
 on-fail = h<"error"> / null / [h<"default">, expr] / h<"empty-array">

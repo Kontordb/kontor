@@ -888,7 +888,8 @@ impl Gen<'_> {
     /// A query with `n` results, and how they are listed in it.
     fn query(&mut self) -> (String, usize) {
         let sqlite = self.fit.sqlite;
-        match self.rng.below(if sqlite { 9 } else { 11 }) {
+        match self.rng.below(if sqlite { 9 } else { 12 }) {
+            11 => self.json_table(),
             0..=2 => self.select(),
             3 => self.grouped(),
             4 => self.windowed(),
@@ -1206,6 +1207,83 @@ impl Gen<'_> {
         (q, n)
     }
 
+    /// Rows of `s.t1`, each with the rows `JSON_TABLE` makes from its JSON.
+    fn json_table(&mut self) -> (String, usize) {
+        self.scope.clear();
+        self.scope.push(t1("x"));
+        let (path, passing) = self.path_call();
+        let var = !passing.is_empty();
+        let mut n = 1;
+        let mut columns = self.table_columns(var, 0, &mut n);
+        if self.rng.chance(30) {
+            let mut inner_n = n;
+            let inner = self.table_columns(var, 1, &mut inner_n);
+            let mode = *self.rng.pick(&["", "strict ", "lax "]);
+            let p = self.path(2, false, var);
+            columns.push(format!(
+                "NESTED PATH '{mode}{p}' COLUMNS ({})",
+                inner.join(", ")
+            ));
+            n = inner_n;
+        }
+        let of = if self.rng.chance(50) {
+            "x.j".to_owned()
+        } else {
+            format!("'{}'::jsonb", self.rng.pick(DOCS))
+        };
+        let error = *self
+            .rng
+            .pick(&["", "", " ERROR ON ERROR", " EMPTY ON ERROR"]);
+        let table = format!(
+            "JSON_TABLE({of}, '{path}'{passing} COLUMNS ({}){error}) jt",
+            columns.join(", ")
+        );
+        let names: Vec<String> = (1..n).map(|i| format!("jt.c{i}")).collect();
+        let q = if self.rng.chance(50) {
+            format!("SELECT x.id, {} FROM s.t1 x, {table}", names.join(", "))
+        } else {
+            format!(
+                "SELECT x.id, {} FROM s.t1 x LEFT JOIN {table} ON true",
+                names.join(", ")
+            )
+        };
+        (q, n)
+    }
+
+    /// Columns for `JSON_TABLE`, named from `c{n}` on.
+    fn table_columns(&mut self, var: bool, level: u32, n: &mut usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for _ in 0..self.rng.int(1, 3) {
+            let name = format!("c{n}");
+            *n += 1;
+            let mode = *self.rng.pick(&["", "", "strict ", "lax "]);
+            let path = format!("{mode}{}", self.path(2, false, var));
+            let fail = *self
+                .rng
+                .pick(&["", "", " NULL ON ERROR", " ERROR ON ERROR"]);
+            out.push(match self.rng.below(7) {
+                0 => format!("{name} FOR ORDINALITY"),
+                1 => format!("{name} int PATH '{path}'{fail}"),
+                2 => format!("{name} text PATH '{path}' DEFAULT 'e' ON EMPTY{fail}"),
+                3 => format!("{name} numeric PATH '{path}'{fail}"),
+                4 => format!("{name} boolean EXISTS PATH '{path}'"),
+                5 => {
+                    let wrapper =
+                        *self
+                            .rng
+                            .pick(&["", " WITH WRAPPER", " WITH CONDITIONAL WRAPPER"]);
+                    format!("{name} jsonb PATH '{path}'{wrapper}{fail}")
+                }
+                _ if level == 0 => format!("{name} text"),
+                _ => format!(
+                    "{name} int PATH '{path}' DEFAULT {} ON EMPTY",
+                    self.rng.int(-2, 2)
+                ),
+            });
+        }
+        out
+    }
+
     fn using(&mut self) -> (String, usize) {
         let kind = *self
             .rng
@@ -1407,6 +1485,9 @@ struct Run {
     checked: usize,
     failures: Vec<String>,
     lenient: Vec<String>,
+    /// Statements that failed here on an error the other engine never
+    /// evaluated, and that agree without `ERROR ON ERROR`.
+    skipped: Vec<String>,
 }
 
 fn compare(
@@ -1438,6 +1519,7 @@ fn compare(
         checked: 0,
         failures: Vec::new(),
         lenient: Vec::new(),
+        skipped: Vec::new(),
     };
     for i in 0..queries {
         let mut g = Gen {
@@ -1466,6 +1548,22 @@ fn compare(
                 run.lenient.push(format!("#{i} {sql}\n  {other}: {e}"));
             }
             _ if agree(&mine, &theirs) => {}
+            // PostgreSQL leaves out what cannot change the result, such as
+            // the other side of `NULL =` or anything under `LIMIT 0`, and
+            // so never meets the error `ERROR ON ERROR` raises; the order
+            // of evaluation is the implementation's (SQL:2023 6.1.1). The
+            // same statement without those errors still has to agree.
+            (Answer::Failed(_), Answer::Rows(_)) if sql.contains(" ERROR ON ERROR") => {
+                let calm = sql.replace(" ERROR ON ERROR", "");
+                let (a, b) = (kontor(&mut db.clone(), &calm), oracle(&calm));
+                if matches!(a, Answer::Rows(_)) && agree(&a, &b) {
+                    run.skipped.push(format!("#{i} {sql}"));
+                } else {
+                    run.failures.push(format!(
+                        "#{i} {sql}\n  kontor: {mine:?}\n  {other}: {theirs:?}\n  without the errors, kontor: {a:?}\n  {other}: {b:?}"
+                    ));
+                }
+            }
             // Of equal decimals, such as 0.00 and 0.0000, DISTINCT and its
             // kin keep any one: compare those without their scales.
             _ if merges(&sql) && agree(&unscaled(&mine), &unscaled(&theirs)) => {}
@@ -1479,13 +1577,18 @@ fn compare(
 
 fn report(run: &Run) {
     eprintln!(
-        "{} queries against {}: {} disagree; {} that {} refused ran here",
+        "{} queries against {}: {} disagree; {} that {} refused ran here; {} failed on an error {} skipped",
         run.checked,
         run.other,
         run.failures.len(),
         run.lenient.len(),
+        run.other,
+        run.skipped.len(),
         run.other
     );
+    for s in run.skipped.iter().take(5) {
+        eprintln!("skipped there: {s}");
+    }
     for l in run.lenient.iter().take(20) {
         eprintln!("refused there: {l}");
     }

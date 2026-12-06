@@ -34,13 +34,40 @@ pub(crate) enum Expr {
 /// `JSON_EXISTS`, `JSON_VALUE` or `JSON_QUERY`, with names resolved.
 #[derive(Debug)]
 pub(crate) struct JsonCall {
-    pub(crate) kind: JsonKind,
     pub(crate) of: Expr,
-    pub(crate) path: Path,
     pub(crate) passing: Vec<(String, Expr)>,
+    pub(crate) spec: Spec,
+}
+
+/// What a SQL/JSON query function or a column of `JSON_TABLE` finds.
+#[derive(Debug)]
+pub(crate) struct Spec {
+    pub(crate) kind: JsonKind,
+    pub(crate) path: Path,
     pub(crate) returning: Type,
     pub(crate) empty: Fail,
     pub(crate) error: Fail,
+}
+
+/// `JSON_TABLE`, with names resolved and its columns placed.
+#[derive(Debug)]
+pub(crate) struct Table {
+    pub(crate) of: Expr,
+    pub(crate) path: Path,
+    pub(crate) passing: Vec<(String, Expr)>,
+    pub(crate) error: bool,
+    pub(crate) columns: Vec<TableColumn>,
+    /// How many columns it makes.
+    pub(crate) width: usize,
+}
+
+/// A column of `JSON_TABLE`, and where it goes in the row.
+#[derive(Debug)]
+pub(crate) enum TableColumn {
+    Ordinality(usize),
+    Column(usize, Spec),
+    /// The places of all its columns, too.
+    Nested(Path, Vec<Self>, Vec<usize>),
 }
 
 /// What a SQL/JSON query function gives when its path finds nothing or
@@ -131,6 +158,12 @@ pub(crate) enum Step {
     Intersect(Vec<Self>, bool),
     /// Rows not in the other query's, as a multiset when `all`.
     Except(Vec<Self>, bool),
+    /// Each row, followed by each row `JSON_TABLE` makes from it; when
+    /// `left`, rows it makes none from are kept, followed by nulls.
+    JsonTable {
+        table: Box<Table>,
+        left: bool,
+    },
     Recursive {
         base: Vec<Self>,
         step: Vec<Self>,
@@ -662,6 +695,23 @@ pub(crate) fn run(
                     }
                 }
                 rows = kept;
+            }
+            Step::JsonTable { table, left } => {
+                let mut out = Vec::new();
+                for row in rows {
+                    let made = crate::json::table(table, &env(&row, outer, loaded))?;
+                    if made.is_empty() && *left {
+                        let mut r = row.clone();
+                        r.resize(row.len().saturating_add(table.width), Value::Null);
+                        out.push(r);
+                    }
+                    for m in made {
+                        let mut r = row.clone();
+                        r.extend(m);
+                        out.push(r);
+                    }
+                }
+                rows = out;
             }
             Step::Join {
                 left,

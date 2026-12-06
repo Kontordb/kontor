@@ -24,6 +24,10 @@ Decision IDs (`D-n`) refer to the specification,
   arithmetic and the item methods of SQL:2023 other than those of dates and
   times. Paths are read and printed as PostgreSQL 17 reads and prints them,
   and the differential tests generate them.
+- `JSON_TABLE`, with `FOR ORDINALITY`, value, query and `EXISTS` columns,
+  `NESTED` paths, `PASSING` and `ON ERROR`. It can use the columns before
+  it in `FROM` (after a comma, `CROSS JOIN`, `JOIN ... ON` or `LEFT JOIN
+  ... ON TRUE`). The differential tests generate it for PostgreSQL.
 - Resealing (D-81): `SEAL table BY (columns)` and `SEAL table BY SUBJECT
   (column)` change how a table with rows is sealed. `kontor reseal`, or
   `kontor tend`, moves its rows to their new partitions, then retires the

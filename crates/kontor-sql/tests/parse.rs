@@ -219,7 +219,7 @@ const GOOD: &[(&str, &str)] = &[
     ),
     (
         "SELECT JSON_EXISTS(j, 'strict $.a[*] ? (@ > $x)' PASSING 1 AS x UNKNOWN ON ERROR) FROM a.b",
-        "(select (scan a.b b) (project (column1 (json-exists j \"strict $.\\\"a\\\"[*]?(@ > $\\\"x\\\")\" (passing (x 1)) unknown))))",
+        "(select (scan a.b b) (project (column1 (json-exists j \"strict $.\\\"a\\\"[*]?(@ > $\\\"x\\\")\" (passing (x 1)) bool unknown))))",
     ),
     (
         "SELECT JSON_VALUE(j, '$.a' RETURNING INT DEFAULT 0 ON EMPTY ERROR ON ERROR) FROM a.b",
@@ -232,6 +232,10 @@ const GOOD: &[(&str, &str)] = &[
     (
         "SELECT JSON_QUERY(j, '$.a' RETURNING TEXT OMIT QUOTES ON SCALAR STRING NULL ON ERROR), jsonb '[1]' FROM a.b",
         "(select (scan a.b b) (project (column1 (json-query j \"$.\\\"a\\\"\" (passing) text without omit null null)) (column2 (json \"[1]\"))))",
+    ),
+    (
+        "SELECT * FROM a.b t LEFT JOIN JSON_TABLE(t.j, '$[*]' AS p PASSING 1 AS x COLUMNS (n FOR ORDINALITY, v INT PATH '$.v' DEFAULT 0 ON EMPTY, w JSON PATH '$.w' WITH WRAPPER, e BOOL EXISTS, NESTED PATH '$.c[*]' COLUMNS (c TEXT)) ERROR ON ERROR) jt (m) ON TRUE",
+        r#"(select (scan a.b t) (json-table jt left t.j "$[*]" (passing (x 1)) error (ordinality m) (column v json-value "$.\"v\"" int (default 0) null) (column w json-query "$.\"w\"" json unconditional keep null null) (column e json-exists "$.\"e\"" bool false) (nested "$.\"c\"[*]" (column c json-value "$.\"c\"" text null null))))"#,
     ),
 ];
 
@@ -256,6 +260,26 @@ fn refuses_the_rest() {
         ("SELECT * FROM orders", 20),
         ("SELECT * FROM a.b NATURAL JOIN a.c ON true", 35),
         ("SELECT * FROM a.b LEFT a.c", 23),
+        (
+            "SELECT * FROM a.b RIGHT JOIN JSON_TABLE(j, '$' COLUMNS (x INT)) ON true",
+            29,
+        ),
+        (
+            "SELECT * FROM a.b LEFT JOIN JSON_TABLE(j, '$' COLUMNS (x INT)) ON x > 1",
+            66,
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(j, '$' COLUMNS (x INT, NESTED '$' AS x COLUMNS (y INT)))",
+            62,
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(j, '$' COLUMNS (x INT)) t (a, b)",
+            51,
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(j, '$' COLUMNS (a FOR ORDINALITY, b FOR ORDINALITY))",
+            41,
+        ),
         (
             "WITH RECURSIVE n AS (SELECT x FROM n UNION ALL SELECT 2) SELECT 1",
             20,

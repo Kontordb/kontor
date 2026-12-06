@@ -1061,6 +1061,137 @@ fn json_paths() {
 }
 
 #[test]
+fn json_tables() {
+    // Each answer is PostgreSQL 17's.
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE f",
+        "CREATE TABLE f.docs (id INT PRIMARY KEY, doc JSON)",
+        r#"INSERT INTO f.docs VALUES (1, '[1, 2]'), (2, '[]'), (3, NULL)"#,
+    ]);
+    for (sql, want) in [
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"a":1,"b":[1,2]},{"a":"x","b":[]},{"c":3}, 5]', '$[*]' COLUMNS (n FOR ORDINALITY, a int PATH '$.a', a2 text PATH '$.a', b jsonb PATH '$.b', bw jsonb PATH '$.b[*]' WITH WRAPPER, c int, e bool EXISTS PATH '$.c', ei int EXISTS PATH '$.b'))"#,
+            "1|1|1|[1, 2]|[1, 2]|NULL|false|1\n2|NULL|x|[]|NULL|NULL|false|1\n3|NULL|NULL|NULL|NULL|3|true|0\n4|NULL|NULL|NULL|NULL|NULL|false|0",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"a":1,"b":[10,20],"c":["x"]},{"a":2,"b":[],"c":[]},{"a":3,"b":[30],"c":["y","z"]}]', '$[*]' COLUMNS (n FOR ORDINALITY, a int, NESTED PATH '$.b[*]' COLUMNS (bn FOR ORDINALITY, b int PATH '$'), NESTED '$.c[*]' AS cp COLUMNS (c text PATH '$', NESTED PATH '$' COLUMNS (cc text PATH '$'))))"#,
+            "1|1|1|10|NULL|NULL\n1|1|2|20|NULL|NULL\n1|1|NULL|NULL|x|x\n2|2|NULL|NULL|NULL|NULL\n3|3|1|30|NULL|NULL\n3|3|NULL|NULL|y|y\n3|3|NULL|NULL|z|z",
+        ),
+        (
+            "SELECT d.id, jt.v FROM f.docs d, JSON_TABLE(d.doc, '$[*]' COLUMNS (v int PATH '$')) jt ORDER BY d.id, jt.v",
+            "1|1\n1|2",
+        ),
+        (
+            "SELECT d.id, jt.v FROM f.docs d CROSS JOIN JSON_TABLE(d.doc, '$[*]' COLUMNS (v int PATH '$')) AS jt ORDER BY d.id, jt.v",
+            "1|1\n1|2",
+        ),
+        (
+            "SELECT d.id, jt.v FROM f.docs d LEFT JOIN JSON_TABLE(d.doc, '$[*]' COLUMNS (v int PATH '$')) jt ON true ORDER BY d.id, jt.v",
+            "1|1\n1|2\n2|NULL\n3|NULL",
+        ),
+        (
+            "SELECT d.id, jt.v FROM f.docs d JOIN JSON_TABLE(d.doc, '$[*]' COLUMNS (v int PATH '$')) jt ON jt.v > 1",
+            "1|2",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"a":"[1]"}]', '$[*]' COLUMNS (a text FORMAT JSON PATH '$.a', b jsonb PATH '$.a' OMIT QUOTES, c text PATH '$.a' KEEP QUOTES, d jsonb PATH '$', e text PATH '$'))"#,
+            r#""[1]"|[1]|"[1]"|{"a": "[1]"}|NULL"#,
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*] ? (@ > $x)' PASSING 0 AS x COLUMNS (v int PATH '$ + $x'))",
+            "1",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*]' AS p COLUMNS (v int PATH '$', ex text EXISTS PATH '$.a', ej jsonb EXISTS PATH '$'))"#,
+            "1|false|true",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '{"A":1,"b":2}', '$' COLUMNS ("A" int, B int))"#,
+            "1|2",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '{"a":1}', 'strict $.b[*]' COLUMNS (a int PATH '$.a'))"#,
+            "",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"a":"x"}]', '$[*]' COLUMNS (a int PATH '$.a') ERROR ON ERROR)"#,
+            "NULL",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"a":1}]', '$[*]' COLUMNS (a int PATH 'strict $.b'))"#,
+            "NULL",
+        ),
+        (
+            // The table's ERROR ON ERROR is not its columns'.
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"a":1}]', '$[*]' COLUMNS (a int PATH 'strict $.b') ERROR ON ERROR)"#,
+            "NULL",
+        ),
+        (
+            "SELECT count(*) FROM JSON_TABLE(NULL::jsonb, '$[*]' COLUMNS (a int PATH '$.b'))",
+            "0",
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(jsonb '[{\"a\":[1,2]}]', '$[*]' COLUMNS (NESTED PATH '$.a[*]' COLUMNS (x int PATH '$')))",
+            "1\n2",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"b":1}]', '$[*]' COLUMNS (NESTED PATH 'strict $.c[*]' COLUMNS (x int PATH '$')))"#,
+            "NULL",
+        ),
+        (
+            "SELECT * FROM JSON_TABLE('[1,2]', '$[*]' COLUMNS (x int PATH '$'))",
+            "1\n2",
+        ),
+        (
+            "SELECT (SELECT count(*) FROM JSON_TABLE(d.doc, '$[*]' COLUMNS (x int PATH '$'))) FROM f.docs d ORDER BY d.id",
+            "2\n0\n0",
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '{"b":5}', '$' COLUMNS (NESTED PATH '$.b[*]' COLUMNS (x int PATH '$'), NESTED PATH '$.b' COLUMNS (y int PATH '$')))"#,
+            "5|NULL\nNULL|5",
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(jsonb '[[1,2],[3]]', '$[*]' COLUMNS (o FOR ORDINALITY, NESTED PATH '$[*]' COLUMNS (i FOR ORDINALITY, v int PATH '$')))",
+            "1|1|1\n1|2|2\n2|1|3",
+        ),
+        (
+            "SELECT jt.a FROM JSON_TABLE(jsonb '[1]', '$[*]' COLUMNS (x int PATH '$')) jt(a)",
+            "1",
+        ),
+        (
+            "SELECT * FROM JSON_TABLE(jsonb '[1]', '$[*]' COLUMNS (x int PATH '$' DEFAULT 5 ON EMPTY, y numeric PATH '$.z' DEFAULT 5 ON EMPTY))",
+            "1|5",
+        ),
+    ] {
+        assert_eq!(db.show(sql).join("\n"), want, "{sql}");
+    }
+    for (sql, err) in [
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"a":"x"}]', '$[*]' COLUMNS (a int PATH '$.a' ERROR ON ERROR))"#,
+            QueryError::Format,
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '{"a":1}', 'strict $.b[*]' COLUMNS (a int PATH '$.a') ERROR ON ERROR)"#,
+            QueryError::Shape,
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"a":1}]', '$[*]' COLUMNS (a int PATH '$.b' ERROR ON EMPTY))"#,
+            QueryError::Shape,
+        ),
+        (
+            r#"SELECT * FROM JSON_TABLE(jsonb '[{"b":1}]', '$[*]' COLUMNS (NESTED PATH 'strict $.c[*]' COLUMNS (x int PATH '$')) ERROR ON ERROR)"#,
+            QueryError::Shape,
+        ),
+        (
+            "SELECT * FROM JSON_TABLE('[1,2', '$[*]' COLUMNS (x int PATH '$'))",
+            QueryError::Format,
+        ),
+    ] {
+        assert_eq!(db.fails(sql), err, "{sql}");
+    }
+}
+
+#[test]
 fn json_values() {
     let mut db = Db::new(&[
         "CREATE KEYSPACE f",

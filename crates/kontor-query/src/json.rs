@@ -2,6 +2,7 @@
 //! `->` and `->>`.
 
 use alloc::string::{String, ToString as _};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use kontor_ir::json::Json;
@@ -10,7 +11,8 @@ use kontor_ir::value::{self, Decimal};
 use kontor_ir::{JsonKind, Op, Type, Value, Wrapper};
 
 use crate::QueryError;
-use crate::eval::{Env, Fail, JsonCall, eval};
+use crate::Row;
+use crate::eval::{Env, Expr, Fail, JsonCall, Spec, Table, TableColumn, eval};
 
 /// A SQL value as JSON, as PostgreSQL's `to_jsonb` makes it: numbers stay
 /// numbers, JSON stays itself, arrays become arrays, and other values
@@ -195,23 +197,54 @@ enum Found {
 
 /// `JSON_EXISTS`, `JSON_VALUE` or `JSON_QUERY`.
 pub(crate) fn query(q: &JsonCall, env: &Env<'_>) -> Result<Value, QueryError> {
+    let Some((doc, vars)) = input(&q.of, &q.passing, env)? else {
+        return Ok(Value::Null);
+    };
+    apply(&q.spec, &doc, &vars, env)
+}
+
+/// The values of a path's variables, by name.
+type Vars = Vec<(String, Json)>;
+
+/// The JSON a function or `JSON_TABLE` reads, and its variables; none for
+/// null.
+fn input(
+    of: &Expr,
+    passing: &[(String, Expr)],
+    env: &Env<'_>,
+) -> Result<Option<(Json, Vars)>, QueryError> {
     // Text that is not JSON is an error whatever `ON ERROR` says, as in
     // PostgreSQL.
-    let doc = match eval(&q.of, env)? {
-        Value::Null => return Ok(Value::Null),
+    let doc = match eval(of, env)? {
+        Value::Null => return Ok(None),
         Value::Json(j) => j,
         Value::Text(s) => Json::parse(&s)?,
         _ => return Err(QueryError::Type),
     };
     let mut vars = Vec::new();
-    for (name, e) in &q.passing {
+    for (name, e) in passing {
         vars.push((name.clone(), to_json(&eval(e, env)?)?));
     }
+    Ok(Some((doc, vars)))
+}
+
+/// What `q` finds in `doc`, with `ON EMPTY` and `ON ERROR` applied.
+fn apply(
+    q: &Spec,
+    doc: &Json,
+    vars: &[(String, Json)],
+    env: &Env<'_>,
+) -> Result<Value, QueryError> {
     let found = (|| {
         if q.kind == JsonKind::Exists {
-            return Ok(Found::Value(Value::Bool(q.path.exists(&doc, &vars)?)));
+            let found = q.path.exists(doc, vars)?;
+            return Ok(Found::Value(match q.returning {
+                Type::Bool => Value::Bool(found),
+                Type::Json => Value::Json(Json::Bool(found)),
+                ref ty => value::cast(Value::Bool(found), ty, true)?,
+            }));
         }
-        let items = q.path.eval(&doc, &vars)?;
+        let items = q.path.eval(doc, vars)?;
         Ok(match q.kind {
             _ if items.is_empty() => Found::Nothing,
             JsonKind::Value | JsonKind::Exists => match items.as_slice() {
@@ -244,7 +277,73 @@ pub(crate) fn query(q: &JsonCall, env: &Env<'_>) -> Result<Value, QueryError> {
     }
 }
 
-fn fail(q: &JsonCall, f: &Fail, error: QueryError, env: &Env<'_>) -> Result<Value, QueryError> {
+/// The rows `JSON_TABLE` makes for one row: its columns only.
+pub(crate) fn table(t: &Table, env: &Env<'_>) -> Result<Vec<Row>, QueryError> {
+    let Some((doc, vars)) = input(&t.of, &t.passing, env)? else {
+        return Ok(Vec::new());
+    };
+    let items = match t.path.eval(&doc, &vars) {
+        Ok(items) => items,
+        Err(e) if t.error => return Err(e.into()),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut rows = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        rows.extend(level(t, &t.columns, item, &vars, i, env)?);
+    }
+    Ok(rows)
+}
+
+/// The rows of one level of columns for an item, the `i`th its path found:
+/// one row, or one for each row of each nested level.
+fn level(
+    t: &Table,
+    columns: &[TableColumn],
+    item: &Json,
+    vars: &[(String, Json)],
+    i: usize,
+    env: &Env<'_>,
+) -> Result<Vec<Row>, QueryError> {
+    let mut row = vec![Value::Null; t.width];
+    for c in columns {
+        let (at, v) = match c {
+            TableColumn::Ordinality(at) => {
+                let n = i64::try_from(i).ok().and_then(|i| i.checked_add(1));
+                (*at, Value::Int(n.ok_or(QueryError::Range)?))
+            }
+            TableColumn::Column(at, spec) => (*at, apply(spec, item, vars, env)?),
+            TableColumn::Nested(..) => continue,
+        };
+        *row.get_mut(at).ok_or(QueryError::Corrupt)? = v;
+    }
+    let mut out = Vec::new();
+    for c in columns {
+        let TableColumn::Nested(path, inner, places) = c else {
+            continue;
+        };
+        let items = match path.eval(item, vars) {
+            Ok(items) => items,
+            Err(e) if t.error => return Err(e.into()),
+            Err(_) => Vec::new(),
+        };
+        for (k, x) in items.iter().enumerate() {
+            for made in level(t, inner, x, vars, k, env)? {
+                let mut r = row.clone();
+                for &p in places {
+                    let v = made.get(p).ok_or(QueryError::Corrupt)?.clone();
+                    *r.get_mut(p).ok_or(QueryError::Corrupt)? = v;
+                }
+                out.push(r);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn fail(q: &Spec, f: &Fail, error: QueryError, env: &Env<'_>) -> Result<Value, QueryError> {
     match f {
         Fail::Error => Err(error),
         Fail::Null => Ok(Value::Null),

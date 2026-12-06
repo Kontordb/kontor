@@ -12,12 +12,14 @@ use core::cell::{OnceCell, RefCell};
 use core::mem;
 
 use kontor_ir::{
-    Action, Aggregate, Bound, Expr as Ir, Frame, Join, OnFail, Op, Order, Query, Statement,
-    Step as IrStep, Table, Type, Unit, Value, Window,
+    Action, Aggregate, Bound, Expr as Ir, Frame, Join, JsonSpec, JsonTable as IrTable, OnFail, Op,
+    Order, Query, Statement, Step as IrStep, Table, TableColumn as IrColumn, Type, Unit, Value,
+    Window,
 };
 
 use crate::eval::{
-    Env, Expr, Fail, JsonCall, Sorted, Step, Sub, Work, eval, holds, parts, run, truth,
+    Env, Expr, Fail, JsonCall, Sorted, Spec, Step, Sub, Table as JsonRows, TableColumn, Work, eval,
+    holds, parts, run, truth,
 };
 use crate::fold::{Agg, Edge, Win};
 use crate::row::{fit, key, write};
@@ -766,6 +768,20 @@ impl Planner<'_> {
                     open: Vec::new(),
                 })
             }
+            IrStep::JsonTable(t, name, _) => {
+                let (table, names) = self.table(t, &Scope::new(&[], outer))?;
+                Ok(Planned {
+                    steps: vec![
+                        Step::Values(vec![Vec::new()]),
+                        Step::JsonTable {
+                            table: Box::new(table),
+                            left: false,
+                        },
+                    ],
+                    columns: names.iter().map(|c| format!("{name}.{c}")).collect(),
+                    open: Vec::new(),
+                })
+            }
             IrStep::Recursive(r, name) => {
                 let base = self.query(&r.base, outer)?;
                 let columns: Vec<String> = if r.columns.is_empty() {
@@ -927,6 +943,17 @@ impl Planner<'_> {
                     }
                 }
                 Step::Project(items)
+            }
+            IrStep::JsonTable(t, name, left) => {
+                let (table, names) = self.table(t, &scope)?;
+                out.columns.clone_from(&before);
+                out.columns
+                    .extend(names.iter().map(|c| format!("{name}.{c}")));
+                open = mem::take(&mut out.open);
+                Step::JsonTable {
+                    table: Box::new(table),
+                    left: *left,
+                }
             }
             IrStep::Rename(names) => {
                 if names.len() > before.len() {
@@ -1189,35 +1216,96 @@ impl Planner<'_> {
                 }
                 Ir::Cast(e, ty) => Expr::Cast(Box::new(p.expr(e, scope)?), ty.clone()),
                 Ir::Json(j) => {
-                    let mut fail = |f: &OnFail| -> Result<Fail, QueryError> {
-                        Ok(match f {
-                            OnFail::Error => Fail::Error,
-                            OnFail::Null | OnFail::Unknown => Fail::Null,
-                            OnFail::Default(e) => Fail::Default(p.expr(e, scope)?),
-                            OnFail::EmptyArray => Fail::EmptyArray,
-                            OnFail::EmptyObject => Fail::EmptyObject,
-                            OnFail::True => Fail::True,
-                            OnFail::False => Fail::False,
-                        })
-                    };
-                    let (empty, error) = (fail(&j.empty)?, fail(&j.error)?);
-                    let passing = j
-                        .passing
-                        .iter()
-                        .map(|(n, e)| Ok((n.clone(), p.expr(e, scope)?)))
-                        .collect::<Result<_, QueryError>>()?;
+                    let passing = p.passing(&j.passing, scope)?;
                     Expr::Json(Box::new(JsonCall {
-                        kind: j.kind,
                         of: p.expr(&j.of, scope)?,
-                        path: j.path.clone(),
                         passing,
-                        returning: j.returning.clone(),
-                        empty,
-                        error,
+                        spec: p.spec(&j.spec, scope)?,
                     }))
                 }
             })
         })
+    }
+
+    fn passing(
+        &mut self,
+        passing: &[(String, Ir)],
+        scope: &Scope<'_>,
+    ) -> Result<Vec<(String, Expr)>, QueryError> {
+        passing
+            .iter()
+            .map(|(n, e)| Ok((n.clone(), self.expr(e, scope)?)))
+            .collect()
+    }
+
+    fn spec(&mut self, s: &JsonSpec, scope: &Scope<'_>) -> Result<Spec, QueryError> {
+        let mut fail = |f: &OnFail| -> Result<Fail, QueryError> {
+            Ok(match f {
+                OnFail::Error => Fail::Error,
+                OnFail::Null | OnFail::Unknown => Fail::Null,
+                OnFail::Default(e) => Fail::Default(self.expr(e, scope)?),
+                OnFail::EmptyArray => Fail::EmptyArray,
+                OnFail::EmptyObject => Fail::EmptyObject,
+                OnFail::True => Fail::True,
+                OnFail::False => Fail::False,
+            })
+        };
+        let (empty, error) = (fail(&s.empty)?, fail(&s.error)?);
+        Ok(Spec {
+            kind: s.kind,
+            path: s.path.clone(),
+            returning: s.returning.clone(),
+            empty,
+            error,
+        })
+    }
+
+    /// `JSON_TABLE`, its expressions seeing `scope`, and the names of its
+    /// columns.
+    fn table(
+        &mut self,
+        t: &IrTable,
+        scope: &Scope<'_>,
+    ) -> Result<(JsonRows, Vec<String>), QueryError> {
+        let mut names = Vec::new();
+        let columns = self.table_columns(&t.columns, scope, &mut names)?;
+        let table = JsonRows {
+            of: self.expr(&t.of, scope)?,
+            path: t.path.clone(),
+            passing: self.passing(&t.passing, scope)?,
+            error: t.error,
+            columns,
+            width: names.len(),
+        };
+        Ok((table, names))
+    }
+
+    fn table_columns(
+        &mut self,
+        columns: &[IrColumn],
+        scope: &Scope<'_>,
+        names: &mut Vec<String>,
+    ) -> Result<Vec<TableColumn>, QueryError> {
+        let mut out = Vec::new();
+        for c in columns {
+            out.push(match c {
+                IrColumn::Ordinality(n) => {
+                    names.push(n.clone());
+                    TableColumn::Ordinality(names.len().saturating_sub(1))
+                }
+                IrColumn::Column(n, spec) => {
+                    names.push(n.clone());
+                    let spec = self.spec(spec, scope)?;
+                    TableColumn::Column(names.len().saturating_sub(1), spec)
+                }
+                IrColumn::Nested(path, inner) => {
+                    let start = names.len();
+                    let inner = self.table_columns(inner, scope, names)?;
+                    TableColumn::Nested(path.clone(), inner, (start..names.len()).collect())
+                }
+            });
+        }
+        Ok(out)
     }
 
     fn sub(

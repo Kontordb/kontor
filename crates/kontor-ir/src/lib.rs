@@ -905,14 +905,22 @@ pub enum Expr {
 /// A SQL/JSON query function: what it applies a path to, and what it gives.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct JsonQuery {
-    /// Which function.
-    pub kind: JsonKind,
     /// The JSON, or text that is JSON.
     pub of: Expr,
-    /// The path.
-    pub path: path::Path,
     /// The variables the path uses, with their values.
     pub passing: Vec<Named>,
+    /// The function, its path and its result.
+    pub spec: JsonSpec,
+}
+
+/// What a SQL/JSON query function or a column of `JSON_TABLE` finds, and
+/// what it gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct JsonSpec {
+    /// Which function.
+    pub kind: JsonKind,
+    /// The path.
+    pub path: path::Path,
     /// The type of the result: `bool` for `JSON_EXISTS`.
     pub returning: Type,
     /// What it gives when the path finds nothing. `JSON_EXISTS` never uses
@@ -920,6 +928,44 @@ pub struct JsonQuery {
     pub empty: OnFail,
     /// What it gives on an error.
     pub error: OnFail,
+}
+
+/// `JSON_TABLE`: rows made from JSON. In a query it follows the rows it
+/// may refer to, and pairs each of them with the rows it makes from it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct JsonTable {
+    /// The JSON, or text that is JSON.
+    pub of: Expr,
+    /// The path to the items that become rows.
+    pub path: path::Path,
+    /// The variables the paths use, with their values.
+    pub passing: Vec<Named>,
+    /// Whether an error in `path` is an error (`ERROR ON ERROR`), rather
+    /// than no rows.
+    pub error: bool,
+    /// The columns.
+    pub columns: Vec<TableColumn>,
+}
+
+/// A column of `JSON_TABLE`, or a group of them.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TableColumn {
+    /// The row's number, from 1 (`FOR ORDINALITY`).
+    Ordinality(String),
+    /// A value found in the row's item.
+    Column(String, JsonSpec),
+    /// Columns for each item a path finds in the row's item (`NESTED`).
+    Nested(path::Path, Vec<TableColumn>),
+}
+
+impl TableColumn {
+    /// The names of the columns it makes, in order.
+    pub fn names(&self) -> Vec<&str> {
+        match self {
+            Self::Ordinality(n) | Self::Column(n, _) => vec![n.as_str()],
+            Self::Nested(_, cs) => cs.iter().flat_map(Self::names).collect(),
+        }
+    }
 }
 
 /// Which SQL/JSON query function.
@@ -1042,6 +1088,10 @@ pub enum Step {
     Except(Box<Query>, bool),
     /// Gives the first columns these names.
     Rename(Vec<String>),
+    /// Pairs each row with the rows `JSON_TABLE` makes from it, under a
+    /// name; with `true`, a row it makes none from is kept, with nulls
+    /// (`LEFT JOIN ... ON TRUE`). First, it makes rows from nothing.
+    JsonTable(Box<JsonTable>, String, bool),
     /// A recursive query's rows, under a name. Only first.
     Recursive(Box<Recursive>, String),
     /// The rows that the recursive query of the first name found in its last
@@ -1573,21 +1623,18 @@ impl Ir for OnFail {
     }
 }
 
-impl Ir for JsonQuery {
-    fn node(&self) -> Node {
-        let head = match self.kind {
+impl JsonSpec {
+    const fn head(&self) -> &'static str {
+        match self.kind {
             JsonKind::Exists => "json-exists",
             JsonKind::Value => "json-value",
             JsonKind::Query { .. } => "json-query",
-        };
-        let mut l = vec![
-            self.of.node(),
-            Node::Text(self.path.to_string()),
-            call("passing", nodes(&self.passing)),
-        ];
-        if self.kind != JsonKind::Exists {
-            l.push(self.returning.node());
         }
+    }
+
+    /// Its path, then the rest of its form.
+    fn nodes(&self) -> (Node, Vec<Node>) {
+        let mut l = vec![self.returning.node()];
         if let JsonKind::Query {
             wrapper,
             omit_quotes,
@@ -1604,34 +1651,18 @@ impl Ir for JsonQuery {
             l.push(self.empty.node());
         }
         l.push(self.error.node());
-        call(head, l)
+        (Node::Text(self.path.to_string()), l)
     }
 
-    fn read(n: &Node) -> Result<Self, IrError> {
-        let path = |n: &Node| match n {
-            Node::Text(s) => path::Path::parse(s).map_err(|_| IrError::Shape),
-            _ => Err(IrError::Shape),
+    fn read(head: &str, p: &Node, rest: &[Node]) -> Result<Self, IrError> {
+        let path = match p {
+            Node::Text(s) => path::Path::parse(s).map_err(|_| IrError::Shape)?,
+            _ => return Err(IrError::Shape),
         };
-        let passing = |n: &Node| match head(n)? {
-            ("passing", l) => all(l),
-            _ => Err(IrError::Shape),
-        };
-        let (kind, of, p, vars, rest) = match head(n)? {
-            ("json-exists", [of, p, vars, error]) => (
-                JsonKind::Exists,
-                of,
-                p,
-                vars,
-                [None, None, None, Some(error)],
-            ),
-            ("json-value", [of, p, vars, ty, empty, error]) => (
-                JsonKind::Value,
-                of,
-                p,
-                vars,
-                [Some(ty), None, Some(empty), Some(error)],
-            ),
-            ("json-query", [of, p, vars, ty, wrapper, quotes, empty, error]) => {
+        let (kind, ty, empty, error) = match (head, rest) {
+            ("json-exists", [ty, error]) => (JsonKind::Exists, ty, None, error),
+            ("json-value", [ty, empty, error]) => (JsonKind::Value, ty, Some(empty), error),
+            ("json-query", [ty, wrapper, quotes, empty, error]) => {
                 let wrapper = one_of(wrapper, |s| match s {
                     "without" => Some(Wrapper::Without),
                     "conditional" => Some(Wrapper::Conditional),
@@ -1647,26 +1678,107 @@ impl Ir for JsonQuery {
                     wrapper,
                     omit_quotes,
                 };
-                (
-                    kind,
-                    of,
-                    p,
-                    vars,
-                    [Some(ty), None, Some(empty), Some(error)],
-                )
+                (kind, ty, Some(empty), error)
             }
             _ => return Err(IrError::Shape),
         };
-        let [ty, _, empty, error] = rest;
         Ok(Self {
             kind,
-            of: Expr::read(of)?,
-            path: path(p)?,
-            passing: passing(vars)?,
-            returning: ty.map_or(Ok(Type::Bool), Type::read)?,
+            path,
+            returning: Type::read(ty)?,
             empty: empty.map_or(Ok(OnFail::Null), OnFail::read)?,
-            error: error.map_or(Ok(OnFail::Null), OnFail::read)?,
+            error: OnFail::read(error)?,
         })
+    }
+}
+
+fn passing(n: &Node) -> Result<Vec<Named>, IrError> {
+    match head(n)? {
+        ("passing", l) => all(l),
+        _ => Err(IrError::Shape),
+    }
+}
+
+impl Ir for JsonQuery {
+    fn node(&self) -> Node {
+        let (path, rest) = self.spec.nodes();
+        let mut l = vec![self.of.node(), path, call("passing", nodes(&self.passing))];
+        l.extend(rest);
+        call(self.spec.head(), l)
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        match head(n)? {
+            (h, [of, p, vars, rest @ ..]) => Ok(Self {
+                of: Expr::read(of)?,
+                passing: passing(vars)?,
+                spec: JsonSpec::read(h, p, rest)?,
+            }),
+            _ => Err(IrError::Shape),
+        }
+    }
+}
+
+impl Ir for TableColumn {
+    fn node(&self) -> Node {
+        match self {
+            Self::Ordinality(name) => call("ordinality", [name.node()]),
+            Self::Column(name, spec) => {
+                let (path, rest) = spec.nodes();
+                let mut l = vec![name.node(), Node::name(spec.head()), path];
+                l.extend(rest);
+                call("column", l)
+            }
+            Self::Nested(path, columns) => {
+                let mut l = vec![Node::Text(path.to_string())];
+                l.extend(nodes(columns));
+                call("nested", l)
+            }
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        Ok(match head(n)? {
+            ("ordinality", [name]) => Self::Ordinality(String::read(name)?),
+            ("column", [name, Node::Name(h), p, rest @ ..]) => {
+                Self::Column(String::read(name)?, JsonSpec::read(h, p, rest)?)
+            }
+            ("nested", [Node::Text(p), columns @ ..]) => Self::Nested(
+                path::Path::parse(p).map_err(|_| IrError::Shape)?,
+                all(columns)?,
+            ),
+            _ => return Err(IrError::Shape),
+        })
+    }
+}
+
+impl Ir for JsonTable {
+    fn node(&self) -> Node {
+        let mut l = vec![
+            self.of.node(),
+            Node::Text(self.path.to_string()),
+            call("passing", nodes(&self.passing)),
+            Node::name(if self.error { "error" } else { "empty" }),
+        ];
+        l.extend(nodes(&self.columns));
+        list(l)
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        match items(n)? {
+            [of, Node::Text(p), vars, error, columns @ ..] => Ok(Self {
+                of: Expr::read(of)?,
+                path: path::Path::parse(p).map_err(|_| IrError::Shape)?,
+                passing: passing(vars)?,
+                error: one_of(error, |s| match s {
+                    "error" => Some(true),
+                    "empty" => Some(false),
+                    _ => None,
+                })?,
+                columns: all(columns)?,
+            }),
+            _ => Err(IrError::Shape),
+        }
     }
 }
 
@@ -1728,6 +1840,16 @@ impl Ir for Step {
             Self::Intersect(q, all) => call("intersect", [q.node(), Node::name(every(*all))]),
             Self::Except(q, all) => call("except", [q.node(), Node::name(every(*all))]),
             Self::Rename(names) => call("rename", nodes(names)),
+            Self::JsonTable(t, name, left) => {
+                let mut l = vec![
+                    name.node(),
+                    Node::name(if *left { "left" } else { "inner" }),
+                ];
+                if let Node::List(items) = t.node() {
+                    l.extend(items);
+                }
+                call("json-table", l)
+            }
             Self::Recursive(r, name) => call(
                 "recursive",
                 [
@@ -1787,6 +1909,15 @@ impl Ir for Step {
             ("intersect", [q, a]) => Self::Intersect(query(q)?, one_of(a, every_named)?),
             ("except", [q, a]) => Self::Except(query(q)?, one_of(a, every_named)?),
             ("rename", names) => Self::Rename(all(names)?),
+            ("json-table", [name, left, table @ ..]) => Self::JsonTable(
+                Box::new(JsonTable::read(&list(table.iter().cloned()))?),
+                String::read(name)?,
+                one_of(left, |s| match s {
+                    "left" => Some(true),
+                    "inner" => Some(false),
+                    _ => None,
+                })?,
+            ),
             ("recursive", [name, columns, a, base, step, alias]) => Self::Recursive(
                 Box::new(Recursive {
                     name: String::read(name)?,

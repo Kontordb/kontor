@@ -11,8 +11,9 @@ use kontor_ir::path::Path;
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
     Action, Aggregate, Alter, Bound, Column, Conflict, Enforced, Expr, Fold, Frame, Index, Ir as _,
-    Join, JsonKind, JsonQuery, Named, Node, OnFail, Op, Order, Policy, Query, Recursive, RefAction,
-    Reference, Schema, Seal, Statement, Step, Table, Type, Unit, Value, View, Window, Wrapper,
+    Join, JsonKind, JsonQuery, JsonSpec, JsonTable, Named, Node, OnFail, Op, Order, Policy, Query,
+    Recursive, RefAction, Reference, Schema, Seal, Statement, Step, Table, TableColumn, Type, Unit,
+    Value, View, Window, Wrapper,
 };
 
 use crate::SqlError;
@@ -1228,23 +1229,20 @@ impl Parser {
     fn from(&mut self) -> Result<Vec<Step>, SqlError> {
         let mut steps = vec![self.source()?];
         loop {
-            if self.symbol(",") {
-                let other = Box::new(Query(vec![self.source()?]));
-                steps.push(Step::Join(
-                    Join::Inner,
-                    other,
-                    Expr::Value(Value::Bool(true)),
-                ));
-                continue;
-            }
-            if self.word("cross") {
+            let cross = self.word("cross");
+            if cross {
                 self.need("join")?;
-                let other = Box::new(Query(vec![self.source()?]));
-                steps.push(Step::Join(
-                    Join::Inner,
-                    other,
-                    Expr::Value(Value::Bool(true)),
-                ));
+            }
+            if cross || self.symbol(",") {
+                // `JSON_TABLE` sees the rows before it.
+                steps.push(match self.source()? {
+                    s @ Step::JsonTable(..) => s,
+                    s => Step::Join(
+                        Join::Inner,
+                        Box::new(Query(vec![s])),
+                        Expr::Value(Value::Bool(true)),
+                    ),
+                });
                 continue;
             }
             let natural = self.word("natural");
@@ -1267,7 +1265,26 @@ impl Parser {
                 }
                 return Ok(steps);
             }
-            let other = Box::new(Query(vec![self.source()?]));
+            let at = self.error("a table, or JSON_TABLE in an inner or left join");
+            let source = self.source()?;
+            if let Step::JsonTable(t, name, _) = source {
+                if natural || matches!(kind, Join::Right | Join::Full) {
+                    return Err(at);
+                }
+                self.need("on")?;
+                let at = self.error("ON TRUE");
+                let on = self.row_expr()?;
+                let left = kind == Join::Left;
+                if left && on != Expr::Value(Value::Bool(true)) {
+                    return Err(at);
+                }
+                steps.push(Step::JsonTable(t, name, left));
+                if !left {
+                    steps.push(Step::Filter(on));
+                }
+                continue;
+            }
+            let other = Box::new(Query(vec![source]));
             steps.push(if natural {
                 Step::JoinNatural(kind, other)
             } else if self.word("using") {
@@ -1280,6 +1297,20 @@ impl Parser {
     }
 
     fn source(&mut self) -> Result<Step, SqlError> {
+        if self.is("json_table") && matches!(self.ahead(1), Token::Symbol("(")) {
+            self.skip();
+            let mut t = self.json_table()?;
+            let name = self.alias()?.unwrap_or_else(|| "json_table".to_owned());
+            if matches!(self.peek(), Token::Symbol("(")) {
+                let at = self.error("at most as many names as columns");
+                let mut names = self.names()?.into_iter();
+                rename(&mut t.columns, &mut names);
+                if names.next().is_some() {
+                    return Err(at);
+                }
+            }
+            return Ok(Step::JsonTable(Box::new(t), name, false));
+        }
         let (step, name) = if self.symbol("(") {
             let q = self.query()?;
             self.expect(")")?;
@@ -2042,24 +2073,10 @@ impl Parser {
     /// path in quotes, `PASSING` values for its variables, and the clauses
     /// that say what the result is.
     fn json_query(&mut self, kind: JsonKind) -> Result<Expr, SqlError> {
-        let mut kind = kind;
         let of = self.expr(0)?;
         self.expect(",")?;
-        let e = self.error("a JSON path");
-        let Token::Text(text) = self.peek().clone() else {
-            return Err(e);
-        };
-        let path = Path::parse(&text).map_err(|_| e)?;
-        self.skip();
-        let passing = if self.word("passing") {
-            self.list(|p| {
-                let v = p.expr(0)?;
-                p.need("as")?;
-                Ok((p.name()?, v))
-            })?
-        } else {
-            Vec::new()
-        };
+        let path = self.json_path()?;
+        let passing = self.passing()?;
         let mut returning = match kind {
             JsonKind::Exists => Type::Bool,
             JsonKind::Value => Type::Text,
@@ -2068,18 +2085,53 @@ impl Parser {
         if kind != JsonKind::Exists && self.word("returning") {
             returning = self.ty()?;
         }
+        let spec = self.json_clauses_of(kind, path, returning)?;
+        self.expect(")")?;
+        Ok(Expr::Json(Box::new(JsonQuery { of, passing, spec })))
+    }
+
+    /// A SQL/JSON path in quotes.
+    fn json_path(&mut self) -> Result<Path, SqlError> {
+        let e = self.error("a JSON path");
+        let Token::Text(text) = self.peek().clone() else {
+            return Err(e);
+        };
+        let path = Path::parse(&text).map_err(|_| e)?;
+        self.skip();
+        Ok(path)
+    }
+
+    /// `PASSING value AS name, ...`, if there.
+    fn passing(&mut self) -> Result<Vec<Named>, SqlError> {
+        if !self.word("passing") {
+            return Ok(Vec::new());
+        }
+        self.list(|p| {
+            let v = p.expr(0)?;
+            p.need("as")?;
+            Ok((p.name()?, v))
+        })
+    }
+
+    /// The clauses after `RETURNING`: the wrapper and quotes of
+    /// `JSON_QUERY`, then `ON EMPTY` and `ON ERROR`.
+    fn json_clauses_of(
+        &mut self,
+        kind: JsonKind,
+        path: Path,
+        returning: Type,
+    ) -> Result<JsonSpec, SqlError> {
+        let mut kind = kind;
         if let JsonKind::Query {
             wrapper,
             omit_quotes,
         } = &mut kind
         {
-            let next = |p: &Self| matches!(p.ahead(1), Token::Word(w) if ["array", "wrapper", "conditional", "unconditional"].contains(&w.as_str()));
-            if self.is("without") && next(self) {
-                self.skip();
+            if self.wrapper_next() && self.word("without") {
                 let _ = self.word("array");
                 self.need("wrapper")?;
-            } else if self.is("with") && next(self) {
-                self.skip();
+            } else if self.wrapper_next() {
+                self.need("with")?;
                 *wrapper = if self.word("conditional") {
                     Wrapper::Conditional
                 } else {
@@ -2113,7 +2165,7 @@ impl Parser {
             let e = self.error("ERROR, NULL or DEFAULT");
             let fail = if self.word("error") {
                 OnFail::Error
-            } else if self.word("null") {
+            } else if kind != JsonKind::Exists && self.word("null") {
                 OnFail::Null
             } else if kind != JsonKind::Exists && self.word("default") {
                 OnFail::Default(self.expr(0)?)
@@ -2133,9 +2185,6 @@ impl Parser {
             } else {
                 return Err(e);
             };
-            if kind == JsonKind::Exists && fail == OnFail::Null {
-                return Err(e);
-            }
             self.need("on")?;
             if kind != JsonKind::Exists && empty.is_none() && error.is_none() && self.word("empty")
             {
@@ -2147,21 +2196,133 @@ impl Parser {
                 return Err(self.error(")"));
             }
         }
-        self.expect(")")?;
         let error = error.unwrap_or(if kind == JsonKind::Exists {
             OnFail::False
         } else {
             OnFail::Null
         });
-        Ok(Expr::Json(Box::new(JsonQuery {
+        Ok(JsonSpec {
             kind,
-            of,
             path,
-            passing,
             returning,
             empty: empty.unwrap_or(OnFail::Null),
             error,
-        })))
+        })
+    }
+
+    /// Whether a `WITH ... WRAPPER` or `WITHOUT ... WRAPPER` clause is next.
+    fn wrapper_next(&self) -> bool {
+        const NEXT: &[&str] = &["array", "wrapper", "conditional", "unconditional"];
+        (self.is("with") || self.is("without"))
+            && matches!(self.ahead(1), Token::Word(w) if NEXT.contains(&w.as_str()))
+    }
+
+    /// `JSON_TABLE(json, path [AS name] [PASSING ...] COLUMNS (...)
+    /// [{ERROR | EMPTY [ARRAY]} ON ERROR])`, after its name.
+    fn json_table(&mut self) -> Result<JsonTable, SqlError> {
+        self.expect("(")?;
+        let of = self.expr(0)?;
+        self.expect(",")?;
+        let path = self.json_path()?;
+        // The names of columns and of paths have to differ.
+        let mut seen = Vec::new();
+        if self.word("as") {
+            self.unseen(&mut seen)?;
+        }
+        let passing = self.passing()?;
+        let columns = self.table_columns(&mut seen)?;
+        let mut error = false;
+        if self.is("error") || self.is("empty") {
+            error = self.word("error");
+            if !error {
+                self.need("empty")?;
+                let _ = self.word("array");
+            }
+            self.need("on")?;
+            self.need("error")?;
+        }
+        self.expect(")")?;
+        Ok(JsonTable {
+            of,
+            path,
+            passing,
+            error,
+            columns,
+        })
+    }
+
+    /// A name in `JSON_TABLE` that is not one of `seen`, which it joins.
+    fn unseen(&mut self, seen: &mut Vec<String>) -> Result<String, SqlError> {
+        let at = self.error("a name not used before in JSON_TABLE");
+        let name = self.name()?;
+        if seen.contains(&name) {
+            return Err(at);
+        }
+        seen.push(name.clone());
+        Ok(name)
+    }
+
+    /// `COLUMNS (column, ...)` of `JSON_TABLE`.
+    fn table_columns(&mut self, seen: &mut Vec<String>) -> Result<Vec<TableColumn>, SqlError> {
+        self.need("columns")?;
+        self.expect("(")?;
+        let at = self.error("one FOR ORDINALITY column");
+        let columns = self.list(|p| p.table_column(seen))?;
+        self.expect(")")?;
+        let numbers = columns
+            .iter()
+            .filter(|c| matches!(c, TableColumn::Ordinality(_)));
+        if numbers.count() > 1 {
+            return Err(at);
+        }
+        Ok(columns)
+    }
+
+    fn table_column(&mut self, seen: &mut Vec<String>) -> Result<TableColumn, SqlError> {
+        if self.word("nested") {
+            let _ = self.word("path");
+            let path = self.json_path()?;
+            if self.word("as") {
+                self.unseen(seen)?;
+            }
+            return Ok(TableColumn::Nested(path, self.table_columns(seen)?));
+        }
+        let name = self.unseen(seen)?;
+        if self.word("for") {
+            self.need("ordinality")?;
+            return Ok(TableColumn::Ordinality(name));
+        }
+        let returning = self.ty()?;
+        let mut format = false;
+        if self.word("format") {
+            self.need("json")?;
+            format = true;
+        }
+        let exists = self.word("exists");
+        let path = if self.word("path") {
+            self.json_path()?
+        } else {
+            let mut text = String::from("$.");
+            let _ = kontor_ir::json::quote(&mut text, &name);
+            Path::parse(&text).map_err(|_| self.error("a name"))?
+        };
+        let query = returning == Type::Json
+            || format
+            || self.wrapper_next()
+            || self.is("keep")
+            || self.is("omit");
+        let kind = if exists {
+            JsonKind::Exists
+        } else if query {
+            JsonKind::Query {
+                wrapper: Wrapper::Without,
+                omit_quotes: false,
+            }
+        } else {
+            JsonKind::Value
+        };
+        let spec = self.json_clauses_of(kind, path, returning)?;
+        Ok(TableColumn::Column(name, spec))
     }
 
     /// `WITH UNIQUE [KEYS]` or `WITHOUT UNIQUE [KEYS]`, if there: whether
@@ -2387,6 +2548,20 @@ fn negate(not: bool, e: Expr) -> Expr {
 }
 
 /// Makes `e` use the results of grouping by `keys`.
+/// Gives the columns of `JSON_TABLE`, in order, the next of `names`.
+fn rename(columns: &mut [TableColumn], names: &mut impl Iterator<Item = String>) {
+    for c in columns {
+        match c {
+            TableColumn::Ordinality(n) | TableColumn::Column(n, _) => {
+                if let Some(m) = names.next() {
+                    *n = m;
+                }
+            }
+            TableColumn::Nested(_, inner) => rename(inner, names),
+        }
+    }
+}
+
 fn replace(e: &mut Expr, keys: &[Named]) {
     if let Some((name, _)) = keys.iter().find(|(_, k)| k == e) {
         *e = Expr::Column(name.clone());
@@ -2398,7 +2573,7 @@ fn replace(e: &mut Expr, keys: &[Named]) {
         Expr::Json(j) => {
             replace(&mut j.of, keys);
             j.passing.iter_mut().for_each(|(_, e)| replace(e, keys));
-            for fail in [&mut j.empty, &mut j.error] {
+            for fail in [&mut j.spec.empty, &mut j.spec.error] {
                 if let OnFail::Default(e) = fail {
                     replace(e, keys);
                 }
