@@ -442,7 +442,7 @@ where
     }
 
     /// Lets the device's own clock bound the time the node gives: steps
-    /// that depend on time use no time more than [`AHEAD`] past it. A node
+    /// that depend on time use no time more than `AHEAD` (an hour) past it. A node
     /// whose clock is ahead can then neither shred history early nor cut
     /// short a delay (D-244); it can only hold such steps back.
     pub fn set_clock(&mut self, clock: Rc<dyn WallClock>) {

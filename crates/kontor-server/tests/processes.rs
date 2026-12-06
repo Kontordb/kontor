@@ -492,6 +492,19 @@ fn rows_are_imported() {
         "many",
     ];
     assert!(kontor(&me, &many, "").unwrap_err().contains("not int: x1"));
+
+    // A subject named by a UUID can be forgotten too.
+    let sql = "CREATE TABLE app.contacts (id UUID PRIMARY KEY, email TEXT)
+            SEALED BY SUBJECT (id) AS contact;
+        INSERT INTO app.contacts (id, email) VALUES
+            (uuid '00000000-0000-0000-0000-000000000001', 'a'),
+            (uuid '00000000-0000-0000-0000-000000000002', 'b');";
+    kontor(&me, &["sql"], sql).unwrap();
+    let who = "00000000-0000-0000-0000-000000000001";
+    assert_eq!(kontor(&me, &["forget", "contact", who], "").unwrap(), "");
+    kontor(&me, &["tend"], "").unwrap();
+    let left = ["sql", "SELECT email FROM app.contacts"];
+    assert_eq!(kontor(&me, &left, "").unwrap(), "email\nb\n");
     let some = [
         "sql",
         "SELECT id, name, active, tag FROM app.people WHERE id >= 10 ORDER BY id",

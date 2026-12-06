@@ -1,0 +1,9 @@
+[book]
+title = "Kontor"
+description = "A database whose storage nodes cannot read, forge, or hide your data."
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/Kontordb/kontor"
+no-section-label = false

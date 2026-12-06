@@ -12,6 +12,15 @@ Decision IDs (`D-n`) refer to the specification,
 - `kontor import` loads rows into a table, from CSV (as PostgreSQL's
   `COPY ... CSV HEADER` writes it; `\N` is null too) or from a table of an
   SQLite file, through the `sqlite3` program.
+- A book in `docs/`: why Kontor exists, for developers, for security and
+  compliance, and for investors and partners; status and roadmap; a
+  walkthrough; migration; SQL, command-line and API references; and a design
+  overview. The CI builds it and the API reference, with warnings as errors.
+
+### Fixed
+
+- `kontor forget` takes a data subject named by a UUID. It tried only text
+  and integers, so such a subject seemed to have no rows.
 
 ### Changed
 

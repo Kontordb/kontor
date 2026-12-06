@@ -5,7 +5,7 @@
 //! simulation, so the tested runtime is the shipped runtime.
 //!
 //! **Determinism.** Each step polls one ready task. Which one is decided by
-//! a [`Schedule`] from the ready tasks in [`TaskId`] order, never from wake
+//! a [`Schedule`] from the ready tasks in [`TaskId`](kontor_caps::TaskId) order, never from wake
 //! order, timing, or addresses. Production uses [`Fifo`]; the simulator
 //! passes a seeded schedule so it can explore interleavings and replay any
 //! of them exactly.

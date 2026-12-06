@@ -38,6 +38,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask no-std
 
+  docs:
+    name: API reference and book
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - uses: taiki-e/cache-cargo-install-action@v3
+        with:
+          tool: mdbook@0.5.4
+      - run: mdbook build docs
+
   supply-chain:
     name: cargo deny, vet, audit
     runs-on: ubuntu-latest

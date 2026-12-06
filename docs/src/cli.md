@@ -1,0 +1,75 @@
+# Command-line reference
+
+Kontor v0.1.0 has two programs. Both print their usage with `--help` or `-h`.
+
+## `kontor`
+
+The client, for one person and their devices.
+
+```text
+{{#include ../../crates/kontor-server/src/usage/kontor.txt}}
+```
+
+Every command works on the device in `--dir`. The options that name the
+node, the witness and the log are kept there, so later commands need only
+`--dir`.
+
+| Command | What it does |
+|---------|--------------|
+| `key` | Makes the device's keys. Prints the `--client` and `--log` options that the node and the witness must be started with. |
+| `init` | Creates the domain and prints its recovery code. Whoever has the code can read everything. |
+| `recover` | Reads the recovery code on standard input and brings the domain back on a new device, made with `key` and the same log name. |
+| `sql` | Runs a statement given as an argument, or statements from standard input, each ending with a semicolon at the end of a line. `BEGIN`, `COMMIT` and `ROLLBACK` group statements into a transaction. |
+| `import` | Loads rows into a table: CSV with a header on standard input, or a table of an SQLite file. See [migrating](migration.md#load-the-rows). |
+| `forget` | Makes a data subject's rows unreadable in every table that is sealed by that kind of subject. `tend` completes it. |
+| `tend` | Housekeeping: completes erasures, drops history past its retention, and rebuilds the trees. Run it daily. |
+| `apply` | Writes an application to join a domain, to give to an admin. |
+| `add` | Adds an application as `admin` or `member`. Make sure who sent it: a member can read everything. |
+| `members` | Lists the members and their roles. |
+| `remove` | Removes members, by the names `add` printed. New data uses keys they do not have. |
+
+### Options
+
+| Option | Used by | Meaning |
+|--------|---------|---------|
+| `--dir <directory>` | all | The device's directory. |
+| `--log <name>` | `key` | The name of this device's log, as `domain/path`. |
+| `--node <identity>@<address>` | `init`, `recover`, `apply` | The storage node, as it printed itself. |
+| `--witness <name>=<identity>@<address>` | `init`, `recover`, `apply` | A Kontor witness, over a Kontor link. |
+| `--witness <verifier key>@<URL>` | `init`, `recover`, `apply` | Any witness that speaks the C2SP protocol over HTTP or HTTPS and knows the log. |
+| `--no-witness` | `init`, `recover`, `apply` | No witness. Rollbacks that the device has not seen itself go unnoticed. |
+| `--sqlite <file>` | `import` | Read from this SQLite file, with the `sqlite3` program. |
+| `--from <table>` | `import` | The SQLite table; by default, the Kontor table's name. |
+
+### Output
+
+Queries print a header and one line per row, with tab-separated values.
+`NULL` is null, bytes and UUIDs are hexadecimal. Writes print `N changed`.
+Errors go to standard error, and the exit status is 1.
+
+## `kontor-server`
+
+A storage node, or a witness.
+
+```text
+{{#include ../../crates/kontor-server/src/usage/kontor-server.txt}}
+```
+
+Once it answers, it prints its identity and address on one line: what
+clients need to reach it.
+
+| Option | Meaning |
+|--------|---------|
+| `--listen <address>` | Where to accept connections, as `host:port`. |
+| `--key <file>` | Its key. Created if it does not exist, readable only by its owner. |
+| `--data <directory>` | Where to keep data. A node keeps a mirror in each; give two or more, on different disks. |
+| `--client <identity>` | A device it serves, as `kontor key` printed it. Repeat for each. |
+| `--suite aes\|chacha\|fips` | The cipher suite of a node. The default is `aes`. |
+| `--page-size <bytes>` | The node's page size. |
+| `--passes` | Also serve devices not named with `--client`, if they hold a pass from the domain for each request. The node cannot tell who they are. |
+| `--witness <name>` | Run as a witness with this name, instead of a node. Run it where the nodes it watches have no power over it. |
+| `--log <origin>=<key>` | A log the witness accepts checkpoints for, as `kontor key` printed it. Repeat for each. |
+| `--http <address>` | A witness also takes C2SP `POST /add-checkpoint` requests over plain HTTP here, and prints that address and its verifier key after the others. Put TLS in front of it if the logs it serves should not be seen. |
+
+The node holds no keys to the data. After a storage error it exits, and
+recovers when started again.

@@ -218,7 +218,7 @@ impl<S: CipherSuite> SignedStatement<S> {
     /// must be covered by `manifest`, and then either `manifest` was
     /// submitted by the author (its verified signature is the author's), or
     /// it carries the author's original submitter statement from before a
-    /// re-encryption ([`AuthorProof`]), which is checked here.
+    /// re-encryption ([`AuthorProof`](crate::manifest::AuthorProof)), which is checked here.
     pub fn verify_with(
         self,
         author: &sig::VerifyingKey<S>,

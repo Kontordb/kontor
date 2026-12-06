@@ -1,0 +1,450 @@
+# SQL reference
+
+Kontor's SQL is a strict subset of SQL:2023
+([D-59, D-199](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+Clients run queries over rows they have decrypted, so the whole language is
+evaluated on your machine. Anything Kontor does not support is refused with an
+error, never ignored. A statement that does not parse gives the byte where
+parsing stopped and what could have been there, for example
+`expected a known function at byte 7`.
+
+This page describes version 0.1.0. The design behind it is in
+[spec doc 05](https://github.com/Kontordb/spec/blob/master/docs/05-query-and-ir.md).
+
+## Running statements
+
+`kontor sql --dir <directory> [<statement>]` runs one statement given as an
+argument, or reads statements from standard input. On standard input a
+statement may span lines and ends with a semicolon at the end of a line. Put
+each statement on its own lines: two statements on one line are refused.
+
+```sql
+SELECT name, region FROM shop.customers WHERE active;
+```
+
+Query results are printed as tab-separated columns with a header line. `NULL`
+prints as `NULL`, booleans as `true` and `false`, and bytes and UUIDs as
+lower-case hex. A write prints `N changed`. Schema statements print nothing.
+
+## Lexical rules
+
+**Names.** An unquoted name starts with a letter or `_`, continues with
+letters, digits and `_`, and is folded to lower case. A name in double quotes
+keeps its case; `""` stands for one quote. It may not be empty or contain `.`
+or `$`. Keywords are case-insensitive.
+
+These words are reserved and need quotes to be used as names: `all`, `and`,
+`as`, `asc`, `between`, `by`, `case`, `check`, `cross`, `delete`, `desc`,
+`distinct`, `else`, `end`, `except`, `exists`, `false`, `from`, `full`, `group`,
+`having`, `in`, `inner`, `insert`, `intersect`, `into`, `is`, `join`, `left`,
+`like`, `limit`, `natural`, `not`, `null`, `offset`, `on`, `or`, `order`,
+`outer`, `primary`, `right`, `select`, `set`, `table`, `then`, `true`, `union`,
+`update`, `using`, `values`, `when`, `where`, `with`.
+
+A table is always named with its keyspace, as `keyspace.table`
+([D-77](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+`SELECT * FROM orders` is refused. A column is `column` or `table.column`, where
+`table` is the alias, or the table's name without its keyspace.
+
+**Comments.** `--` runs to the end of the line. `/* ... */` may span lines and
+does not nest.
+
+**Literals.**
+
+| Literal | Example | Notes |
+|---|---|---|
+| Text | `'it''s'` | Single quotes; `''` is one quote. No backslash escapes. |
+| Bytes | `X'00ff'` | Pairs of hex digits; `X''` is empty. |
+| UUID | `uuid '6f1c2a4e-8b3d-4c5e-9a7f-0123456789ab'` | 32 hex digits; hyphens are ignored. The value is 16 bytes. |
+| Integer | `42`, `-9223372036854775808` | Digits only. From -2^63 to 2^63-1. No decimal point, exponent or `_`. |
+| Boolean | `TRUE`, `FALSE` | |
+| Null | `NULL` | |
+
+**Parameters.** `$1`, `$2` and so on stand for values that the program passes
+with the statement, counted from 1. A parameter without a value is an error.
+`kontor sql` passes no values, so parameters are for the client library.
+Parameters are not allowed in `LIMIT`, `OFFSET`, `CREATE PARTITION`, or the
+expressions of `CHECK` and `CREATE POLICY`.
+
+```sql
+SELECT id, amount FROM shop.orders WHERE amount > $1 AND note = $2;
+```
+
+## Types
+
+| Type | Also written | Values |
+|---|---|---|
+| `BOOLEAN` | `BOOL` | `TRUE`, `FALSE` |
+| `INT` | `INTEGER`, `BIGINT` | 64-bit signed integers |
+| `TEXT` | | UTF-8 text of any length |
+| `BYTES` | `BYTEA`, `BLOB` | Byte strings |
+| `UUID` | | Exactly 16 bytes |
+
+There are no implicit conversions and no `CAST`. A UUID is 16 bytes, so a UUID
+column accepts `uuid '...'` or a 16-byte `X'...'`. Comparing values of
+different types, such as `1 = 'a'`, is an error. Arithmetic that overflows, and
+division by zero, are errors.
+
+## Operators
+
+From loosest to tightest binding:
+
+| Level | Operators |
+|---|---|
+| 1 | `OR` |
+| 2 | `AND` |
+| 3 | `NOT` |
+| 4 | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `[NOT] IN`, `[NOT] LIKE`, `[NOT] BETWEEN ... AND ...` |
+| 5 | `\|\|` (text concatenation) |
+| 6 | `+`, `-` |
+| 7 | `*`, `/`, `%` |
+| 8 | unary `-` |
+
+`/` divides integers towards zero. `%` gives the remainder, with the sign of
+the left operand. `LIKE` matches `%` to any run of characters and `_` to one
+character; it is case-sensitive and has no `ESCAPE`. `IN` takes a list of
+values or a subquery with one column.
+
+**NULL.** Null means unknown, as in standard SQL. An operator or function with
+a null argument gives null, except `IS NULL`, `AND`, `OR`, `IN`, `coalesce` and
+`CASE`. `FALSE AND NULL` is false and `TRUE OR NULL` is true. `x IN (...)` is
+null when no value matches but one of them is null, so `NOT IN` over a list
+with a null is never true. `WHERE`, `ON`, `HAVING` and `CASE WHEN` keep a row
+only when the condition is true, not when it is null.
+
+## Functions
+
+| Function | Result |
+|---|---|
+| `lower(text)`, `upper(text)` | The text in lower or upper case. Only ASCII letters change. |
+| `length(text)` | Number of characters. |
+| `length(bytes)` | Number of bytes. |
+| `abs(int)` | The value without its sign. |
+| `coalesce(a, b, ...)` | The first argument that is not null. |
+| `current_principal()` | The identity that runs the statement, as bytes. |
+
+| Aggregate | Result |
+|---|---|
+| `count(*)` | Number of rows. |
+| `count(x)` | Number of rows where `x` is not null. |
+| `sum(x)` | Sum of the integers that are not null. Null for no rows. |
+| `min(x)`, `max(x)` | Least or greatest value that is not null, of any type. |
+
+Aggregates may appear in the select list, `HAVING` and `ORDER BY`. They may
+not appear in `WHERE`, `ON`, `GROUP BY`, `UPDATE ... SET`, `VALUES`, or inside
+another aggregate.
+
+## SELECT
+
+```text
+SELECT [DISTINCT | ALL] * | expression [[AS] name], ...
+  [FROM source [join ...]]
+  [WHERE condition]
+  [GROUP BY expression, ...]
+  [HAVING condition]
+[UNION [ALL] SELECT ...] ...
+[ORDER BY expression [ASC | DESC], ...]
+[LIMIT n] [OFFSET n]
+```
+
+Each result column is named by its alias, or by the column it reads, or
+otherwise `columnN` for its position N. Without `FROM`, a select gives one row.
+
+```sql
+SELECT id, amount * 2 AS doubled FROM shop.orders WHERE amount BETWEEN 10 AND 100;
+SELECT 1 + 2, 'a' || 'b', lower('ABC');
+```
+
+**FROM and joins.** A source is a table with an optional alias, or a subquery
+in parentheses with a required alias. Sources are joined with:
+
+- `JOIN` or `INNER JOIN` with `ON`
+- `LEFT JOIN` or `LEFT OUTER JOIN` with `ON`
+- `CROSS JOIN`, or a comma
+
+```sql
+SELECT c.name, o.amount
+FROM shop.customers c LEFT JOIN shop.orders o ON o.customer = c.id
+WHERE c.region = 'eu';
+```
+
+**GROUP BY and HAVING.** Groups rows by expressions. Every column outside an
+aggregate must be grouped. With aggregates but no `GROUP BY`, all rows form one
+group, so `count(*)` over no rows gives one row with 0. `SELECT *` cannot be
+grouped.
+
+```sql
+SELECT customer, count(*) n, sum(amount) total
+FROM shop.orders
+GROUP BY customer
+HAVING sum(amount) > 100
+ORDER BY total DESC;
+```
+
+**ORDER BY, LIMIT and OFFSET.** `ORDER BY` takes expressions, result names, or
+result positions counted from 1. Positions need a select list, not `*`.
+Ascending is the default. Nulls sort first when ascending and last when
+descending. After `DISTINCT` or `UNION`, only result columns can be used.
+`LIMIT` and `OFFSET` take integer literals; either may appear without the
+other.
+
+```sql
+SELECT name, region FROM shop.customers ORDER BY 2, name DESC LIMIT 10 OFFSET 20;
+```
+
+**DISTINCT.** `SELECT DISTINCT` keeps each different row once. `SELECT ALL` is
+the default.
+
+**UNION.** `UNION` combines queries and removes duplicate rows; `UNION ALL`
+keeps them. The queries need the same number of columns; the names come from
+the first. `ORDER BY`, `LIMIT` and `OFFSET` apply to the whole result. A query
+in parentheses can have its own.
+
+```sql
+SELECT id FROM shop.orders WHERE amount > 100
+UNION ALL
+SELECT id FROM shop.orders WHERE note IS NULL
+ORDER BY id;
+```
+
+**VALUES.** `VALUES (...), (...)` is a query of literal rows. Every row has
+the same length. Its columns are named `column1`, `column2`, and so on.
+
+**Subqueries.** A subquery in parentheses can be a value (one column; null if
+it has no rows; more than one row is an error), the right side of `IN`, the
+argument of `EXISTS`, or a source in `FROM`. Subqueries can refer to columns of
+the query around them.
+
+```sql
+SELECT c.name,
+       (SELECT max(amount) FROM shop.orders o WHERE o.customer = c.id) AS largest
+FROM shop.customers c
+WHERE EXISTS (SELECT * FROM shop.orders o WHERE o.customer = c.id)
+  AND c.id IN (SELECT customer FROM shop.orders WHERE amount > 50);
+SELECT t.n FROM (SELECT count(*) AS n FROM shop.orders) AS t;
+```
+
+**CASE.** Both forms exist. Without `ELSE`, the result is null when nothing
+matches.
+
+```sql
+SELECT o.id,
+       CASE WHEN amount >= 100 THEN 'large' WHEN amount >= 10 THEN 'medium' ELSE 'small' END AS size,
+       CASE region WHEN 'eu' THEN 1 ELSE 0 END AS in_eu
+FROM shop.orders o JOIN shop.customers c ON o.customer = c.id;
+```
+
+## INSERT, UPDATE and DELETE
+
+`INSERT` needs a column list. The rows come from `VALUES` or a query. Columns
+that are not listed are null; there are no defaults. A row whose primary key
+exists already is refused.
+
+```sql
+INSERT INTO shop.customers (id, name, region, active)
+VALUES (uuid '6f1c2a4e-8b3d-4c5e-9a7f-0123456789ab', 'Ann', 'eu', TRUE);
+INSERT INTO shop.orders (id, customer, amount)
+SELECT 100, id, 25 FROM shop.customers WHERE name = 'Ann';
+```
+
+`UPDATE` sets columns from expressions over the row as it was. `DELETE`
+removes rows. Without `WHERE`, both affect every row.
+
+```sql
+UPDATE shop.orders SET amount = amount + 5, note = 'adjusted' WHERE id = 100;
+DELETE FROM shop.orders WHERE amount < 10;
+```
+
+Every new or changed row is checked: `NOT NULL`, the column types, `CHECK`
+constraints and policies. If one row fails, the statement changes nothing.
+
+## Transactions
+
+`kontor sql` recognises `BEGIN`, `COMMIT` and `ROLLBACK` as statements on their
+own. Variants such as `BEGIN TRANSACTION` or `START TRANSACTION` are refused.
+Outside a transaction, each statement commits on its own.
+
+```sql
+BEGIN;
+UPDATE shop.orders SET amount = amount - 5 WHERE id = 100;
+INSERT INTO shop.orders (id, customer, amount)
+VALUES (101, uuid '6f1c2a4e-8b3d-4c5e-9a7f-0123456789ab', 5);
+COMMIT;
+```
+
+Transactions are serializable. A transaction can use one partition
+([D-241](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+Tables that are not sealed share their keyspace's partition; each value of a
+sealed table's sealed columns has its own. Writing to a second partition is an
+error. Reads outside a transaction see all partitions as of one moment. A
+statement that fails inside a transaction undoes only its own changes; the
+transaction stays open. Schema statements cannot run inside a transaction.
+
+## Schema statements
+
+### CREATE KEYSPACE
+
+```sql
+CREATE KEYSPACE shop MODE SERIALIZABLE RETENTION FOREVER;
+```
+
+A keyspace is a SQL schema; its tables inherit its mode and retention
+([D-77](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+`MODE SERIALIZABLE` and `RETENTION FOREVER` are the only values in v0.1.0, and
+the defaults, so `CREATE KEYSPACE shop;` means the same.
+
+### CREATE TABLE
+
+```sql
+CREATE TABLE shop.customers (
+  id     UUID PRIMARY KEY,
+  name   TEXT NOT NULL,
+  email  TEXT,
+  region TEXT NOT NULL,
+  active BOOLEAN NOT NULL
+);
+CREATE TABLE shop.orders (
+  id       INT PRIMARY KEY,
+  customer UUID NOT NULL,
+  amount   INT NOT NULL CHECK (amount > 0),
+  note     TEXT,
+  CHECK (length(note) <= 200)
+);
+```
+
+A column is a name and a type, followed by any of `NOT NULL`, `PRIMARY KEY`
+and `CHECK (condition)`. A table constraint is `PRIMARY KEY (a, b, ...)` or
+`CHECK (condition)`. Every table needs exactly one primary key; its columns
+are `NOT NULL`. A check fails only when its condition is false; null passes.
+
+After the parentheses come options, in any order:
+
+- `SEALED BY (column, ...)`: each combination of values in these columns has
+  its own partition, with its own keys
+  ([D-46](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+  Rows can be written only after `CREATE PARTITION` for their values. The
+  primary key is unique only within a partition.
+- `SEALED BY SUBJECT (column) [AS kind]`: the column names a data subject, and
+  each subject's rows have their own key
+  ([D-18](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+  `kontor forget <kind> <subject>` makes them unreadable once `kontor tend`
+  has run; it takes the subject as text, an integer or a UUID. Tables with the same
+  kind share subjects; without `AS`, the kind is `keyspace.table`
+  ([D-247](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+- `NONCRITICAL RETENTION n DAYS` (or `DAY`): the table keeps its history for
+  `n` days instead of forever, with `n` from 1 to 4294967295. Only a table
+  marked `NONCRITICAL` may shorten its keyspace's retention
+  ([D-82](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+  Run `kontor tend` daily to remove what has expired. A table can have a
+  subject and a retention together
+  ([D-248](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+
+Sealed and subject columns must be `NOT NULL` or part of the primary key,
+because they decide where a row is kept.
+
+```sql
+CREATE TABLE shop.invoices (
+  id       UUID PRIMARY KEY,
+  customer TEXT NOT NULL,
+  region   TEXT NOT NULL,
+  total    INT
+)
+SEALED BY (region)
+SEALED BY SUBJECT (customer) AS person;
+CREATE TABLE shop.sessions (id UUID PRIMARY KEY, who BYTES NOT NULL)
+  NONCRITICAL RETENTION 30 DAYS;
+```
+
+### CREATE INDEX
+
+```sql
+CREATE INDEX by_customer ON shop.orders (customer, id);
+```
+
+An index lets a query load fewer rows when it compares indexed columns with
+values using `=`, `<`, `<=`, `>` or `>=`. Rows that exist already are indexed
+when it is created. Index names are unique per table.
+
+### CREATE PARTITION
+
+```sql
+CREATE PARTITION OF shop.invoices FOR ('eu');
+CREATE PARTITION OF shop.invoices FOR ('us')
+  IN DOMAIN uuid '000102030405060708090a0b0c0d0e0f';
+```
+
+Creates the partition for one combination of a sealed table's values: one
+literal for each column of `SEALED BY`, in its order. With `IN DOMAIN` and a
+16-byte domain ID, the partition's keys belong to that child domain, and only
+its members can read the rows
+([D-240](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+Partitions cannot be removed.
+
+### CREATE POLICY
+
+```sql
+CREATE TABLE shop.notes (id INT PRIMARY KEY, owner BYTES NOT NULL, body TEXT);
+CREATE POLICY own ON shop.notes USING (owner = current_principal()) ADVISORY;
+CREATE POLICY read_all ON shop.notes FOR SELECT USING (TRUE) ADVISORY;
+INSERT INTO shop.notes (id, owner, body) VALUES (1, current_principal(), 'mine');
+```
+
+`FOR` names the action: `ALL` (the default), `SELECT`, `INSERT`, `UPDATE` or
+`DELETE`. `USING` is a condition on the row, without aggregates. Once a table
+has any policy, every action needs a policy that allows the row. Reads leave
+out rows that no `SELECT` or `ALL` policy allows, wherever the table is used,
+subqueries included. `UPDATE` and `DELETE` also leave out rows that no policy
+for their action allows. An inserted or changed row that no policy allows makes
+the statement fail. So a table with only a `FOR SELECT` policy cannot be
+changed at all.
+
+Every policy must end with `ADVISORY` or `DELEGATED`. A policy without one is
+refused ([D-79](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+Reading is limited by keys: whoever has a partition's keys can decrypt its
+rows. A policy is a rule that keys cannot enforce, so the schema has to say who
+does. `ADVISORY` means honest clients apply it; a modified client can ignore
+it. `DELEGATED` means a delegate evaluates it. Version 0.1.0 has no delegates,
+so clients apply `DELEGATED` policies exactly like advisory ones. To keep rows
+from someone, seal them into a partition that person has no keys for.
+
+### DROP TABLE
+
+```sql
+DROP TABLE shop.sessions;
+```
+
+Removes a table from the schema; its rows can no longer be queried. It is the
+only `DROP`.
+
+## Not supported in v0.1.0
+
+Each of these is refused by the parser or the planner:
+
+- Joins: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`, `JOIN ... USING`.
+- Set operations: `INTERSECT`, `EXCEPT`.
+- `WITH` (common table expressions), recursive queries, window functions
+  (`OVER`).
+- Aggregates other than `count`, `sum`, `min` and `max`, such as `avg`;
+  `count(DISTINCT x)`.
+- Functions other than those listed, such as `substring`, `trim`, `replace` and
+  `now()`. `CAST` and `::`.
+- Types: `DECIMAL`, `NUMERIC`, `REAL`, `FLOAT`, `DOUBLE PRECISION`,
+  `SMALLINT`, `VARCHAR`, `CHAR`, `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL`,
+  `JSON`, arrays. Decimal and exponent literals such as `1.5` and `1e3`, and
+  unary `+`.
+- JSON, graph (SQL/PGQ), time-series and vector queries
+  ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+- `IS TRUE`, `IS DISTINCT FROM`, `ILIKE`, `LIKE ... ESCAPE`, `SIMILAR TO`.
+- `NULLS FIRST`, `NULLS LAST`, `FETCH FIRST`, `LIMIT ALL`, `SELECT ... FOR
+  UPDATE`.
+- `INSERT` without a column list, `DEFAULT VALUES`, `ON CONFLICT`, `RETURNING`,
+  `UPDATE ... FROM`, `DELETE ... USING`, `TRUNCATE`.
+- Column constraints `DEFAULT`, `UNIQUE`, `REFERENCES`, `FOREIGN KEY`, an
+  explicit `NULL`, and named constraints (`CONSTRAINT name`).
+- `ALTER` of any kind; `DROP KEYSPACE`, `DROP INDEX`, `DROP POLICY`; `IF EXISTS`
+  and `IF NOT EXISTS`; `CREATE VIEW`; `CREATE UNIQUE INDEX`; `GRANT` and
+  `REVOKE`.
+- `MODE MERGEABLE`, `ACCESS OBLIVIOUS`, a keyspace retention other than
+  `FOREVER`, `RETENTION` on a table without `NONCRITICAL`, and resealing a
+  table (`SEAL ... BY`).
+- Several statements in one string.

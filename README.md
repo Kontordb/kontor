@@ -13,6 +13,14 @@ Status: **v0.1.0**, milestone **M1** (a secure single node, as a preview), follo
 **Do not trust it with data you need:** nothing has been reviewed by others, and
 formats still change.
 
+## Documentation
+
+The book in [`docs/`](docs/src/SUMMARY.md) explains why Kontor exists and
+what it promises, walks through a whole setup, and covers migration, SQL, the
+programs and the design. Build it with `mdbook build docs`, or read the
+Markdown on GitHub. `cargo doc --workspace --no-deps --open` builds the API
+reference.
+
 ## Trying it
 
 `kontor` is a client for one person, `kontor-server` a storage node or a witness.

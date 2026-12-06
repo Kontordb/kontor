@@ -51,7 +51,7 @@ use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{
     FileBlockStore, FileSecrets, HttpWitness, OsEntropy, SystemWallClock, TlsDialer, TransportKey,
 };
-use kontor_ir::{Column, Statement, Table, Value};
+use kontor_ir::{Column, Statement, Table, Type, Value};
 use kontor_log::KvError;
 use kontor_log::check::PageSource as _;
 use kontor_log::codec::{Reader, Writer};
@@ -458,9 +458,10 @@ impl Device {
         let c = Box::pin(self.open()).await?;
         let domain = c.control().domain().ok_or(KvError::Missing)?;
         let mut db = Database::new(c)?;
-        // Subjects have types: the person could be either.
+        // Subjects have types: the person could be any of these.
         let mut values = vec![Value::Text(who.into())];
         values.extend(who.parse().ok().map(Value::Int));
+        values.extend(import::value(Some(who), Type::Uuid).ok());
         let mut shredded = 0usize;
         for v in &values {
             let n = Box::pin(db.forget(&self.me, kind, v)).await?;
