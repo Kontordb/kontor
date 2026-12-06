@@ -11,10 +11,9 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
-use core::net::SocketAddr;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::io::{BufRead as _, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use kontor_caps::PeerIdentity;
 use kontor_client::keytree::Custody;
@@ -29,84 +28,13 @@ use kontor_types::{DomainId, KeyspaceId, LogTime, PageSize};
 use kontor_wire::{Dialed, Passed, Remote, RemoteWitness};
 use kontor_witness::note::{NoteKey, Verifier};
 
+mod common;
+
+use common::{anchor_log, at, hex, kontor, new_device, node, raw, witness, witness_over_http};
+
 type S = V1Aes;
 
 const SIZE: PageSize = PageSize::MIN;
-
-/// The node's process, killed without warning when dropped.
-struct Server {
-    process: Child,
-    identity: PeerIdentity,
-    address: SocketAddr,
-    /// Where a witness takes HTTP, and its verifier key.
-    http: Option<(SocketAddr, String)>,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
-}
-
-fn hex(id: PeerIdentity) -> String {
-    id.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn read_identity(id: &str) -> PeerIdentity {
-    PeerIdentity::from_bytes(kontor_server::key_bytes(id).unwrap())
-}
-
-fn node(dir: &Path, listen: &str, clients: &[PeerIdentity]) -> Server {
-    let (a, b) = (dir.join("a"), dir.join("b"));
-    let mirrors = ["--data", a.to_str().unwrap(), "--data", b.to_str().unwrap()];
-    let more = [&["--page-size", "4096", "--passes"], &mirrors[..]].concat();
-    start(&dir.join("node.key"), listen, clients, &more)
-}
-
-fn witness(dir: &Path, listen: &str, clients: &[PeerIdentity], logs: &[&str]) -> Server {
-    let data = dir.join("heads");
-    let data = ["--data", data.to_str().unwrap()];
-    let mut more = vec!["--witness", "witness.test"];
-    more.extend(data);
-    more.extend(logs.iter().flat_map(|l| ["--log", l]));
-    start(&dir.join("witness.key"), listen, clients, &more)
-}
-
-fn witness_over_http(dir: &Path, logs: &[&str]) -> Server {
-    let data = dir.join("heads");
-    let mut more = vec!["--witness", "witness.test", "--http", "127.0.0.1:0"];
-    more.extend(["--data", data.to_str().unwrap()]);
-    more.extend(logs.iter().flat_map(|l| ["--log", l]));
-    start(&dir.join("witness.key"), "127.0.0.1:0", &[], &more)
-}
-
-fn start(key: &Path, listen: &str, clients: &[PeerIdentity], more: &[&str]) -> Server {
-    let mut process = Command::new(env!("CARGO_BIN_EXE_kontor-server"))
-        .args(["--listen", listen])
-        .args(clients.iter().flat_map(|c| ["--client".into(), hex(*c)]))
-        .arg("--key")
-        .arg(key)
-        .args(more)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(process.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let http = match words.as_slice() {
-        [_, _, at, vkey] => Some((at.parse().unwrap(), (*vkey).to_owned())),
-        _ => None,
-    };
-    Server {
-        process,
-        identity: read_identity(words.first().unwrap()),
-        address: words.get(1).unwrap().parse().unwrap(),
-        http,
-    }
-}
 
 #[test]
 fn a_client_outlives_its_node() {
@@ -219,41 +147,6 @@ fn a_client_outlives_its_node() {
 }
 
 /// Runs `kontor`, and returns what it says.
-fn kontor(dir: &Path, args: &[&str], input: &str) -> Result<String, String> {
-    raw(dir, args, input.as_bytes()).map(|out| String::from_utf8(out).unwrap())
-}
-
-fn raw(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut p = Command::new(env!("CARGO_BIN_EXE_kontor"))
-        .args(args)
-        .arg("--dir")
-        .arg(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // It may not want any.
-    let _ = p.stdin.take().unwrap().write_all(input);
-    let out = p.wait_with_output().unwrap();
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        Err(String::from_utf8(out.stderr).unwrap())
-    }
-}
-
-/// What `kontor key` says a node and a witness need to know.
-fn new_device(dir: &Path) -> (PeerIdentity, String) {
-    let said = kontor(dir, &["key", "--log", "kontor.test/home"], "").unwrap();
-    let find = |name| said.lines().find_map(|l| l.strip_prefix(name)).unwrap();
-    (read_identity(find("--client ")), find("--log ").to_owned())
-}
-
-fn at(s: &Server) -> String {
-    format!("{}@{}", hex(s.identity), s.address)
-}
-
 #[test]
 fn a_person_uses_the_programs() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor");
@@ -517,14 +410,6 @@ fn rows_are_imported() {
 }
 
 /// A tiled log of anchored heads, whose checkpoints `cosigner` cosigns.
-fn anchor_log(dir: &Path, cosigner: Option<&str>) -> Server {
-    let data = dir.join("anchors");
-    let mut more = vec!["--anchor", "anchors.test", "--http", "127.0.0.1:0"];
-    more.extend(["--data", data.to_str().unwrap()]);
-    more.extend(cosigner.iter().flat_map(|c| ["--cosigner", c]));
-    start(&dir.join("anchors.key"), "127.0.0.1:0", &[], &more)
-}
-
 #[test]
 fn heads_are_anchored_in_a_tiled_log() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor-anchor");
@@ -751,4 +636,97 @@ fn extensions_are_added_and_approved() {
     assert!(kontor(&device, &["approve", "app.none"], "").is_err());
     let bad = ["extension", "app.other", module, "read"];
     assert!(kontor(&device, &bad, "").is_err());
+}
+
+#[test]
+fn applications_open_the_domain() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor-facade");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let device = dir.join("device");
+    let (id, _) = new_device(&device);
+    let server = node(&dir, "127.0.0.1:0", &[id]);
+    let init = ["init", "--node", &at(&server), "--no-witness"];
+    kontor(&device, &init, "").unwrap();
+
+    let mut k = kontor::Kontor::open(&device).unwrap();
+    assert!(k.online());
+    k.run("CREATE KEYSPACE app", &[]).unwrap();
+    k.run("CREATE TABLE app.t (id INT PRIMARY KEY, name TEXT)", &[])
+        .unwrap();
+    let insert = "INSERT INTO app.t VALUES ($1, $2)";
+    let a = k
+        .run(
+            insert,
+            &[kontor::Value::Int(1), kontor::Value::Text("one".into())],
+        )
+        .unwrap();
+    assert_eq!(a.changed, 1);
+    k.run("BEGIN", &[]).unwrap();
+    k.run(
+        insert,
+        &[kontor::Value::Int(2), kontor::Value::Text("two".into())],
+    )
+    .unwrap();
+    k.run("ROLLBACK", &[]).unwrap();
+    let a = k
+        .run(
+            "SELECT id, name FROM app.t WHERE id >= $1",
+            &[kontor::Value::Int(0)],
+        )
+        .unwrap();
+    assert_eq!(a.columns, ["id", "name"]);
+    assert_eq!(
+        a.rows,
+        [[kontor::Value::Int(1), kontor::Value::Text("one".into())]]
+    );
+    let e = k.run("SELEC 1", &[]).unwrap_err();
+    assert!(!e.message().is_empty());
+    let e = k
+        .run("CREATE KEYSPACE b", &[kontor::Value::Int(1)])
+        .unwrap_err();
+    assert_eq!(e.message(), "schema statements take no parameters");
+    k.close().unwrap();
+
+    // From several threads at once.
+    let shared = alloc::sync::Arc::new(kontor::Shared::open(&device).unwrap());
+    let threads: Vec<_> = (10..14)
+        .map(|n| {
+            let s = alloc::sync::Arc::clone(&shared);
+            std::thread::spawn(move || {
+                s.run(
+                    insert,
+                    vec![kontor::Value::Int(n), kontor::Value::Text("t".into())],
+                )
+            })
+        })
+        .collect();
+    for t in threads {
+        assert_eq!(t.join().unwrap().unwrap().changed, 1);
+    }
+    let a = shared
+        .run("SELECT count(*) FROM app.t", Vec::new())
+        .unwrap();
+    assert_eq!(a.rows, [[kontor::Value::Int(5)]]);
+    drop(shared);
+
+    // Without the node, writes wait on the device.
+    let address = server.address.to_string();
+    drop(server);
+    let mut k = kontor::Kontor::open(&device).unwrap();
+    assert!(!k.online());
+    k.run(
+        insert,
+        &[kontor::Value::Int(20), kontor::Value::Text("later".into())],
+    )
+    .unwrap();
+    drop(k);
+    let server = node(&dir, &address, &[id]);
+    let mut k = kontor::Kontor::open(&device).unwrap();
+    assert!(k.online());
+    let a = k.run("SELECT name FROM app.t WHERE id = 20", &[]).unwrap();
+    assert_eq!(a.rows, [[kontor::Value::Text("later".into())]]);
+    k.close().unwrap();
+    drop(server);
+    assert!(kontor::Kontor::open(dir.join("nobody")).is_err());
 }

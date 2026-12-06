@@ -7,7 +7,7 @@ Kontor v0.1.0 has two programs. Both print their usage with `--help` or `-h`.
 The client, for one person and their devices.
 
 ```text
-{{#include ../../crates/kontor-server/src/usage/kontor.txt}}
+{{#include ../../crates/kontor/src/usage/kontor.txt}}
 ```
 
 Every command works on the device in `--dir`. The options that name the

@@ -70,6 +70,16 @@ Decision IDs (`D-n`) refer to the specification,
   epoch, where they commit or abort like any late write; a 7-day window
   and `Client::resolve_tentative` for older ones; `Database::work_offline`
   for SQL; `kontor` works offline on its own, with `queued` and `resolve`.
+- A library for applications (W12, D-20, D-61). The new crate `kontor`
+  opens the domain of a device that the `kontor` program set up, from its
+  directory, and runs statements with parameters (`$1`, `$2` and so on),
+  transactions included: `Kontor` on the thread that opened it, `Shared` on
+  a thread of its own that any thread can use. Offline, it reads what the
+  device kept and queues writes, as the program does. The new crate
+  `kontor-ffi` offers it to other languages: a UniFFI interface (`Domain`,
+  `Cell`, `Answer`) for Python, Swift and Kotlin, and a C ABI
+  (`include/kontor.h`, in SQLite's shape) for Go. The `kontor` program
+  moved into the `kontor` crate; `kontor-server` still builds it.
 - Extensions (W10, D-34, D-35, D-39): WebAssembly modules compute
   functions in queries, policies, checks and index keys, and run as
   triggers after rows change. They run in an interpreter (wasmi) that is
@@ -165,6 +175,8 @@ Decision IDs (`D-n`) refer to the specification,
 
 ### Fixed
 
+- `cargo xtask unsafe-check` reads attributes over as many lines as they
+  take. An `#![expect(unsafe_code, ...)]` split across lines went unseen.
 - `kontor forget` takes a data subject named by a UUID. It tried only text
   and integers, so such a subject seemed to have no rows.
 

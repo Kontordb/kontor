@@ -19,6 +19,9 @@ url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 [imports.zcash]
 url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
 
+[policy.kontor]
+criteria = "safe-to-deploy"
+
 [policy.kontor-caps]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 
@@ -30,6 +33,9 @@ criteria = ["safe-to-deploy", "no-ambient-authority"]
 
 [policy.kontor-exec]
 criteria = ["safe-to-deploy", "no-ambient-authority"]
+
+[policy.kontor-ffi]
+criteria = "safe-to-deploy"
 
 [policy.kontor-host-std]
 criteria = "safe-to-deploy"
@@ -95,10 +101,20 @@ version = "1.1.5"
 criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
+[[exemptions.anyhow]]
+version = "1.0.105"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Error values with context. Linked into kontor-ffi, through UniFFI."
+
 [[exemptions.arrayvec]]
 version = "0.7.9"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Not reviewed. A vector with fixed capacity, backed by an array (it can be stored on the stack too). Implements fixed capacity ArrayVec and ArrayString. Linked into the engine, through blake3. Published by bluss."
+
+[[exemptions.async-trait]]
+version = "0.1.92"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. A proc macro for async functions in traits. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding (through uniffi_core)."
 
 [[exemptions.autocfg]]
 version = "1.5.1"
@@ -139,6 +155,16 @@ notes = "Not reviewed. Buffer types for block processing of data. Linked into th
 version = "3.20.4"
 criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.bytes]]
+version = "1.12.2"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Byte buffers, for UniFFI's serialization of values. Linked into kontor-ffi, through UniFFI."
+
+[[exemptions.camino]]
+version = "1.2.6"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. UTF-8 paths. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
 
 [[exemptions.cc]]
 version = "1.12.0"
@@ -267,8 +293,18 @@ notes = "Not reviewed. The enum `Either` with variants `Left` and `Right` is a g
 
 [[exemptions.equivalent]]
 version = "1.0.3"
-criteria = "safe-to-run"
-notes = "Not reviewed. A trait for comparing keys of maps. Used by tests only, through wat."
+criteria = "safe-to-deploy"
+notes = "Not reviewed. A trait for comparing keys of maps. Linked into kontor-ffi through UniFFI's pipeline; also used by tests, through wat."
+
+[[exemptions.errno]]
+version = "0.3.15"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. The C errno, for rustix on targets without its raw backend. Linked into kontor-ffi through tempfile where it is built."
+
+[[exemptions.fastrand]]
+version = "2.5.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. A small random-number generator, for tempfile's names. Linked into kontor-ffi, through UniFFI (uniffi_pipeline, through tempfile); Kontor's own randomness never comes from it (D-99)."
 
 [[exemptions.fiat-crypto]]
 version = "0.3.0"
@@ -279,6 +315,11 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 version = "0.1.16"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Not reviewed. Find windows-specific tools, read MSVC versions from the registry and from COM interfaces. Used at build time, through cc. Published by github:rust-lang/cc-rs."
+
+[[exemptions.fs-err]]
+version = "3.3.2"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. File-system calls with better errors. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
 
 [[exemptions.fs_extra]]
 version = "1.3.0"
@@ -332,8 +373,8 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.hashbrown]]
 version = "0.17.2"
-criteria = "safe-to-run"
-notes = "Not reviewed. A hash map. Used by tests only, through wat."
+criteria = "safe-to-deploy"
+notes = "Not reviewed. A hash map. Linked into kontor-ffi through UniFFI's pipeline; also used by tests, through wat."
 
 [[exemptions.hax-lib]]
 version = "0.3.7"
@@ -364,6 +405,11 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 version = "0.4.2"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.heck]]
+version = "0.5.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Case conversion of names. Linked into kontor-ffi, through UniFFI, and its proc macros."
 
 [[exemptions.hkdf]]
 version = "0.13.0"
@@ -382,8 +428,8 @@ notes = "Not reviewed. Hybrid typenum-based and const generic array types design
 
 [[exemptions.indexmap]]
 version = "2.14.2"
-criteria = "safe-to-run"
-notes = "Not reviewed. A hash map that keeps the order of insertion. Used by tests only, through wat."
+criteria = "safe-to-deploy"
+notes = "Not reviewed. A hash map that keeps the order of insertion. Linked into kontor-ffi through UniFFI's pipeline; also used by tests, through wat."
 
 [[exemptions.inout]]
 version = "0.2.6"
@@ -459,6 +505,11 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 version = "0.2.16"
 criteria = "no-ambient-authority"
 notes = "Not reviewed. The Rust port of musl's libm: exp, ln, pow and the other functions of floats that core lacks, for SQL's math functions. Linked into the engine, through kontor-ir. ambient-scan.sh finds the build script reading Cargo's environment, statics that cache which CPU features were detected, and inline assembly for some instructions on aarch64 and x86; nothing that reaches files, sockets or the clock. Published by rust-lang-owner."
+
+[[exemptions.linux-raw-sys]]
+version = "0.12.1"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Linux system-call numbers and types. Linked into kontor-ffi, through UniFFI (through tempfile and rustix)."
 
 [[exemptions.log]]
 version = "0.4.35"
@@ -620,6 +671,11 @@ version = "0.4.1"
 criteria = "no-ambient-authority"
 notes = "Not reviewed. A library for querying the version of a installed rustc compiler. Used at build time, through curve25519-dalek. Published by djc."
 
+[[exemptions.rustix]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Safe bindings to POSIX system calls. Linked into kontor-ffi, through UniFFI (through tempfile), which UniFFI's pipeline uses when it generates bindings, not when Kontor runs."
+
 [[exemptions.rustls]]
 version = "0.23.48"
 criteria = "safe-to-deploy"
@@ -665,6 +721,11 @@ version = "1.0.154"
 criteria = "no-ambient-authority"
 notes = "Not reviewed. A JSON serialization file format. Used by tests or tools, through hax-lib-macros-types, kontor-crypto. Published by dtolnay."
 
+[[exemptions.serde_spanned]]
+version = "1.1.3"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Spans for serde values in toml. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
+
 [[exemptions.sha2]]
 version = "0.11.3"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
@@ -675,6 +736,11 @@ version = "3.0.0"
 criteria = "safe-to-deploy"
 notes = "Not reviewed. Traits for cryptographic signature algorithms (e.g. ECDSA, Ed25519). Linked into the engine, through ed25519. Published by github:RustCrypto/traits."
 
+[[exemptions.siphasher]]
+version = "1.0.4"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. SipHash, for UniFFI's checksums of its interface. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
+
 [[exemptions.slab]]
 version = "0.4.12"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
@@ -684,6 +750,11 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 version = "0.9.9"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
 notes = "Not reviewed. Spin locks and once-cells for no_std. Linked into the engine through wasmi, which guards its engine's shared state with them. ambient-scan.sh finds threads only in its tests and examples, and statics in its documentation. Published by the mvdnes/zesterer maintainers."
+
+[[exemptions.static_assertions]]
+version = "1.1.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Compile-time assertions. Linked into kontor-ffi, through UniFFI."
 
 [[exemptions.subtle]]
 version = "2.6.1"
@@ -700,6 +771,11 @@ version = "3.0.10"
 criteria = "no-ambient-authority"
 notes = "Not reviewed. Parser for Rust source code. Used at build time, through bindgen, libcrux-macros, prettyplease and 2 more. Published by dtolnay."
 
+[[exemptions.tempfile]]
+version = "3.27.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Temporary files. Linked into kontor-ffi, through UniFFI (uniffi_pipeline), which uses it when it generates bindings, not when Kontor runs."
+
 [[exemptions.tls_codec]]
 version = "0.5.0"
 criteria = "safe-to-deploy"
@@ -710,6 +786,26 @@ version = "0.5.0"
 criteria = "safe-to-deploy"
 notes = "Not reviewed. Derive macros for the tls_codec trait. Used at build time, through tls_codec. Published by franziskuskiefer."
 
+[[exemptions.toml]]
+version = "1.2.3+spec-1.1.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. A TOML parser, for uniffi.toml. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
+
+[[exemptions.toml_datetime]]
+version = "1.1.3+spec-1.1.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Dates and times of TOML. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
+
+[[exemptions.toml_parser]]
+version = "1.1.7+spec-1.1.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. TOML's lexer and parser. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
+
+[[exemptions.toml_writer]]
+version = "1.2.0+spec-1.1.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Writes TOML. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
+
 [[exemptions.typenum]]
 version = "1.20.1"
 criteria = "safe-to-deploy"
@@ -719,6 +815,36 @@ notes = "Not reviewed. Typenum is a Rust library for type-level numbers evaluate
 version = "0.2.3"
 criteria = "safe-to-run"
 notes = "Not reviewed. How wide characters are on a terminal, for error messages. Used by tests only, through wat."
+
+[[exemptions.uniffi]]
+version = "0.33.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. The interface that Python, Swift and Kotlin bind to (D-61), in kontor-ffi. MPL-2.0 (deny.toml). Published by Mozilla."
+
+[[exemptions.uniffi_core]]
+version = "0.33.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. UniFFI's runtime: how values cross the interface. Linked into kontor-ffi. Published by Mozilla."
+
+[[exemptions.uniffi_internal_macros]]
+version = "0.33.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. UniFFI's internal proc macros. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding. Published by Mozilla."
+
+[[exemptions.uniffi_macros]]
+version = "0.33.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. UniFFI's proc macros, which generate kontor-ffi's scaffolding. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding. Published by Mozilla."
+
+[[exemptions.uniffi_meta]]
+version = "0.33.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. UniFFI's description of an interface. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding. Published by Mozilla."
+
+[[exemptions.uniffi_pipeline]]
+version = "0.33.0"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. UniFFI's pipeline for generating bindings. Linked into kontor-ffi, through UniFFI, though only its generators use it. Published by Mozilla."
 
 [[exemptions.universal-hash]]
 version = "0.6.1"
@@ -839,6 +965,11 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 version = "0.52.6"
 criteria = "safe-to-deploy"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+
+[[exemptions.winnow]]
+version = "1.0.5"
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Parser combinators, for toml. Build-time only: a dependency of UniFFI's proc macros, which generate kontor-ffi's scaffolding."
 
 [[exemptions.zeroize]]
 version = "1.9.2"

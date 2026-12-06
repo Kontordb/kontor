@@ -1,8 +1,8 @@
 # Nightly checks (spec doc 13 §3): long simulation runs, long fuzzing, TLA+
 # model checking, and validation of simulator traces against the TLA+
 # commit model (spec doc 06 §4, D-37).
-# Miri runs on crates listed in UNSAFE.md; the only entry today is the
-# dylint library, tooling that is never shipped, so there is no Miri job.
+# Miri runs the tests of the shipped modules listed in UNSAFE.md: today
+# the C ABI (the dylint library is tooling that is never shipped).
 name: Nightly
 
 on:
@@ -33,6 +33,21 @@ jobs:
           KONTOR_SIM_SEEDS: "3000"
           KONTOR_SIM_FROM: ${{ github.run_number }}000000
         run: cargo test --release --locked -p kontor-kv --test sim -- --nocapture
+
+  miri:
+    name: Miri on the C ABI
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install nightly with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri
+      - uses: Swatinem/rust-cache@v2
+      # Opening a domain that is not there reads the file system.
+      - name: Run the C ABI's tests under Miri
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: cargo +nightly miri test --locked -p kontor-ffi --lib c::
 
   fuzz:
     name: long fuzzing run

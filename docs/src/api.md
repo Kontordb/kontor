@@ -37,6 +37,8 @@ Each crate's own documentation says which parts of the
 | `kontor-mls` | Group key management for a domain's members: MLS (RFC 9420) through OpenMLS, with Kontor's own cryptography. |
 | `kontor-exec` | A deterministic single-threaded executor. |
 | `kontor-host-std` | The capabilities on an operating system: files, entropy, clocks, TLS links, and HTTP. |
+| `kontor` | The library for applications: a device's domain, opened from its directory, and SQL on it. It is also the `kontor` program. |
+| `kontor-ffi` | The C ABI and the UniFFI interface, for other languages. |
 | `kontor-server` | The programs: `kontor` and `kontor-server`. |
 | `kontor-kv` | The single-process engine: an encrypted, verified key-value store over untrusted block storage, and the tests of the whole system under simulation. |
 | `kontor-sim` | The deterministic simulator: seeded capabilities that inject faults. |
@@ -44,11 +46,26 @@ Each crate's own documentation says which parts of the
 
 ## Where to start
 
-To embed Kontor in a Rust program, start with
-`kontor_client::database::Database`. It runs SQL statements, already parsed
-by `kontor_sql::parse`, against a `kontor_client::Client` for each domain.
-The `kontor` program in `crates/kontor-server/src/bin/kontor.rs` shows the
-whole path, from keys to answers, in about 800 lines.
+To use Kontor from a Rust program, start with the `kontor` crate. Set the
+device up with the `kontor` program (`key`, then `init`, or `apply` and an
+admin's `add`), then open its directory:
+
+```rust,ignore
+use kontor::{Kontor, Value};
+
+let mut k = Kontor::open("/home/me/.kontor")?;
+k.run("BEGIN", &[])?;
+k.run("INSERT INTO billing.orders VALUES ($1, $2)", &[Value::Int(7), Value::Text("tea".into())])?;
+k.run("COMMIT", &[])?;
+let answer = k.run("SELECT id, item FROM billing.orders WHERE id = $1", &[Value::Int(7)])?;
+k.close()?;
+```
+
+`kontor::Shared` is the same domain on a thread of its own, for programs
+whose threads all use it. Below the facade, `kontor_client::database::Database`
+runs statements against a `kontor_client::Client` for each domain; the
+`kontor` program (`crates/kontor/src/cli.rs`) shows that whole path, from
+keys to answers.
 
 ## The query representation
 
@@ -111,5 +128,18 @@ the statement for that member, and returns the answer for
 
 ## Other languages
 
-Libraries for Python, TypeScript and JavaScript, Swift, Kotlin and Go come
-together in M2, once the wire protocol and the IR are frozen.
+`kontor-ffi` offers the same domain to other languages (D-20, D-61). Values
+cross as cells: null, boolean, 64-bit integer, float, text and bytes.
+Values of other SQL types come out as their text, and go in as text that
+the statement casts, as in `CAST($1 AS DATE)`.
+
+- **Python, Swift and Kotlin** use the UniFFI interface: `Domain.open(dir)`,
+  `domain.run(sql, params)` giving an `Answer` of columns, rows of `Cell`s
+  and the count of changed rows, and `domain.online()`.
+- **Go** uses the C ABI, declared in `crates/kontor-ffi/include/kontor.h`
+  and linked from `libkontor_ffi` (static or shared). It follows SQLite's
+  shape: `kontor_open`, `kontor_params_*` to bind values, `kontor_run`, and
+  `kontor_answer_*` to read the answer cell by cell.
+
+The packages for each language, and TypeScript and JavaScript through
+WebAssembly, follow in M2 (W13).

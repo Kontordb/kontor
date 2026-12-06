@@ -37,6 +37,17 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
+# UniFFI, the interface for Python, Swift and Kotlin (D-61, spec doc 17
+# P-64): MPL-2.0, a file-level copyleft. Kontor uses it unmodified, in
+# kontor-ffi only; its source stays on crates.io. No other crate may.
+exceptions = [
+    { crate = "uniffi", allow = ["MPL-2.0"] },
+    { crate = "uniffi_core", allow = ["MPL-2.0"] },
+    { crate = "uniffi_internal_macros", allow = ["MPL-2.0"] },
+    { crate = "uniffi_macros", allow = ["MPL-2.0"] },
+    { crate = "uniffi_meta", allow = ["MPL-2.0"] },
+    { crate = "uniffi_pipeline", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "deny"

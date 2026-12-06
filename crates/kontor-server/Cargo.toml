@@ -10,6 +10,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+kontor = { path = "../kontor" }
 kontor-caps = { path = "../kontor-caps" }
 kontor-client = { path = "../kontor-client" }
 kontor-crypto = { path = "../kontor-crypto" }
@@ -24,6 +25,19 @@ kontor-types = { path = "../kontor-types" }
 kontor-wire = { path = "../kontor-wire" }
 kontor-witness = { path = "../kontor-witness" }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+kontor-ffi = { path = "../kontor-ffi" }
+
+[[bin]]
+name = "kontor"
+path = "src/bin/kontor.rs"
+# The `kontor` crate documents it.
+doc = false
+
+[[bin]]
+name = "kontor-server"
+path = "src/main.rs"
 
 [lints]
 workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "kontor"
+description = "Kontor for applications: open a device's domain and run SQL on it, from Rust, C, or the languages UniFFI serves; and the kontor program."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kontor-caps = { path = "../kontor-caps" }
+kontor-client = { path = "../kontor-client" }
+kontor-crypto = { path = "../kontor-crypto" }
+kontor-exec = { path = "../kontor-exec" }
+kontor-host-std = { path = "../kontor-host-std" }
+kontor-ir = { path = "../kontor-ir" }
+kontor-log = { path = "../kontor-log" }
+kontor-mls = { path = "../kontor-mls" }
+kontor-sql = { path = "../kontor-sql" }
+kontor-types = { path = "../kontor-types" }
+kontor-wire = { path = "../kontor-wire" }
+kontor-witness = { path = "../kontor-witness" }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true
