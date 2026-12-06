@@ -134,8 +134,10 @@ fn commitments<S: CipherSuite>(
         .collect()
 }
 
-/// Seals the entries of a signed transaction under `N_e` for `epoch`, lays
-/// out its pages, and has `submitter` sign the manifest. Used for fresh
+/// Seals the entries of a signed transaction under `entry_key`, which is
+/// `N_e,w` for `epoch` and `window` (subject records use the subject keys
+/// derived from it), lays out its pages, and has `submitter` sign the
+/// manifest. Used for fresh
 /// writes and for re-encrypting a queued or relayed transaction under the
 /// current epoch, keeping the author's statement (doc 14 §8).
 #[expect(
@@ -146,7 +148,7 @@ pub fn assemble<S: CipherSuite, E: Entropy>(
     envelope: SignedStatement<S>,
     records: &[Committed<'_, S>],
     location: Location,
-    epoch: Epoch,
+    (epoch, window): (Epoch, u64),
     entry_key: &EntryKey<S>,
     submitter: (AuthorId, &sig::SigningKey<S>),
     limits: &Limits,
@@ -178,6 +180,7 @@ pub fn assemble<S: CipherSuite, E: Entropy>(
     {
         let addr = RecordAddr {
             epoch,
+            window,
             author: s.author,
             seq: s.seq,
             page_index: *page_index,
@@ -217,6 +220,7 @@ pub fn assemble<S: CipherSuite, E: Entropy>(
         author: s.author,
         seq: s.seq,
         epoch,
+        window,
         pages: pages.iter().map(|(_, h)| *h).collect(),
     };
     let manifest =
@@ -242,7 +246,7 @@ pub fn repack<S: CipherSuite, E: Entropy>(
     envelope: SignedStatement<S>,
     entries: &[Ciphertext],
     location: Location,
-    epoch: Epoch,
+    (epoch, window): (Epoch, u64),
     submitter: (AuthorId, &sig::SigningKey<S>),
     carried: Option<AuthorProof<S>>,
     limits: &Limits,
@@ -269,6 +273,7 @@ pub fn repack<S: CipherSuite, E: Entropy>(
         author: s.author,
         seq: s.seq,
         epoch,
+        window,
         pages: pages.iter().map(|(_, h)| *h).collect(),
     };
     let proof = if envelope.is_self_submitted() {

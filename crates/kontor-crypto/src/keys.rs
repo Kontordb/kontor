@@ -198,6 +198,14 @@ impl<S: CipherSuite> EntryKey<S> {
         out
     }
 
+    /// `N_e,w = KDF(N_e, "kontor/v1/window" || w)`: the entry key of
+    /// delegation window `w` (doc 14 §12). A delegate for some windows gets
+    /// only theirs, and cannot derive the others or `N_e`.
+    pub fn window(&self, w: u64) -> Self {
+        let keys = [self.secret.expose()];
+        Self::from_secret(derive::<S>(&keys, Label::Window, &[&w.to_be_bytes()]))
+    }
+
     /// `N_e,s = KDF(N_e || subject_secret, "kontor/v1/entry-subject")`:
     /// the entry key for a subject-sealed row.
     pub fn for_subject(&self, subject: &SubjectSecret<S>) -> Self {

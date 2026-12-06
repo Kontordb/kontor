@@ -362,6 +362,7 @@ pub fn read_transaction<S: CipherSuite>(
                 partition: m.location.partition,
                 origin: Origin::Log(crate::tree::RecordAddr {
                     epoch: m.epoch,
+                    window: m.window,
                     author: m.author,
                     seq: m.seq,
                     page_index,

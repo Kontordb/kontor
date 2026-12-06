@@ -83,4 +83,21 @@ impl<'a, S: CipherSuite> Keys<'a, S> {
         let n = self.entry(p, e)?;
         Some(n.get().for_subject(self.subject(p, s)?))
     }
+
+    /// `N_e,w`: the entry key of a record submitted in epoch `e` and
+    /// delegation window `w` (doc 14 §12).
+    pub fn window(&self, p: PartitionId, e: Epoch, w: u64) -> Option<EntryKey<S>> {
+        Some(self.entry(p, e)?.get().window(w))
+    }
+
+    /// The key of a subject's records in that window.
+    pub fn subject_window(
+        &self,
+        p: PartitionId,
+        e: Epoch,
+        w: u64,
+        s: SubjectRef,
+    ) -> Option<EntryKey<S>> {
+        Some(self.window(p, e, w)?.for_subject(self.subject(p, s)?))
+    }
 }

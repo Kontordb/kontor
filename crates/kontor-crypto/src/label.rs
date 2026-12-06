@@ -68,11 +68,13 @@ pub enum Label {
     Schema,
     /// Hash of a signed statement, as the audit log records it (D-86).
     Ir,
+    /// A delegation window's entry key (D-126).
+    Window,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -105,6 +107,7 @@ impl Label {
         Self::Pass,
         Self::Schema,
         Self::Ir,
+        Self::Window,
     ];
 
     /// The label's registered string.
@@ -142,6 +145,7 @@ impl Label {
             Self::Pass => "kontor/v1/pass",
             Self::Schema => "kontor/v1/schema",
             Self::Ir => "kontor/v1/ir",
+            Self::Window => "kontor/v1/window",
         }
     }
 }

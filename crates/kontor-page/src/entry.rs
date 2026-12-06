@@ -241,13 +241,15 @@ impl Limits {
     }
 }
 
-/// Associated data of a record entry: `partition || epoch || author ||
-/// seq || page_index || record_index` (doc 14 §3), after a kind byte.
+/// Associated data of a record entry: `partition || epoch || window ||
+/// author || seq || page_index || record_index` (doc 14 §3, §12), after a
+/// kind byte.
 pub fn record_ad(partition: PartitionId, addr: &RecordAddr) -> Vec<u8> {
-    let mut w = Writer::with_capacity(55);
+    let mut w = Writer::with_capacity(63);
     w.u8(1)
         .put(&partition.to_bytes())
         .put(&addr.epoch.to_be_bytes())
+        .put(&addr.window.to_be_bytes())
         .put(&addr.author.to_bytes())
         .put(&addr.seq.to_be_bytes())
         .u32(addr.page_index.to_u32())

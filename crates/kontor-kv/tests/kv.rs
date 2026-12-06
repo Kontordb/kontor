@@ -36,6 +36,7 @@ struct World {
     disks: Vec<SimDisk>,
     home: Vec<SimDisk>,
     wall: SimWallClock,
+    time: kontor_sim::SimClock,
     entropy: Vec<SimEntropy>,
     custody: Custody<S>,
     alice: Signer<S>,
@@ -62,6 +63,7 @@ impl World {
             disks,
             home,
             wall,
+            time: sim.clock(),
             entropy,
             custody: Custody::new(),
             alice,
@@ -81,6 +83,13 @@ impl World {
     fn clocks(&self) -> Vec<SimWallClock> {
         use kontor_caps::Share as _;
         vec![self.wall.share()]
+    }
+
+    async fn sleep(&self, hours: u64) {
+        use kontor_caps::{MonoDuration, MonotonicClock as _};
+        let d = MonoDuration::from_millis(hours.saturating_mul(3_600_000)).unwrap();
+        let until = self.time.now().checked_add(d).unwrap();
+        self.time.sleep_until(until).await;
     }
 
     fn take_entropy(&mut self) -> SimEntropy {
@@ -358,6 +367,37 @@ fn retired_partitions_take_no_writes() {
         assert_eq!(kv.get(p, b"late", None).await, Err(KvError::KeyCustody));
         // Nor can its epoch move on.
         assert!(kv.rotate_epoch(&w.alice, p).await.is_err());
+    });
+}
+
+/// Entries belong to the hour they are ordered in (D-126): a transaction
+/// built for one hour is refused in the next, and the client builds it again
+/// for the hour the node is in.
+#[test]
+fn entries_belong_to_their_hour() {
+    run(44, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"first", b"1");
+        kv.commit(t, &w.dave).await.unwrap();
+        w.sleep(1).await;
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"second", b"2");
+        let prepared = kv.prepare(&w.dave, &t).await.unwrap();
+        let built = kv.assemble(&prepared, &w.dave).unwrap();
+        w.sleep(1).await;
+        assert_eq!(kv.order(built).await.unwrap_err(), KvError::RetiredEpoch);
+        kv.submit(&prepared, &w.dave).await.unwrap();
+        assert_eq!(kv.get(p, b"first", None).await.unwrap(), bytes(b"1"));
+        assert_eq!(kv.get(p, b"second", None).await.unwrap(), bytes(b"2"));
+        rebuild(&mut kv, &w, p).await;
+        let mut kv = w.reopen(kv).await.unwrap();
+        assert_eq!(kv.get(p, b"first", None).await.unwrap(), bytes(b"1"));
+        assert_eq!(kv.get(p, b"second", None).await.unwrap(), bytes(b"2"));
     });
 }
 

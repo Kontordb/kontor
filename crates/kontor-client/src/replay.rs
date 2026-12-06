@@ -55,13 +55,13 @@ pub fn open_entries<S: CipherSuite>(
         };
         let ct = entry.ciphertext().clone();
         let n = keys
-            .entry(partition, addr.epoch)
+            .window(partition, addr.epoch, addr.window)
             .ok_or(KvError::KeyCustody)?;
-        let opened = entry.open(n.get())?;
+        let opened = entry.open(&n)?;
         let subject = opened.subject();
         let opened = match subject {
             Some(s) if opened.needs_subject_key() => {
-                match keys.subject_entry(partition, addr.epoch, s) {
+                match keys.subject_window(partition, addr.epoch, addr.window, s) {
                     Some(k) => opened.open_subject(&k)?,
                     None => {
                         out.push(TxRecord {

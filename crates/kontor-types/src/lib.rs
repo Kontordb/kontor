@@ -161,6 +161,17 @@ counter! {
     LogTime
 }
 
+/// Milliseconds in a delegation window: an hour (D-44, D-126).
+pub const WINDOW_MS: u64 = 3_600_000;
+
+impl LogTime {
+    /// The delegation window this time is in: hours since the Unix epoch.
+    /// Each window's entries have their own key (spec doc 14 §12).
+    pub const fn window(self) -> u64 {
+        self.to_u64() / WINDOW_MS
+    }
+}
+
 counter! {
     /// A position in a domain's control log (D-150, D-173).
     ControlPos

@@ -53,6 +53,10 @@ const STATEMENTS: usize = 65_536;
 /// changes it.
 const OPENED_PAGES: usize = 4096;
 
+/// How often a commit is assembled again when the node's epoch or
+/// delegation window moved on under it.
+const RETRIES: u32 = 3;
+
 /// A principal's signing key, held on its device.
 pub struct Signer<S: CipherSuite> {
     id: AuthorId,
@@ -235,6 +239,8 @@ pub(crate) struct Local<S: CipherSuite, B, E> {
     untidy: bool,
     /// The device's own clock, which bounds the node's time.
     clock: Option<Rc<dyn WallClock>>,
+    /// The node's time when last asked, and the device's then.
+    node_time: Option<(LogTime, Option<u64>)>,
     /// This client's own copy of what the logs say. It reads this, never
     /// the node's, and applies each entry itself.
     pub(crate) log: LogState<S>,
@@ -328,6 +334,7 @@ impl<S: CipherSuite, B, E> Local<S, B, E> {
             group: None,
             untidy: false,
             clock: None,
+            node_time: None,
             log: LogState::new(),
             next_frame: 0,
             history: History::new(),
@@ -1059,11 +1066,50 @@ where
         prepared: &Prepared<S>,
         submitter: &Signer<S>,
     ) -> Result<Ack<S::Digest>, KvError> {
-        let order = {
+        let mut tries = RETRIES;
+        loop {
             let built = self.assemble(prepared, submitter)?;
-            Box::pin(self.order(built))
+            match Box::pin(self.order(built)).await {
+                // The epoch rotated or the hour turned since the client last
+                // looked: it learns both, and tries again. Near the turn of
+                // an hour the node's clock may pass it between two tries.
+                Err(KvError::RetiredEpoch) if tries > 0 => {
+                    tries = tries.saturating_sub(1);
+                    Box::pin(self.catch_up()).await?;
+                    self.learn_time().await?;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Learns the node's time, to tell the delegation window it orders in.
+    async fn learn_time(&mut self) -> Result<(), KvError> {
+        let node = self.node.time().await?;
+        let device = self.local.clock.as_ref().and_then(|c| c.now().ok());
+        self.local.node_time = Some((node, device.map(|d| d.to_millis())));
+        Ok(())
+    }
+
+    /// The delegation window the node is likely ordering in: its time as
+    /// last learned, moved on by the device's clock; without either, the
+    /// time of the partition's newest commit.
+    fn window_now(&self, p: PartitionId) -> u64 {
+        let device = self.local.clock.as_ref().and_then(|c| c.now().ok());
+        let device = device.map(|d| d.to_millis());
+        let t = match (self.local.node_time, device) {
+            (Some((node, Some(then))), Some(now)) => {
+                node.to_u64().saturating_add(now.saturating_sub(then))
+            }
+            (Some((node, _)), _) => node.to_u64(),
+            (None, Some(now)) => now,
+            (None, None) => self
+                .part(&p)
+                .ok()
+                .and_then(|part| part.commit(part.head()))
+                .map_or(0, |c| c.link.log_time.to_u64()),
         };
-        order.await
+        LogTime::from_u64(t).window()
     }
 
     /// Encrypts a prepared transaction under the current epoch without
@@ -1079,14 +1125,16 @@ where
         let location = part.location;
         let limits = part.limits;
         let epoch = self.epoch(p)?;
+        let window = self.window_now(p);
         let k = Keys::new(&self.local.keys);
-        let n = k.entry(p, epoch).ok_or(KvError::KeyCustody)?;
+        let n = k.window(p, epoch, window).ok_or(KvError::KeyCustody)?;
         let mut subject_keys = Vec::with_capacity(prepared.records.len());
         for (_, s, _) in &prepared.records {
             subject_keys.push(match s {
                 Some(s) => Some((
                     *s,
-                    k.subject_entry(p, epoch, *s).ok_or(KvError::KeyCustody)?,
+                    k.subject_window(p, epoch, window, *s)
+                        .ok_or(KvError::KeyCustody)?,
                 )),
                 None => None,
             });
@@ -1107,8 +1155,8 @@ where
             prepared.envelope.clone(),
             &committed,
             location,
-            epoch,
-            n.get(),
+            (epoch, window),
+            &n,
             (submitter.id(), submitter.key()),
             &limits,
             &mut self.local.entropy,
@@ -1663,12 +1711,12 @@ where
                     None => self.view(p, pos).await?.statement.records(),
                 };
                 let k = Keys::new(&self.local.keys);
-                let n = k.entry(p, addr.epoch).ok_or(KvError::KeyCustody)?;
-                let opened = entry.open(n.get())?;
+                let n = k.window(p, addr.epoch, addr.window);
+                let opened = entry.open(&n.ok_or(KvError::KeyCustody)?)?;
                 let subject = opened.subject();
                 let opened = match subject {
                     Some(s) if opened.needs_subject_key() => {
-                        match k.subject_entry(p, addr.epoch, s) {
+                        match k.subject_window(p, addr.epoch, addr.window, s) {
                             Some(sk) => opened.open_subject(&sk)?,
                             None => return self.shredded(p, s).map(|()| (key, None)),
                         }

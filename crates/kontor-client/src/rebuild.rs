@@ -321,8 +321,9 @@ where
             for e in entries {
                 match e.origin().clone() {
                     Origin::LeafRecord { key, addr, .. } => {
-                        let n = k.entry(p, addr.epoch).ok_or(KvError::KeyCustody)?;
-                        out.insert(key, e.open(n.get())?.subject());
+                        let n = k.window(p, addr.epoch, addr.window);
+                        let n = n.ok_or(KvError::KeyCustody)?;
+                        out.insert(key, e.open(&n)?.subject());
                     }
                     Origin::LeafMerged { key, subject, .. } => {
                         out.insert(key, subject);

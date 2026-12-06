@@ -52,6 +52,8 @@ impl<D: DigestBytes> ChildRef<D> {
 pub struct RecordAddr {
     /// The epoch the transaction was submitted in.
     pub epoch: Epoch,
+    /// The delegation window it was submitted in (doc 14 §12).
+    pub window: u64,
     /// The transaction's author.
     pub author: AuthorId,
     /// The author's sequence number.
@@ -148,6 +150,7 @@ impl LeafEntry {
             } => {
                 w.u8(RECORD)
                     .put(&addr.epoch.to_be_bytes())
+                    .put(&addr.window.to_be_bytes())
                     .put(&addr.author.to_bytes())
                     .put(&addr.seq.to_be_bytes())
                     .u32(addr.page_index.to_u32())
@@ -185,6 +188,7 @@ impl LeafEntry {
             RECORD => {
                 let addr = RecordAddr {
                     epoch: Epoch::from_be_bytes(r.array()?),
+                    window: u64::from_be_bytes(r.array()?),
                     author: AuthorId::from_bytes(r.array()?),
                     seq: Seq::from_be_bytes(r.array()?),
                     page_index: PageIndex::from_u32(r.u32()?),

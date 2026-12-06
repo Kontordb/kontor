@@ -206,6 +206,7 @@ fn entry(row: &Row) -> LeafEntry {
         value: LeafValue::Record {
             addr: RecordAddr {
                 epoch: Epoch::ZERO,
+                window: 0,
                 author: AuthorId::from_bytes([1; 16]),
                 seq: Seq::from_u64(1),
                 page_index: PageIndex::from_u32(0),

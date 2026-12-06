@@ -59,7 +59,7 @@ fn corpus<S: CipherSuite>(limits: &Limits) -> Vec<(Target, Vec<u8>)> {
         env,
         &committed,
         LOC,
-        Epoch::ZERO,
+        (Epoch::ZERO, 0),
         &n,
         (meta.author, &author),
         limits,

@@ -115,7 +115,7 @@ fn round_trip<S: CipherSuite>(page_size: PageSize, records: usize, value_len: us
         envelope,
         &committed,
         LOC,
-        epoch,
+        (epoch, 0),
         &n,
         (BOB, &f.bob),
         &f.limits,
@@ -229,7 +229,7 @@ fn self_submitted_transactions() {
     assert!(saved > 3000, "saved {saved}");
     // Only the author can submit it.
     let built = |env: SignedStatement<S>, who: (AuthorId, &sig::SigningKey<S>), e: &mut _| {
-        assemble(env, &committed, LOC, epoch, &n, who, &f.limits, e)
+        assemble(env, &committed, LOC, (epoch, 0), &n, who, &f.limits, e)
     };
     assert!(built(own.clone(), (BOB, &f.bob), &mut f.e).is_err());
     let tx = built(own.clone(), (ALICE, &f.alice), &mut f.e).unwrap();
@@ -278,7 +278,7 @@ fn self_submitted_transactions() {
             own.clone(),
             &cts,
             LOC,
-            Epoch::from_u64(2),
+            (Epoch::from_u64(2), 0),
             (BOB, &f.bob),
             carried,
             &f.limits,
@@ -335,7 +335,7 @@ fn oversized_records_are_rejected() {
             env,
             &committed,
             LOC,
-            Epoch::ZERO,
+            (Epoch::ZERO, 0),
             &n,
             (ALICE, &f.alice),
             &f.limits,
@@ -376,7 +376,7 @@ fn tree<S: CipherSuite>() {
         env,
         &committed,
         LOC,
-        epoch,
+        (epoch, 0),
         &n,
         (ALICE, &f.alice),
         &f.limits,

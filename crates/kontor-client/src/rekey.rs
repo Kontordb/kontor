@@ -138,7 +138,7 @@ where
                     checked,
                     c.link,
                     *c.manifest.hash(),
-                    c.manifest.manifest().epoch,
+                    (c.manifest.manifest().epoch, c.manifest.manifest().window),
                     c.manifest.signed().carry()?,
                 )
             };
@@ -148,21 +148,24 @@ where
                 let Origin::Log(addr) = *entry.origin() else {
                     return Err(KvError::Corrupt);
                 };
-                let old = k.entry(p, addr.epoch).ok_or(KvError::KeyCustody)?;
+                // Each window keeps its own key, so delegates keep their
+                // scope (D-184).
+                let old = k.window(p, addr.epoch, addr.window);
+                let old = old.ok_or(KvError::KeyCustody)?;
                 let new = fresh
                     .iter()
                     .find(|(x, _, _)| *x == addr.epoch)
-                    .map(|(_, n, _)| n)
+                    .map(|(_, n, _)| n.window(addr.window))
                     .ok_or(KvError::KeyCustody)?;
                 let pair = match &rec.content {
                     RecordContent::Known {
                         subject: Some(s), ..
                     } => k
                         .subject(p, *s)
-                        .map(|sec| (old.get().for_subject(sec), new.for_subject(sec))),
+                        .map(|sec| (old.for_subject(sec), new.for_subject(sec))),
                     _ => None,
                 };
-                cts.push(entry.reseal(old.get(), new, pair.as_ref().map(|(a, b)| (a, b)))?);
+                cts.push(entry.reseal(&old, &new, pair.as_ref().map(|(a, b)| (a, b)))?);
             }
             let envelope = checked.statement.signed().clone();
             let built = repack(

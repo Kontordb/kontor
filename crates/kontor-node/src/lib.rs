@@ -450,11 +450,12 @@ where
             )?
         };
         let position = self.state.part(&p)?.head().next()?;
+        let now = self.log_time();
         self.state
-            .admit(p, &manifest, &checked.statement, position, true)?;
+            .admit(p, &manifest, &checked.statement, (position, now), true)?;
         let link = LogLink {
             position,
-            log_time: self.log_time(),
+            log_time: now,
             control: self.state.control.next(),
             manifest: *manifest.hash(),
             prev: self.state.part(&p)?.chain_at(self.state.part(&p)?.head()),

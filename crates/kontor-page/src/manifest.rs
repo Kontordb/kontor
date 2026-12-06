@@ -50,6 +50,10 @@ pub struct LogManifest<D> {
     pub seq: Seq,
     /// The submission epoch.
     pub epoch: Epoch,
+    /// The delegation window it was submitted in: the hour of the log time
+    /// the node orders it at (doc 14 §12). Its entries are sealed under
+    /// that window's key.
+    pub window: u64,
     /// Page hashes in page-index order.
     pub pages: Vec<D>,
 }
@@ -59,7 +63,8 @@ impl<D: DigestBytes> LogManifest<D> {
         write_location(w, &self.location);
         w.put(&self.author.to_bytes())
             .put(&self.seq.to_be_bytes())
-            .put(&self.epoch.to_be_bytes());
+            .put(&self.epoch.to_be_bytes())
+            .put(&self.window.to_be_bytes());
         w.len32(self.pages.len())?;
         for p in &self.pages {
             w.put(p.as_ref());
@@ -72,6 +77,7 @@ impl<D: DigestBytes> LogManifest<D> {
         let author = AuthorId::from_bytes(r.array()?);
         let seq = Seq::from_be_bytes(r.array()?);
         let epoch = Epoch::from_be_bytes(r.array()?);
+        let window = u64::from_be_bytes(r.array()?);
         let n = r.len32()?;
         let mut pages = bounded(r, n, D::LEN)?;
         for _ in 0..n {
@@ -85,6 +91,7 @@ impl<D: DigestBytes> LogManifest<D> {
             author,
             seq,
             epoch,
+            window,
             pages,
         })
     }

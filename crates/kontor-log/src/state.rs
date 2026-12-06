@@ -15,7 +15,7 @@ use kontor_page::log::{TxKind, VerifiedStatement};
 use kontor_page::manifest::{
     AcceptedRoot, LogLink, RebuildManifest, RebuildSignature, Verdict, VerifiedLogManifest,
 };
-use kontor_types::{AuthorId, ControlPos, Epoch, PartitionId, Seq, Version};
+use kontor_types::{AuthorId, ControlPos, Epoch, LogTime, PartitionId, Seq, Version};
 
 use crate::KvError;
 use crate::codec::{Reader, Writer};
@@ -228,14 +228,15 @@ impl<S: CipherSuite> LogState<S> {
         self.parts.get_mut(p).ok_or(KvError::Missing)
     }
 
-    /// The ordering checks. `fresh` is false during recovery, when the
-    /// epoch may since have rotated.
+    /// The ordering checks, for a transaction ordered at `log_time`.
+    /// `fresh` is false during recovery, when the epoch may since have
+    /// rotated.
     pub fn admit(
         &self,
         p: PartitionId,
         manifest: &VerifiedLogManifest<S>,
         statement: &VerifiedStatement<S>,
-        position: Version,
+        (position, log_time): (Version, LogTime),
         fresh: bool,
     ) -> Result<(), KvError> {
         let part = self.part(&p)?;
@@ -247,6 +248,11 @@ impl<S: CipherSuite> LogState<S> {
         }
         // A retired partition's epochs are all over (D-81).
         if fresh && (m.epoch != config.epoch || config.retired) {
+            return Err(KvError::RetiredEpoch);
+        }
+        // Entries belong to the window they are ordered in, so that a
+        // delegate for other windows cannot read them (doc 14 §12).
+        if m.window != log_time.window() {
             return Err(KvError::RetiredEpoch);
         }
         self.control.writer(&manifest.signed().submitter())?;
