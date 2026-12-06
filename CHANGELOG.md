@@ -56,6 +56,11 @@ Decision IDs (`D-n`) refer to the specification,
   shreds them. `kontor tend` packs the rows of closed chunks into compressed
   column pages (deltas of deltas, XOR floats, dictionaries, bitmaps), which
   reads and writes see through.
+- Anchoring in tiled transparency logs (W11, D-16, D-54): `kontor-server
+  --anchor` runs a C2SP tlog-tiles log with witness cosigning; `kontor
+  tend --anchor` publishes the domain's head there and checks inclusion and
+  consistency proofs read from the tiles; `Client::anchor` and
+  `Client::check_anchor` do the same for applications.
 - HNSW indexes of vectors (W6): `CREATE INDEX ... USING hnsw (v
   vector_l2_ops)` with pgvector's operator classes and `m` and
   `ef_construction`, a graph stored in the table's partition. A query of

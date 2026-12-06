@@ -32,7 +32,9 @@ use kontor_log::store::{
     F_TOMBSTONE, F_VOID, Frame, Store,
 };
 use kontor_log::verify::{AcceptFrame, Rewrites, verify_commit};
+use kontor_witness::anchor::{self, AnchorError, Anchored, Anchors, Signers};
 use kontor_witness::note::{Checkpoint as Head, NoteKey, Verifier};
+use kontor_witness::tiles::{Reader as TileReader, Tiles};
 use kontor_witness::tree::{Tree as History, leaf};
 use kontor_witness::{Cosigner, request};
 
@@ -1224,6 +1226,48 @@ where
         Ok(self.head_of_log(key).sign(key))
     }
 
+    /// Publishes the head of this domain's log as this client has seen it in
+    /// a tiled transparency log (D-16, D-54), and checks that the log's
+    /// checkpoint holds it and extends `seen`, the newest checkpoint of that
+    /// log that this domain kept, if any. Returns the checkpoint, to keep.
+    pub async fn anchor(
+        &mut self,
+        log: &mut TileReader<impl Anchors>,
+        signers: &Signers<'_>,
+        key: &NoteKey,
+        seen: Option<&Head>,
+    ) -> Result<Anchored, KvError> {
+        Box::pin(self.catch_up()).await?;
+        let entry = self.head_of_log(key).sign(key);
+        let a = anchor::anchor(log, signers, entry.as_bytes(), seen).await;
+        a.map_err(anchor_error)
+    }
+
+    /// Checks the head anchored as entry `index` of a tiled log against this
+    /// client's log, as [`compare`](Self::compare) does: it fails with
+    /// [`KvError::Fork`] if that head is of another history, and the anchor
+    /// itself fails if the log's checkpoint does not hold it or extend
+    /// `seen`.
+    pub async fn check_anchor(
+        &mut self,
+        log: &mut TileReader<impl Tiles>,
+        signers: &Signers<'_>,
+        index: u64,
+        key: &NoteKey,
+        seen: Option<&Head>,
+    ) -> Result<Anchored, KvError> {
+        let bytes = log.tiles().fetch("checkpoint").await.map_err(KvError::Io)?;
+        let signed = String::from_utf8(bytes).map_err(|_| KvError::Unauthorized)?;
+        let now = signers.open(&signed).ok_or(KvError::Unauthorized)?;
+        let entry = log.entry(now.size, index).await.map_err(KvError::Io)?;
+        let entry = entry.ok_or(KvError::Rollback)?;
+        let a = anchor::check(log, signers, index, &entry, seen).await;
+        let a = a.map_err(anchor_error)?;
+        let heard = str::from_utf8(&entry).map_err(|_| KvError::Unauthorized)?;
+        Box::pin(self.compare(heard, key)).await?;
+        Ok(a)
+    }
+
     /// Checks what another client has seen against this one's log, as
     /// [`attest`](Self::attest) does with a witness.
     pub async fn compare(&mut self, heard: &str, key: &NoteKey) -> Result<(), KvError> {
@@ -1892,5 +1936,15 @@ pub(crate) fn apply_tx<S: CipherSuite>(
             }
             _ => {}
         }
+    }
+}
+
+fn anchor_error(e: AnchorError) -> KvError {
+    match e {
+        AnchorError::Io(e) => KvError::Io(e),
+        AnchorError::Unsigned => KvError::Unauthorized,
+        // The log acknowledged an entry that its checkpoint lacks.
+        AnchorError::Missing => KvError::Rollback,
+        AnchorError::Fork => KvError::Fork,
     }
 }

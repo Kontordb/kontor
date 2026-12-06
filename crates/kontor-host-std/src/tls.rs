@@ -423,6 +423,8 @@ pub struct Request {
     pub peer: Option<PeerIdentity>,
     /// What it says: over HTTP, the body.
     pub message: Vec<u8>,
+    /// Over HTTP, `GET` or `POST`, and the path without its first `/`.
+    pub http: Option<(&'static str, String)>,
     pub(crate) answer: SyncSender<Vec<u8>>,
 }
 
@@ -512,7 +514,21 @@ impl TlsServer {
     /// Also takes requests over HTTP, as `POST` to `path`, on `address`.
     /// Returns where it listens for them.
     pub fn serve_http(&self, address: impl ToSocketAddrs, path: &str) -> io::Result<SocketAddr> {
-        crate::http::listen(address, path, self.to_node.clone())
+        let route = crate::http::Route {
+            post: path.into(),
+            get: false,
+        };
+        crate::http::listen(address, route, self.to_node.clone())
+    }
+
+    /// Also takes requests over HTTP on `address`, as a tiled log does:
+    /// `GET` of any path, and `POST` to `post`. Returns where it listens.
+    pub fn serve_log(&self, address: impl ToSocketAddrs, post: &str) -> io::Result<SocketAddr> {
+        let route = crate::http::Route {
+            post: post.into(),
+            get: true,
+        };
+        crate::http::listen(address, route, self.to_node.clone())
     }
 
     /// Waits for the next request. `None` means it no longer listens.
@@ -595,6 +611,7 @@ fn attend(tcp: Tcp, config: Arc<ServerConfig>, to_node: &SyncSender<Request>) ->
         let request = Request {
             peer: Some(peer),
             message,
+            http: None,
             answer,
         };
         to_node.send(request).map_err(io::Error::other)?;

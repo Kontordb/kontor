@@ -25,7 +25,7 @@ pub fn leaf(parts: &[&[u8]]) -> Hash {
     h.finalize().into()
 }
 
-fn node(left: &Hash, right: &Hash) -> Hash {
+pub(crate) fn node(left: &Hash, right: &Hash) -> Hash {
     sha256(&[&[1], left, right])
 }
 
@@ -99,6 +99,15 @@ impl Tree {
         Some(node(&self.subtree(from, mid)?, &self.subtree(mid, to)?))
     }
 
+    /// The hashes of `width` complete subtrees of height `height` from the
+    /// `index`th, one after the other: what a tile holds.
+    pub fn hashes(&self, height: u32, index: u64, width: u64) -> Option<Vec<u8>> {
+        let row = self.rows.get(usize::try_from(height).ok()?)?;
+        let from = usize::try_from(index).ok()?;
+        let to = from.checked_add(usize::try_from(width).ok()?)?;
+        Some(row.get(from..to)?.concat())
+    }
+
     /// Proves that this tree extends the one with its first `old` leaves.
     /// `None` if it has fewer.
     pub fn proof(&self, old: u64) -> Option<Vec<Hash>> {
@@ -133,7 +142,7 @@ impl Tree {
 }
 
 /// The largest power of two below `n`.
-fn split(n: u64) -> Option<u64> {
+pub(crate) fn split(n: u64) -> Option<u64> {
     n.checked_sub(1)?.checked_ilog2().map(|b| 1u64 << b)
 }
 

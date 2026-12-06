@@ -21,7 +21,11 @@ use super::*;
 /// A witness endpoint whose requests come out of the receiver.
 fn endpoint() -> (SocketAddr, Receiver<Request>) {
     let (to, from) = sync_channel(0);
-    let address = listen("127.0.0.1:0", "/add-checkpoint", to).unwrap();
+    let route = Route {
+        post: "/add-checkpoint".into(),
+        get: false,
+    };
+    let address = listen("127.0.0.1:0", route, to).unwrap();
     (address, from)
 }
 
@@ -152,14 +156,12 @@ fn the_client_reads_every_kind_of_body() {
 #[test]
 fn urls_are_read() {
     let w = HttpWitness::new("https://w.example:8443/prefix/").unwrap();
+    let w = w.server;
     assert!(w.tls.is_some());
     assert_eq!((w.host.as_str(), w.port), ("w.example", 8443));
-    assert_eq!(w.path, "/prefix/add-checkpoint");
-    let w = HttpWitness::new("http://[::1]").unwrap();
-    assert_eq!(
-        (w.host.as_str(), w.port, w.path.as_str()),
-        ("::1", 80, "/add-checkpoint")
-    );
+    assert_eq!(w.path, "/prefix");
+    let w = HttpWitness::new("http://[::1]").unwrap().server;
+    assert_eq!((w.host.as_str(), w.port, w.path.as_str()), ("::1", 80, ""));
     for bad in [
         "ftp://x",
         "http://",
@@ -210,4 +212,44 @@ fn https_servers_are_checked() {
     // Mozilla's roots did not sign it.
     let url = alloc::format!("https://localhost:{}/", https(ok));
     assert!(HttpWitness::new(&url).unwrap().post(b"x").is_err());
+}
+
+/// A log's endpoint: `GET` of plain paths and `POST /add`, and a client
+/// that reads and adds.
+#[test]
+fn logs_are_served_and_read() {
+    let (to, from) = sync_channel(0);
+    let route = Route {
+        post: "/add".into(),
+        get: true,
+    };
+    let address = listen("127.0.0.1:0", route, to).unwrap();
+    std::thread::spawn(move || {
+        for r in from {
+            match r.http.clone() {
+                Some(("GET", path)) if path == "tile/0/000.p/1" => r.answer_http(200, &[7; 32]),
+                Some(("POST", path)) if path == "add" => {
+                    let n = r.message.len();
+                    r.answer_http(200, format!("{n}\n").as_bytes());
+                }
+                _ => r.answer_http(404, b""),
+            }
+        }
+    });
+    let log = HttpLog::new(&format!("http://{address}/")).unwrap();
+    assert_eq!(log.get("tile/0/000.p/1").unwrap(), [7; 32]);
+    assert_eq!(
+        log.get("checkpoint").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(log.add(b"12345").unwrap(), 5);
+    // Paths that are not plain, and other methods, go no further.
+    for request in [
+        "GET /../x HTTP/1.1\r\n\r\n",
+        "GET /a%2f HTTP/1.1\r\n\r\n",
+        "PUT /add HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        let answer = raw(address, request.as_bytes());
+        assert!(answer.starts_with("HTTP/1.1 40"), "{request}: {answer}");
+    }
 }

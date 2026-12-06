@@ -515,3 +515,100 @@ fn rows_are_imported() {
     );
     drop((server, notary));
 }
+
+/// A tiled log of anchored heads, whose checkpoints `cosigner` cosigns.
+fn anchor_log(dir: &Path, cosigner: Option<&str>) -> Server {
+    let data = dir.join("anchors");
+    let mut more = vec!["--anchor", "anchors.test", "--http", "127.0.0.1:0"];
+    more.extend(["--data", data.to_str().unwrap()]);
+    more.extend(cosigner.iter().flat_map(|c| ["--cosigner", c]));
+    start(&dir.join("anchors.key"), "127.0.0.1:0", &[], &more)
+}
+
+#[test]
+fn heads_are_anchored_in_a_tiled_log() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor-anchor");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let device = dir.join("device");
+    let (id, log) = new_device(&device);
+    let server = node(&dir, "127.0.0.1:0", &[id]);
+    // The witness has to know the log's key, and the log the witness's URL.
+    let first = anchor_log(&dir, None);
+    let anchors = format!("anchors.test={}", hex(first.identity));
+    drop(first);
+    let notary = witness_over_http(&dir, &[&log, &anchors]);
+    let (witness_at, witness_vkey) = notary.http.clone().unwrap();
+    let witness_url = format!("http://{witness_at}/");
+    let published = anchor_log(&dir, Some(&witness_url));
+    let (log_at, log_vkey) = published.http.clone().unwrap();
+    let w = format!("{witness_vkey}@{witness_url}");
+    let a = format!("{log_vkey}@http://{log_at}/");
+    let init = [
+        "init",
+        "--node",
+        &at(&server),
+        "--witness",
+        &w,
+        "--anchor",
+        &a,
+        "--anchor-witness",
+        &witness_vkey,
+    ];
+    kontor(&device, &init, "").unwrap();
+    kontor(&device, &["sql"], "CREATE KEYSPACE app;").unwrap();
+    let said = kontor(&device, &["tend"], "").unwrap();
+    assert!(
+        said.contains("anchored as entry 0 of anchors.test"),
+        "{said}"
+    );
+    kontor(
+        &device,
+        &["sql"],
+        "CREATE TABLE app.t (id INT PRIMARY KEY);",
+    )
+    .unwrap();
+    let said = kontor(&device, &["tend"], "").unwrap();
+    assert!(
+        said.contains("anchored as entry 1 of anchors.test"),
+        "{said}"
+    );
+
+    // The log restarts from what it synced.
+    drop(published);
+    let published = anchor_log(&dir, Some(&witness_url));
+    let (log_at, _) = published.http.clone().unwrap();
+    let a = format!("{log_vkey}@http://{log_at}/");
+    let said = kontor(&device, &["tend", "--anchor", &a], "").unwrap();
+    assert!(
+        said.contains("anchored as entry 2 of anchors.test"),
+        "{said}"
+    );
+
+    // A log that lost its history shows one that does not extend what was
+    // kept, and its witness will not cosign it either.
+    drop(published);
+    std::fs::remove_dir_all(dir.join("anchors")).unwrap();
+    let published = anchor_log(&dir, None);
+    let (log_at, _) = published.http.clone().unwrap();
+    let a = format!("{log_vkey}@http://{log_at}/");
+    let said = kontor(&device, &["tend", "--anchor", &a], "").unwrap_err();
+    assert!(said.contains("Unauthorized"), "{said}");
+    // Without a witness to need, the device still sees the fork.
+    let settings = std::fs::read_to_string(device.join("settings")).unwrap();
+    let kept: String = settings
+        .lines()
+        .filter(|l| !l.starts_with("anchor-witness "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(device.join("settings"), kept).unwrap();
+    let anchored = std::fs::read_to_string(device.join("anchored")).unwrap();
+    let unwitnessed = anchored
+        .lines()
+        .take(5)
+        .map(|l| format!("{l}\n"))
+        .collect::<String>();
+    std::fs::write(device.join("anchored"), unwitnessed).unwrap();
+    let said = kontor(&device, &["tend", "--anchor", &a], "").unwrap_err();
+    assert!(said.contains("forked"), "{said}");
+}

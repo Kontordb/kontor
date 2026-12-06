@@ -28,6 +28,12 @@
 //! has to be asked for. Any witness that speaks the C2SP protocol over HTTP or
 //! HTTPS will do, if it knows the log (D-249): give its verifier key, as it
 //! publishes it, and its URL.
+//!
+//! With `--anchor`, `tend` also publishes the head of the domain's log in a
+//! C2SP tiled transparency log (D-16, D-54), given by its verifier key and
+//! URL, and checks that the log's checkpoint holds it and extends the one
+//! kept from the time before. With `--anchor-witness`, that witness must
+//! have cosigned the checkpoint.
 
 #![cfg(unix)]
 
@@ -49,7 +55,8 @@ use kontor_crypto::sig::VerifyingKey;
 use kontor_crypto::{HolderKey, V1Aes, kem};
 use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{
-    FileBlockStore, FileSecrets, HttpWitness, OsEntropy, SystemWallClock, TlsDialer, TransportKey,
+    FileBlockStore, FileSecrets, HttpLog, HttpWitness, OsEntropy, SystemWallClock, TlsDialer,
+    TransportKey,
 };
 use kontor_ir::{Column, Statement, Table, Type, Value};
 use kontor_log::KvError;
@@ -62,7 +69,9 @@ use kontor_server::import::{self, Csv};
 use kontor_server::{hex, key_bytes};
 use kontor_types::{DomainId, PageSize};
 use kontor_wire::{Dialed, Kept, Remote, RemoteWitness};
+use kontor_witness::anchor::{Anchors, Signers};
 use kontor_witness::note::{NoteKey, Verifier};
+use kontor_witness::tiles::{Reader as TileReader, Tiles};
 use kontor_witness::{Cosigner, Response};
 use zeroize::Zeroizing;
 
@@ -110,6 +119,21 @@ impl Cosigner for Asked {
     }
 }
 
+/// A tiled log that others run, over HTTP or HTTPS.
+struct Published(HttpLog);
+
+impl Tiles for Published {
+    async fn fetch(&mut self, path: &str) -> Result<Vec<u8>, IoError> {
+        self.0.get(path).map_err(|_| IoError::Device)
+    }
+}
+
+impl Anchors for Published {
+    async fn add(&mut self, entry: &[u8]) -> Result<u64, IoError> {
+        self.0.add(entry).map_err(|_| IoError::Device)
+    }
+}
+
 /// A machine to reach.
 #[derive(Clone, Copy)]
 struct Peer {
@@ -151,7 +175,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, Failur
             Some("no-witness") => {
                 set.insert("no-witness".into(), String::new());
             }
-            Some(name @ ("dir" | "log" | "node" | "witness")) => {
+            Some(name @ ("dir" | "log" | "node" | "witness" | "anchor" | "anchor-witness")) => {
                 let v = args.next().ok_or(format!("{a} needs a value"))?;
                 set.insert(name.into(), v);
             }
@@ -182,6 +206,9 @@ struct Device {
     second: Signer<S>,
     node: Option<Peer>,
     witness: Option<(Verifier, Reach)>,
+    /// The tiled log that heads are anchored in, its URL, and the witness
+    /// that must cosign its checkpoints, if one must.
+    anchor: Option<(Verifier, String, Option<Verifier>)>,
 }
 
 #[expect(
@@ -248,6 +275,14 @@ impl Device {
             Ok((known.ok_or("--witness")?, Reach::Link(peer)))
         });
         let witness = witness.transpose()?;
+        let anchor = set.get("anchor").map(|a| {
+            let (vkey, url) = a.split_once('@').ok_or("--anchor")?;
+            let log = Verifier::parse(vkey).ok_or("--anchor: not a verifier key")?;
+            let cosigner = set.get("anchor-witness").map(|w| Verifier::parse(w));
+            let cosigner = cosigner.map(|w| w.ok_or("--anchor-witness: not a verifier key"));
+            Ok::<_, &str>((log, url.to_owned(), cosigner.transpose()?))
+        });
+        let anchor = anchor.transpose()?;
         if node.is_some() && witness.is_none() && !set.contains_key("no-witness") {
             return Err("--witness or --no-witness is required".into());
         }
@@ -259,6 +294,7 @@ impl Device {
             second: signer(b)?,
             node: node.transpose()?,
             witness,
+            anchor,
         })
     }
 
@@ -453,7 +489,49 @@ impl Device {
             Box::pin(c.complete_shreds(&self.me, p)).await?;
         }
         Box::pin(c.renew_recovery(&self.me)).await?;
-        self.attest(&mut c).await
+        self.attest(&mut c).await?;
+        self.anchor(&mut c).await
+    }
+
+    /// Publishes the head in the tiled log, if there is one, and keeps the
+    /// log's checkpoint to check the next one against.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::print_stdout,
+        reason = "the composition root keeps its own settings (D-66), and says where the head is"
+    )]
+    async fn anchor(&self, c: &mut Me) -> Result<(), Failure> {
+        let Some((log, url, cosigner)) = &self.anchor else {
+            return Ok(());
+        };
+        let witnesses: Vec<Verifier> = cosigner.iter().cloned().collect();
+        let signers = Signers {
+            log,
+            witnesses: &witnesses,
+            quorum: witnesses.len(),
+        };
+        let kept = self.dir.join("anchored");
+        let seen = match std::fs::read_to_string(&kept) {
+            Ok(text) => Some(
+                signers
+                    .open(&text)
+                    .ok_or("the kept anchor checkpoint is damaged")?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut reader = TileReader::new(Published(HttpLog::new(url)?));
+        let a = Box::pin(c.anchor(&mut reader, &signers, &self.log, seen.as_ref())).await;
+        let a = a.map_err(|e| match e {
+            KvError::Fork => {
+                "the anchor log forked: it does not extend what it showed before".into()
+            }
+            KvError::Rollback => "the anchor log lacks the head it took".into(),
+            e => Failure::from(e),
+        })?;
+        std::fs::write(&kept, &a.signed)?;
+        println!("anchored as entry {} of {}", a.index, a.checkpoint.origin);
+        Ok(())
     }
 
     /// Moves the tables that are being resealed (D-81).

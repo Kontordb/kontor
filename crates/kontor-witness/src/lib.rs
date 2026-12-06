@@ -21,10 +21,12 @@
 
 extern crate alloc;
 
+pub mod anchor;
 mod base64;
 pub mod note;
 #[cfg(test)]
 mod tests;
+pub mod tiles;
 pub mod tree;
 mod witness;
 

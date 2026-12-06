@@ -11,6 +11,7 @@
 //! - [`OsEntropy`]: the operating system's random source.
 //! - [`TlsDialer`] and [`TlsServer`]: links to other machines.
 //! - [`HttpWitness`]: a witness that others run, over HTTP or HTTPS.
+//! - [`HttpLog`]: a tiled transparency log that others run, likewise.
 //! - [`SystemWallClock`] and [`SystemMonotonicClock`]: the system clocks.
 
 #![cfg(unix)]
@@ -27,6 +28,6 @@ mod tls;
 pub use clock::{SystemMonotonicClock, SystemWallClock};
 pub use entropy::OsEntropy;
 pub use file_store::FileBlockStore;
-pub use http::HttpWitness;
+pub use http::{HttpLog, HttpWitness};
 pub use secrets::FileSecrets;
 pub use tls::{Request, TlsDialer, TlsLink, TlsServer, TransportKey, usable};

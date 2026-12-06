@@ -1795,3 +1795,130 @@ fn vector_index_survives_deletes() {
         }
     });
 }
+
+/// A tiled log in memory, which a witness cosigns after each entry.
+struct AnchorLog {
+    log: kontor_witness::anchor::TiledLog,
+    witness: kontor_witness::Witness<OneHead>,
+    seen: u64,
+}
+
+#[derive(Default)]
+struct OneHead(Option<(u64, kontor_witness::tree::Hash)>);
+
+impl kontor_witness::Heads for OneHead {
+    async fn get(
+        &self,
+        _: &str,
+    ) -> Result<Option<(u64, kontor_witness::tree::Hash)>, kontor_caps::IoError> {
+        Ok(self.0)
+    }
+
+    async fn put(
+        &mut self,
+        _: &str,
+        size: u64,
+        root: kontor_witness::tree::Hash,
+    ) -> Result<(), kontor_caps::IoError> {
+        self.0 = Some((size, root));
+        Ok(())
+    }
+}
+
+impl kontor_witness::tiles::Tiles for AnchorLog {
+    async fn fetch(&mut self, path: &str) -> Result<Vec<u8>, kontor_caps::IoError> {
+        self.log.serve(path).ok_or(kontor_caps::IoError::OutOfRange)
+    }
+}
+
+impl kontor_witness::anchor::Anchors for AnchorLog {
+    async fn add(&mut self, entry: &[u8]) -> Result<u64, kontor_caps::IoError> {
+        let index = self.log.add(entry).ok_or(kontor_caps::IoError::Full)?;
+        let request = self.log.request(self.seen).unwrap();
+        let answer = self.witness.add_checkpoint(&request, 1_800_000_000).await;
+        assert_eq!(answer.status, 200);
+        self.seen = self.log.checkpoint().size;
+        self.log.cosign(self.seen, &answer.body);
+        Ok(index)
+    }
+}
+
+/// A domain anchors its head in a tiled log; another member checks it
+/// against its own log, and a head of another history is caught.
+#[test]
+fn heads_are_anchored() {
+    use kontor_witness::anchor::Signers;
+    use kontor_witness::note::{Checkpoint, NoteKey};
+    use kontor_witness::tiles::Reader;
+    run(38, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t VALUES (1)").await.unwrap();
+        let heads = NoteKey::log("kontor.test/domain", &[3; 32]).unwrap();
+        let log_key = NoteKey::log("anchors.test/log", &[4; 32]).unwrap();
+        let witness_key = NoteKey::witness("witness.test/w", &[5; 32]).unwrap();
+        let (lv, wv) = (log_key.verifier().clone(), witness_key.verifier().clone());
+        let log = AnchorLog {
+            log: kontor_witness::anchor::TiledLog::new(log_key),
+            witness: kontor_witness::Witness::new(
+                witness_key,
+                vec![lv.clone()],
+                OneHead::default(),
+            ),
+            seen: 0,
+        };
+        let mut log = Reader::new(log);
+        let witnesses = [wv];
+        let signers = Signers {
+            log: &lv,
+            witnesses: &witnesses,
+            quorum: 1,
+        };
+        let c = db.db.client(HOME).unwrap();
+        let first = Box::pin(c.anchor(&mut log, &signers, &heads, None))
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t VALUES (2)").await.unwrap();
+        let c = db.db.client(HOME).unwrap();
+        let second = Box::pin(c.anchor(&mut log, &signers, &heads, Some(&first.checkpoint)))
+            .await
+            .unwrap();
+        assert_eq!(second.index, 1);
+        // The first head, checked against the log as it is now.
+        let c = db.db.client(HOME).unwrap();
+        let again =
+            Box::pin(c.check_anchor(&mut log, &signers, 0, &heads, Some(&second.checkpoint)))
+                .await
+                .unwrap();
+        assert_eq!(again.checkpoint.size, 2);
+        // An insider signs a head of another history.
+        let forged = Checkpoint {
+            origin: "kontor.test/domain".into(),
+            size: 1,
+            root: [9; 32],
+        };
+        let index = log.tiles().log.add(forged.sign(&heads).as_bytes()).unwrap();
+        let request = log.tiles().log.request(2).unwrap();
+        let answer = log
+            .tiles()
+            .witness
+            .add_checkpoint(&request, 1_800_000_000)
+            .await;
+        log.tiles().log.cosign(3, &answer.body);
+        let c = db.db.client(HOME).unwrap();
+        let r = Box::pin(c.check_anchor(&mut log, &signers, index, &heads, None)).await;
+        assert_eq!(r.unwrap_err(), KvError::Fork);
+        // A checkpoint no witness cosigned is not enough.
+        let strict = Signers {
+            log: &lv,
+            witnesses: &[],
+            quorum: 1,
+        };
+        let c = db.db.client(HOME).unwrap();
+        let r = Box::pin(c.check_anchor(&mut log, &strict, 0, &heads, None)).await;
+        assert_eq!(r.unwrap_err(), KvError::Unauthorized);
+    });
+}

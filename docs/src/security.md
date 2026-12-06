@@ -170,8 +170,17 @@ turned off (D-15). Entries are encrypted to the domain.
 Limits (doc 15 §9.10): a node can leave out receipts, though it cannot
 change them later. A crash can lose up to a minute of receipts. Re-reading
 data a client already holds leaves no trace. If only one member asks for
-passes in a batch, the node can tell whose they are. Anchoring the log in
-an external transparency log is planned for M2, off by default (D-16).
+passes in a batch, the node can tell whose they are.
+
+**Anchoring (D-16, D-54).** Off by default. With `kontor tend --anchor`, the
+domain publishes its log's signed head as an entry of a C2SP tiled
+transparency log, which `kontor-server --anchor` runs and witnesses cosign.
+The device reads the tiles itself and checks that the log's checkpoint holds
+the head (an RFC 9162 inclusion proof) and extends the checkpoint it kept
+from the time before (a consistency proof): a log that dropped or rewrote
+entries is caught, and `Client::check_anchor` lets any member check an
+anchored head against its own log, so a node that showed one device another
+history would have to keep that head out of a public log that others watch.
 
 ## Post-quantum readiness
 

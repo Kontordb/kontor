@@ -23,7 +23,7 @@ node, the witness and the log are kept there, so later commands need only
 | `import` | Loads rows into a table: CSV with a header on standard input, or a table of an SQLite file. See [migrating](migration.md#load-the-rows). |
 | `forget` | Makes a data subject's rows unreadable in every table that is sealed by that kind of subject. `tend` completes it. |
 | `reseal` | Moves the rows of tables that `SEAL` reseals to their new partitions, then retires the old partitions. |
-| `tend` | Housekeeping: completes erasures, drops history past its retention, finishes reseals, and rebuilds the trees. Run it daily. |
+| `tend` | Housekeeping: completes erasures, drops history past its retention, finishes reseals, packs closed time-series chunks, rebuilds the trees, and anchors the head if `--anchor` was given. Run it daily. |
 | `apply` | Writes an application to join a domain, to give to an admin. |
 | `add` | Adds an application as `admin` or `member`. Make sure who sent it: a member can read everything. |
 | `members` | Lists the members and their roles. |
@@ -39,6 +39,8 @@ node, the witness and the log are kept there, so later commands need only
 | `--witness <name>=<identity>@<address>` | `init`, `recover`, `apply` | A Kontor witness, over a Kontor link. |
 | `--witness <verifier key>@<URL>` | `init`, `recover`, `apply` | Any witness that speaks the C2SP protocol over HTTP or HTTPS and knows the log. |
 | `--no-witness` | `init`, `recover`, `apply` | No witness. Rollbacks that the device has not seen itself go unnoticed. |
+| `--anchor <verifier key>@<URL>` | `init`, `tend` | A C2SP tiled transparency log to publish the log's head in, each time `tend` runs. Off unless given (D-16). The log's checkpoint is kept in the directory as `anchored`; the next one must extend it. |
+| `--anchor-witness <verifier key>` | `init`, `tend` | A witness that must have cosigned the anchor log's checkpoint. |
 | `--sqlite <file>` | `import` | Read from this SQLite file, with the `sqlite3` program. |
 | `--from <table>` | `import` | The SQLite table; by default, the Kontor table's name. |
 
@@ -50,7 +52,7 @@ Errors go to standard error, and the exit status is 1.
 
 ## `kontor-server`
 
-A storage node, or a witness.
+A storage node, a witness, or a tiled log of anchored heads.
 
 ```text
 {{#include ../../crates/kontor-server/src/usage/kontor-server.txt}}
@@ -71,6 +73,8 @@ clients need to reach it.
 | `--witness <name>` | Run as a witness with this name, instead of a node. Run it where the nodes it watches have no power over it. |
 | `--log <origin>=<key>` | A log the witness accepts checkpoints for, as `kontor key` printed it. Repeat for each. |
 | `--http <address>` | A witness also takes C2SP `POST /add-checkpoint` requests over plain HTTP here, and prints that address and its verifier key after the others. Put TLS in front of it if the logs it serves should not be seen. |
+| `--anchor <origin>` | Run as a C2SP tiled transparency log with this origin, in which domains anchor their heads, instead of a node. It serves `checkpoint` and `tile/...` over HTTP at `--http` and takes entries as `POST /add`, synced to its `--data` directory before it answers. It prints its verifier key after the addresses. |
+| `--cosigner <URL>` | A witness the log asks to cosign each new checkpoint. The witness must know the log, as `--log <origin>=<identity>`. Repeat for each. |
 
 The node holds no keys to the data. After a storage error it exits, and
 recovers when started again.

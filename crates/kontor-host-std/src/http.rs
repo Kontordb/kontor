@@ -30,6 +30,17 @@ const MAX_HEAD: usize = 16 << 10;
 /// The longest body. A witness request is a checkpoint and up to 63 hashes.
 const MAX_BODY: usize = 64 << 10;
 
+/// The longest answer a client reads: a tiled log's bundle of entries.
+const MAX_ANSWER: usize = 1 << 20;
+
+/// What a listener takes.
+pub(crate) struct Route {
+    /// The path it takes `POST` at.
+    pub(crate) post: String,
+    /// Whether it takes `GET` of any other path.
+    pub(crate) get: bool,
+}
+
 /// How long one exchange may take, from connecting to the last byte.
 const EXCHANGE: Duration = Duration::from_secs(10);
 
@@ -41,13 +52,13 @@ const EXCHANGE: Duration = Duration::from_secs(10);
 )]
 pub(crate) fn listen(
     address: impl ToSocketAddrs,
-    path: &str,
+    route: Route,
     to: SyncSender<Request>,
 ) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(address)?;
     let address = listener.local_addr()?;
     let links = Arc::new(Mutex::new(Links::default()));
-    let path: Arc<str> = path.into();
+    let path = Arc::new(route);
     std::thread::Builder::new().spawn(move || {
         for tcp in listener.incoming() {
             let Ok(tcp) = tcp else {
@@ -69,14 +80,17 @@ pub(crate) fn listen(
 }
 
 /// Serves one request.
-fn exchange(tcp: Tcp, path: &str, to: &SyncSender<Request>) -> io::Result<()> {
+fn exchange(tcp: Tcp, route: &Route, to: &SyncSender<Request>) -> io::Result<()> {
     let mut tcp = Timed::within(tcp, EXCHANGE)?;
-    let (status, body) = match read_request(&mut tcp, path)? {
-        Ok(message) => {
+    let mut binary = false;
+    let (status, body) = match read_request(&mut tcp, route)? {
+        Ok((method, path, message)) => {
+            binary = path.starts_with("tile/");
             let (answer, answered) = sync_channel(1);
             let request = Request {
                 peer: None,
                 message,
+                http: Some((method, path)),
                 answer,
             };
             to.send(request).map_err(io::Error::other)?;
@@ -90,6 +104,8 @@ fn exchange(tcp: Tcp, path: &str, to: &SyncSender<Request>) -> io::Result<()> {
     };
     let kind = if status == 409 {
         "text/x.tlog.size"
+    } else if binary {
+        "application/octet-stream"
     } else {
         "text/plain; charset=utf-8"
     };
@@ -162,8 +178,11 @@ fn header<'a>(lines: &'a [String], name: &str) -> Option<&'a str> {
     })
 }
 
-/// The body of a request to `path`, or the status that refuses it.
-fn read_request<T: Read + Write>(r: &mut T, path: &str) -> io::Result<Result<Vec<u8>, u16>> {
+/// A request's method, path without its first `/`, and body.
+type Taken = (&'static str, String, Vec<u8>);
+
+/// A request that `route` takes, or the status that refuses it.
+fn read_request<T: Read + Write>(r: &mut T, route: &Route) -> io::Result<Result<Taken, u16>> {
     let Some(head) = read_head(r, Vec::new())? else {
         return Ok(Err(400));
     };
@@ -177,7 +196,17 @@ fn read_request<T: Read + Write>(r: &mut T, path: &str) -> io::Result<Result<Vec
     if !version.starts_with("HTTP/1.") {
         return Ok(Err(400));
     }
-    if target != path {
+    let Some(path) = target.strip_prefix('/') else {
+        return Ok(Err(404));
+    };
+    if method == "GET" && route.get && target != route.post {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
+        if !path.chars().all(plain) || path.contains("..") {
+            return Ok(Err(404));
+        }
+        return Ok(Ok(("GET", path.into(), Vec::new())));
+    }
+    if target != route.post {
         return Ok(Err(404));
     }
     if method != "POST" {
@@ -204,15 +233,12 @@ fn read_request<T: Read + Write>(r: &mut T, path: &str) -> io::Result<Result<Vec
     if body.len() != length {
         return Ok(Err(400));
     }
-    Ok(Ok(body))
+    Ok(Ok(("POST", path.into(), body)))
 }
 
 /// A witness that someone else runs, reached over HTTP or HTTPS.
 pub struct HttpWitness {
-    tls: Option<Arc<ClientConfig>>,
-    host: String,
-    port: u16,
-    path: String,
+    server: Server,
 }
 
 impl HttpWitness {
@@ -220,14 +246,82 @@ impl HttpWitness {
     /// not the usual one, and a path, to which `/add-checkpoint` is added.
     /// HTTPS servers are checked against Mozilla's roots.
     pub fn new(url: &str) -> io::Result<Self> {
-        let roots = RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        Self::with_roots(url, roots)
+        Ok(Self {
+            server: Server::new(url, mozilla())?,
+        })
     }
 
     /// As [`new`](Self::new), with other roots.
     pub fn with_roots(url: &str, roots: RootCertStore) -> io::Result<Self> {
+        Ok(Self {
+            server: Server::new(url, roots)?,
+        })
+    }
+
+    /// Posts `body`, and returns the status and body of the answer.
+    pub fn post(&self, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+        self.server.send("POST", "add-checkpoint", body)
+    }
+}
+
+/// A tiled transparency log that someone else runs, reached over HTTP or
+/// HTTPS: it serves its checkpoint and tiles, and takes entries at `add`.
+pub struct HttpLog {
+    server: Server,
+}
+
+impl HttpLog {
+    /// The log at `url`, as for [`HttpWitness::new`]; paths are added to it.
+    pub fn new(url: &str) -> io::Result<Self> {
+        Ok(Self {
+            server: Server::new(url, mozilla())?,
+        })
+    }
+
+    /// As [`new`](Self::new), with other roots.
+    pub fn with_roots(url: &str, roots: RootCertStore) -> io::Result<Self> {
+        Ok(Self {
+            server: Server::new(url, roots)?,
+        })
+    }
+
+    /// What it serves at `path`, which must answer 200.
+    pub fn get(&self, path: &str) -> io::Result<Vec<u8>> {
+        match self.server.send("GET", path, &[])? {
+            (200, body) => Ok(body),
+            (404, _) => Err(io::ErrorKind::NotFound.into()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    /// Adds an entry, and returns its index.
+    pub fn add(&self, entry: &[u8]) -> io::Result<u64> {
+        match self.server.send("POST", "add", entry)? {
+            (200, body) => str::from_utf8(&body)
+                .ok()
+                .and_then(|b| b.trim_end().parse().ok())
+                .ok_or_else(|| io::ErrorKind::InvalidData.into()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+fn mozilla() -> RootCertStore {
+    RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    }
+}
+
+/// A server reached over HTTP or HTTPS.
+struct Server {
+    tls: Option<Arc<ClientConfig>>,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl Server {
+    fn new(url: &str, roots: RootCertStore) -> io::Result<Self> {
         let bad = || io::Error::new(io::ErrorKind::InvalidInput, "not an http or https URL");
         let (tls, rest, port) = if let Some(rest) = url.strip_prefix("https://") {
             (true, rest, 443)
@@ -261,12 +355,13 @@ impl HttpWitness {
             tls,
             host: host.into(),
             port,
-            path: alloc::format!("{}/add-checkpoint", path.trim_end_matches('/')),
+            path: path.trim_end_matches('/').into(),
         })
     }
 
-    /// Posts `body`, and returns the status and body of the answer.
-    pub fn post(&self, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    /// Sends a request for `path` under the server's, and returns the status
+    /// and body of the answer.
+    fn send(&self, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
         let mut tried = io::Error::from(io::ErrorKind::NotFound);
         let mut reached = None;
         for address in (self.host.as_str(), self.port).to_socket_addrs()? {
@@ -285,7 +380,7 @@ impl HttpWitness {
             alloc::format!("{}:{}", self.host, self.port)
         };
         let head = alloc::format!(
-            "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\
+            "{method} {}/{path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\
              Content-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n",
             self.path,
             body.len()
@@ -333,14 +428,14 @@ fn exchange_as_client<T: Read + Write>(s: &mut T, request: &[u8]) -> io::Result<
         header(&head.lines, "transfer-encoding").is_some_and(|t| t.eq_ignore_ascii_case("chunked"));
     let length = header(&head.lines, "content-length");
     let mut body = head.rest;
-    let limit = u64::try_from(MAX_BODY).map_err(io::Error::other)?;
+    let limit = u64::try_from(MAX_ANSWER).map_err(io::Error::other)?;
     if chunked {
         let mut raw = body;
         loop {
             if let Some(decoded) = dechunk(&raw)? {
                 return Ok((status, decoded));
             }
-            if raw.len() > MAX_BODY {
+            if raw.len() > MAX_ANSWER {
                 return Err(invalid());
             }
             let mut chunk = [0; 4096];
@@ -353,7 +448,7 @@ fn exchange_as_client<T: Read + Write>(s: &mut T, request: &[u8]) -> io::Result<
     }
     if let Some(length) = length {
         let length: usize = length.parse().map_err(|_| invalid())?;
-        if length > MAX_BODY {
+        if length > MAX_ANSWER {
             return Err(invalid());
         }
         let more = u64::try_from(length.saturating_sub(body.len())).map_err(io::Error::other)?;
@@ -393,7 +488,7 @@ fn dechunk(mut raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let Some(data) = rest.get(..size) else {
             return Ok(None);
         };
-        if body.len().saturating_add(size) > MAX_BODY {
+        if body.len().saturating_add(size) > MAX_ANSWER {
             return Err(invalid());
         }
         body.extend(data);

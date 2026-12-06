@@ -21,6 +21,12 @@
 //! speaks plain HTTP; put TLS in front of it if the logs it serves are not
 //! to be seen.
 //!
+//! With `--anchor`, it is a tiled transparency log instead (D-16, D-54),
+//! named as `--anchor` says, in which domains publish their heads: it serves
+//! C2SP `checkpoint` and `tile/...` paths and takes entries as `POST /add`
+//! over HTTP at `--http`, and asks each `--cosigner` witness to cosign its
+//! checkpoints. It prints its C2SP verifier key after the addresses.
+//!
 //! The node holds no keys to the data. After a storage error it exits, and
 //! recovers when started again (crash-only, D-217).
 
@@ -28,6 +34,7 @@
 
 extern crate alloc;
 
+mod anchors;
 mod heads;
 
 use alloc::collections::BTreeSet;
@@ -64,6 +71,8 @@ struct Options {
     suite: String,
     page_size: PageSize,
     witness: Option<String>,
+    anchor: Option<String>,
+    cosigners: Vec<String>,
     http: Option<SocketAddr>,
     logs: Vec<Verifier>,
     passes: bool,
@@ -74,6 +83,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String
     let (mut listen, mut key, mut data) = (None, None, Vec::new());
     let mut clients = BTreeSet::new();
     let (mut witness, mut logs, mut http) = (None, Vec::new(), None);
+    let (mut anchor, mut cosigners) = (None, Vec::new());
     let (mut suite, mut page_size) = ("aes".to_owned(), PageSize::DEFAULT);
     let mut args = args.skip(1);
     let mut passes = false;
@@ -100,6 +110,8 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String
                 clients.insert(id);
             }
             "--witness" => witness = Some(value),
+            "--anchor" => anchor = Some(value),
+            "--cosigner" => cosigners.push(value),
             "--http" => http = Some(value.parse().map_err(|_| bad())?),
             "--log" => {
                 let log = value
@@ -118,8 +130,14 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String
     if data.is_empty() {
         return Err("--data is required".into());
     }
-    if http.is_some() && witness.is_none() {
-        return Err("only a witness serves HTTP".into());
+    if http.is_some() && witness.is_none() && anchor.is_none() {
+        return Err("only a witness or a log serves HTTP".into());
+    }
+    if anchor.is_some() && (witness.is_some() || http.is_none()) {
+        return Err("a log is not a witness, and serves HTTP".into());
+    }
+    if !cosigners.is_empty() && anchor.is_none() {
+        return Err("only a log has cosigners".into());
     }
     Ok(Some(Options {
         listen: listen.ok_or("--listen is required")?,
@@ -129,6 +147,8 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String
         suite,
         page_size,
         witness,
+        anchor,
+        cosigners,
         http,
         logs,
         passes,
@@ -169,12 +189,16 @@ fn secret(path: &Path) -> Result<[u8; 32], String> {
 )]
 fn listen(o: &Options, seed: &[u8; 32], http: Option<&str>) -> Result<TlsServer, String> {
     let key = TransportKey::from_seed(seed).map_err(|e| e.to_string())?;
-    let anyone = o.passes && o.witness.is_none();
+    let anyone = o.passes && o.witness.is_none() && o.anchor.is_none();
     let clients = (!anyone).then(|| o.clients.clone());
     let server = TlsServer::listen(o.listen, &key, clients).map_err(|e| e.to_string())?;
     let mut ready = format!("{} {}", hex(&key.identity().to_bytes()), server.address());
     if let (Some(at), Some(vkey)) = (o.http, http) {
-        let at = server.serve_http(at, "/add-checkpoint");
+        let at = if o.anchor.is_some() {
+            server.serve_log(at, "/add")
+        } else {
+            server.serve_http(at, "/add-checkpoint")
+        };
         let at = at.map_err(|e| format!("--http: {e}"))?;
         ready = format!("{ready} {at} {vkey}");
     }
@@ -240,6 +264,38 @@ async fn witness(o: Options, name: String) -> Result<(), String> {
     Err("no longer listening".into())
 }
 
+async fn anchor(o: Options, name: String) -> Result<(), String> {
+    let seed = secret(&o.key)?;
+    let key = NoteKey::log(&name, &seed).ok_or("--anchor: not a usable name")?;
+    let [dir] = o.data.as_slice() else {
+        return Err("a log has one --data directory".into());
+    };
+    let mut witnesses = Vec::new();
+    for url in &o.cosigners {
+        witnesses.push(kontor_host_std::HttpWitness::new(url).map_err(|e| format!("{url}: {e}"))?);
+    }
+    let vkey = key.verifier().to_vkey();
+    let mut log = anchors::Anchors::open(dir, key, witnesses).map_err(|e| e.to_string())?;
+    let server = listen(&o, &seed, Some(&vkey))?;
+    while let Some(request) = server.next() {
+        let (status, body) = match request.http.as_ref() {
+            Some(("GET", path)) => match log.serve(path) {
+                Some(b) => (200, b),
+                None => (404, Vec::new()),
+            },
+            Some(("POST", _)) => match log.add(&request.message) {
+                Ok(index) => (200, format!("{index}\n").into_bytes()),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => (400, Vec::new()),
+                // The entry may not be durable: stop, as a node does.
+                Err(e) => return Err(format!("storage failed: {e}")),
+            },
+            _ => (404, Vec::new()),
+        };
+        request.answer_http(status, &body);
+    }
+    Err("no longer listening".into())
+}
+
 #[expect(
     clippy::disallowed_methods,
     clippy::print_stderr,
@@ -256,6 +312,10 @@ fn main() -> ExitCode {
             };
             let mut exec = Executor::new(Fifo);
             let r = match (o.witness.clone(), o.suite.as_str()) {
+                _ if o.anchor.is_some() => {
+                    let name = o.anchor.clone().unwrap_or_default();
+                    exec.run(anchor(o, name))
+                }
                 (Some(name), _) => exec.run(witness(o, name)),
                 (None, "aes") => exec.run(node::<V1Aes>(o)),
                 (None, "chacha") => exec.run(node::<V1Chacha>(o)),

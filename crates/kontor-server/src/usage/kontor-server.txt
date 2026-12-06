@@ -4,3 +4,5 @@ kontor-server --listen <address> --key <file> --data <directory>...
 kontor-server --listen <address> --key <file> --data <directory>
               --client <identity>... --witness <name>
               --log <origin>=<key>... [--http <address>]
+kontor-server --listen <address> --key <file> --data <directory>
+              --anchor <origin> --http <address> [--cosigner <url>...]
