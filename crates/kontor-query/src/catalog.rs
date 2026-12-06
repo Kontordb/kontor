@@ -8,11 +8,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use kontor_ir::{
-    Action, Alter, Column, Expr, OnFail, Op, Policy, Query, RefAction, Schema, Seal, Statement,
-    Step, Table, Type, Value, View,
+    Action, Alter, Column, Expr, Graph, OnFail, Op, Policy, Query, RefAction, Schema, Seal,
+    Statement, Step, Table, Type, Value, View,
 };
 use kontor_types::{DomainId, PartitionId};
 
+use crate::graph;
 use crate::plan::{Plan, check_row_expr};
 use crate::row::{fit, fits};
 use crate::{QueryError, Row};
@@ -241,6 +242,7 @@ pub struct Catalog {
     keyspaces: BTreeMap<String, Place>,
     tables: BTreeMap<Table, TableInfo>,
     views: BTreeMap<Table, View>,
+    graphs: BTreeMap<Table, Graph>,
     next: u32,
 }
 
@@ -269,7 +271,7 @@ fn keyable(ty: &Type) -> bool {
 
 /// A type as foreign keys compare them: integers are integers, and text is
 /// text.
-fn family(ty: &Type) -> Type {
+pub(crate) fn family(ty: &Type) -> Type {
     match ty {
         Type::SmallInt => Type::Int,
         Type::Varchar(_) | Type::Char(_) => Type::Text,
@@ -293,6 +295,11 @@ impl Catalog {
     /// A view.
     pub fn view(&self, t: &Table) -> Option<&View> {
         self.views.get(t)
+    }
+
+    /// A property graph, with every key, end and property said.
+    pub fn graph(&self, t: &Table) -> Option<&Graph> {
+        self.graphs.get(t)
     }
 
     /// The next table's number.
@@ -319,6 +326,8 @@ impl Catalog {
             Statement::CreateIndex(ix) => self.index(&ix.table.keyspace, &ix.name).is_none(),
             Statement::DropTable(t) => self.tables.contains_key(t),
             Statement::DropView(t) => self.views.contains_key(t),
+            Statement::CreateGraph(g) => !self.taken(&g.name),
+            Statement::DropGraph(t) => self.graphs.contains_key(t),
             Statement::DropKeyspace(n) => self.keyspaces.contains_key(n),
             Statement::DropIndex(t) => self.index(&t.keyspace, &t.name).is_some(),
             Statement::DropPolicy(n, t) => self
@@ -336,7 +345,7 @@ impl Catalog {
 
     /// Whether a table or a view has this name.
     fn taken(&self, t: &Table) -> bool {
-        self.tables.contains_key(t) || self.views.contains_key(t)
+        self.tables.contains_key(t) || self.views.contains_key(t) || self.graphs.contains_key(t)
     }
 
     /// The table and index with this name in a keyspace.
@@ -495,11 +504,29 @@ impl Catalog {
                 }
                 self.number()?;
             }
+            Statement::CreateGraph(g) => {
+                if self.taken(&g.name) {
+                    return Err(QueryError::Exists(g.name.name.clone()));
+                }
+                if !self.keyspaces.contains_key(&g.name.keyspace) {
+                    return Err(QueryError::Unknown(g.name.keyspace.clone()));
+                }
+                let g = graph::define(self, g)?;
+                self.graphs.insert(g.name.clone(), g);
+                self.number()?;
+            }
+            Statement::DropGraph(t) => {
+                if self.graphs.remove(t).is_none() {
+                    return Err(QueryError::Unknown(t.name.clone()));
+                }
+                self.number()?;
+            }
             Statement::DropKeyspace(name) => {
                 if !self.keyspaces.contains_key(name) {
                     return Err(QueryError::Unknown(name.clone()));
                 }
                 let used = self.tables.keys().chain(self.views.keys());
+                let used = used.chain(self.graphs.keys());
                 if let Some(t) = used.into_iter().find(|t| t.keyspace == *name) {
                     return Err(QueryError::InUse(t.name.clone()));
                 }
@@ -957,6 +984,10 @@ impl Catalog {
             for c in &t.schema.columns {
                 self.default(c, false).map_err(name)?;
             }
+        }
+        // A graph's tables, keys, ends and properties are still there.
+        for g in self.graphs.values() {
+            graph::define(self, g).map_err(|_| QueryError::InUse(g.name.name.clone()))?;
         }
         for v in self.views.values() {
             let plan = Plan::new(self, &Statement::Select(v.query.clone()), &[], &[]);

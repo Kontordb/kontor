@@ -241,6 +241,22 @@ const GOOD: &[(&str, &str)] = &[
         "SELECT * FROM a.b t LEFT JOIN JSON_TABLE(t.j, '$[*]' AS p PASSING 1 AS x COLUMNS (n FOR ORDINALITY, v INT PATH '$.v' DEFAULT 0 ON EMPTY, w JSON PATH '$.w' WITH WRAPPER, e BOOL EXISTS, NESTED PATH '$.c[*]' COLUMNS (c TEXT)) ERROR ON ERROR) jt (m) ON TRUE",
         r#"(select (scan a.b t) (json-table jt left t.j "$[*]" (passing (x 1)) error (ordinality m) (column v json-value "$.\"v\"" int (default 0) null) (column w json-query "$.\"w\"" json unconditional keep null null) (column e json-exists "$.\"e\"" bool false) (nested "$.\"c\"[*]" (column c json-value "$.\"c\"" text null null))))"#,
     ),
+    (
+        "CREATE PROPERTY GRAPH IF NOT EXISTS s.g VERTEX TABLES (s.p KEY (id) LABEL person PROPERTIES (name, age + 1 AS next) LABEL thing NO PROPERTIES, s.c AS city) EDGE TABLES (s.k SOURCE KEY (a) REFERENCES p (id) DESTINATION p LABEL knows PROPERTIES ARE ALL COLUMNS)",
+        "(quietly (create-graph s.g ((element s.p p (id) ((label person (properties (name name) (next (+ age 1)))) (label thing (properties))) null) (element s.c city () ((label city all)) null)) ((element s.k k () ((label knows all)) (((a) p (id)) (() p ()))))))",
+    ),
+    (
+        "DROP PROPERTY GRAPH IF EXISTS s.g",
+        "(quietly (drop-graph s.g))",
+    ),
+    (
+        "SELECT * FROM GRAPH_TABLE (s.g MATCH TRAIL PATH (a IS person WHERE a.age > 1)-[k IS knows | !likes]->{1,3}(b), (b)<-(c IS %)-(d :(x & y)) WHERE a.id <> b.id COLUMNS (a.name, b.id AS bid, 1)) AS t",
+        "(select (graph-table t (s.g ((path trail (vertex a (is person) (> a.age 1)) (edge k (or (is knows) (not (is likes))) true right 1 3) (vertex b null true)) (path walk (vertex b null true) (edge null null true left 1 1) (vertex c null true) (edge null null true any 1 1) (vertex d (and (is x) (is y)) true))) (<> a.id b.id) ((name a.name) (bid b.id) (column3 1)))))",
+    ),
+    (
+        "SELECT * FROM s.x, GRAPH_TABLE (s.g MATCH (a)<-[e]->?(b)-[f]-{2}(c)<-[]-{,3}(d) COLUMNS (a.id)) t",
+        "(select (scan s.x x) (join inner (select (graph-table t (s.g ((path walk (vertex a null true) (edge e null true any 0 1) (vertex b null true) (edge f null true any 2 2) (vertex c null true) (edge null null true left 0 3) (vertex d null true))) true ((id a.id))))) true))",
+    ),
 ];
 
 #[test]
@@ -289,6 +305,39 @@ fn refuses_the_rest() {
             20,
         ),
         ("WITH RECURSIVE n AS (SELECT x FROM n) SELECT 1", 20),
+        (
+            "SELECT * FROM GRAPH_TABLE (s.g MATCH (a)-[e]->{0}(b) COLUMNS (a.id))",
+            47,
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (s.g MATCH (a)-[e]->{1,17}(b) COLUMNS (a.id))",
+            47,
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (s.g MATCH (a)-[e]->*(b) COLUMNS (a.id))",
+            46,
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (s.g MATCH (a)-[e]->{1,2}(b)-[e]->(c) COLUMNS (a.id))",
+            56,
+        ),
+        ("SELECT * FROM GRAPH_TABLE (s.g MATCH (a) COLUMNS ())", 50),
+        (
+            "SELECT * FROM GRAPH_TABLE (s.g MATCH ANY SHORTEST (a)-(b) COLUMNS (a.id))",
+            37,
+        ),
+        (
+            "CREATE PROPERTY GRAPH s.g EDGE TABLES (s.k SOURCE a DESTINATION b)",
+            26,
+        ),
+        (
+            "CREATE PROPERTY GRAPH s.g VERTEX TABLES (s.p PROPERTIES (a + 1))",
+            57,
+        ),
+        (
+            "CREATE PROPERTY GRAPH s.g VERTEX TABLES (s.p) EDGE TABLES (s.k DESTINATION b)",
+            75,
+        ),
         ("SELECT 1 IS 2", 12),
         ("SELECT 1 FETCH FIRST 2 ONLY", 23),
         ("SELECT * FROM a.b ORDER BY 1", 28),

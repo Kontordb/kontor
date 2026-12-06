@@ -1088,6 +1088,8 @@ pub enum Step {
     Except(Box<Query>, bool),
     /// Gives the first columns these names.
     Rename(Vec<String>),
+    /// The rows of `GRAPH_TABLE`, under a name. Only first.
+    Graph(Box<GraphTable>, String),
     /// Pairs each row with the rows `JSON_TABLE` makes from it, under a
     /// name; with `true`, a row it makes none from is kept, with nulls
     /// (`LEFT JOIN ... ON TRUE`). First, it makes rows from nothing.
@@ -1176,6 +1178,146 @@ pub struct View {
     pub columns: Vec<String>,
     /// The query.
     pub query: Query,
+}
+
+/// A property graph over tables (SQL/PGQ): rows of some tables are its
+/// vertices, rows of others its edges.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Graph {
+    /// Its name.
+    pub name: Table,
+    /// The tables whose rows are vertices.
+    pub vertices: Vec<ElementTable>,
+    /// The tables whose rows are edges, each with its ends.
+    pub edges: Vec<ElementTable>,
+}
+
+/// A table whose rows are a graph's vertices or edges.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ElementTable {
+    /// The table.
+    pub table: Table,
+    /// Its name in the graph.
+    pub alias: String,
+    /// The columns that tell its rows apart; none for the primary key.
+    pub key: Vec<String>,
+    /// Its labels, each with the properties it gives.
+    pub labels: Vec<Label>,
+    /// For an edge, the vertices it goes from and to.
+    pub ends: Option<(End, End)>,
+}
+
+/// Where an edge starts or ends: its columns, the vertex table they refer
+/// to by its name in the graph, and the columns there they equal.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct End {
+    /// The edge table's columns.
+    pub columns: Vec<String>,
+    /// The vertex table, by its name in the graph.
+    pub vertex: String,
+    /// Its columns, which are its key.
+    pub references: Vec<String>,
+}
+
+/// A label of an element table, and the properties it gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Label {
+    /// Its name.
+    pub name: String,
+    /// Its properties, or `None` for all of the table's columns.
+    pub properties: Option<Vec<Named>>,
+}
+
+/// `GRAPH_TABLE`: rows, one for each way a pattern matches a graph.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GraphTable {
+    /// The graph.
+    pub graph: Table,
+    /// The path patterns, which match together; a name in more than one is
+    /// the same element.
+    pub paths: Vec<PathPattern>,
+    /// What has to be true of a match.
+    pub filter: Expr,
+    /// The columns, over the properties of the pattern's elements.
+    pub columns: Vec<Named>,
+}
+
+/// A path pattern: vertices and edges, in turn, from a vertex to a vertex.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PathPattern {
+    /// Which paths it matches.
+    pub mode: PathMode,
+    /// A vertex, then an edge and a vertex for each step.
+    pub elements: Vec<ElementPattern>,
+}
+
+/// A quantified edge pattern matches at most so many edges in a row.
+pub const MAX_REPEAT: u32 = 16;
+
+/// Which paths a pattern matches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathMode {
+    /// Any.
+    Walk,
+    /// Those without an edge twice.
+    Trail,
+    /// Those without a vertex twice.
+    Acyclic,
+    /// Those without a vertex twice, but that the first may be the last.
+    Simple,
+}
+
+/// A vertex or an edge in a pattern.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ElementPattern {
+    /// The name the element has in the pattern, if any.
+    pub name: Option<String>,
+    /// The labels it has to have.
+    pub label: LabelExpr,
+    /// What has to be true of it.
+    pub filter: Expr,
+    /// For an edge: which way it goes, and how many times in a row it is
+    /// matched, at least and at most.
+    pub edge: Option<(Direction, u32, u32)>,
+}
+
+/// Which way an edge goes in a pattern, from left to right.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Direction {
+    /// `->`.
+    Right,
+    /// `<-`.
+    Left,
+    /// `-`: either way.
+    Any,
+}
+
+/// Which labels an element has to have.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LabelExpr {
+    /// Any, or none (`%`, or no label expression).
+    Any,
+    /// This one.
+    Label(String),
+    /// Not this.
+    Not(Box<Self>),
+    /// Both.
+    And(Box<Self>, Box<Self>),
+    /// Either.
+    Or(Box<Self>, Box<Self>),
+}
+
+impl LabelExpr {
+    /// Whether an element with these labels has them.
+    pub fn matches(&self, labels: &[&str]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Label(l) => labels.iter().any(|x| x.eq_ignore_ascii_case(l)),
+            Self::Not(e) => !e.matches(labels),
+            Self::And(a, b) => a.matches(labels) && b.matches(labels),
+            Self::Or(a, b) => a.matches(labels) || b.matches(labels),
+        }
+    }
 }
 
 /// A change to a table.
@@ -1293,6 +1435,10 @@ pub enum Statement {
     CreateView(View),
     /// Removes a view.
     DropView(Table),
+    /// Creates a property graph.
+    CreateGraph(Graph),
+    /// Removes a property graph.
+    DropGraph(Table),
     /// Removes an empty keyspace.
     DropKeyspace(String),
     /// Removes an index: its keyspace and name.
@@ -1784,6 +1930,306 @@ impl Ir for JsonTable {
     }
 }
 
+fn names(l: &[String]) -> Node {
+    list(nodes(l))
+}
+
+fn read_names(n: &Node) -> Result<Vec<String>, IrError> {
+    all(items(n)?)
+}
+
+fn count(n: &Node) -> Result<u32, IrError> {
+    match n {
+        Node::Int(i) => u32::try_from(*i).map_err(|_| IrError::Shape),
+        _ => Err(IrError::Shape),
+    }
+}
+
+impl Ir for Label {
+    fn node(&self) -> Node {
+        match &self.properties {
+            None => call("label", [self.name.node(), Node::name("all")]),
+            Some(p) => call("label", [self.name.node(), call("properties", nodes(p))]),
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("label", [name, p]) = head(n)? else {
+            return Err(IrError::Shape);
+        };
+        let properties = match p {
+            Node::Name(a) if a == "all" => None,
+            _ => match head(p)? {
+                ("properties", l) => Some(all(l)?),
+                _ => return Err(IrError::Shape),
+            },
+        };
+        Ok(Self {
+            name: String::read(name)?,
+            properties,
+        })
+    }
+}
+
+impl Ir for End {
+    fn node(&self) -> Node {
+        list([
+            names(&self.columns),
+            self.vertex.node(),
+            names(&self.references),
+        ])
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let [columns, vertex, references] = items(n)? else {
+            return Err(IrError::Shape);
+        };
+        Ok(Self {
+            columns: read_names(columns)?,
+            vertex: String::read(vertex)?,
+            references: read_names(references)?,
+        })
+    }
+}
+
+impl Ir for ElementTable {
+    fn node(&self) -> Node {
+        let ends = self
+            .ends
+            .as_ref()
+            .map_or(Node::Null, |(a, b)| list([a.node(), b.node()]));
+        call(
+            "element",
+            [
+                self.table.node(),
+                self.alias.node(),
+                names(&self.key),
+                list(nodes(&self.labels)),
+                ends,
+            ],
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("element", [table, alias, key, labels, ends]) = head(n)? else {
+            return Err(IrError::Shape);
+        };
+        let ends = match ends {
+            Node::Null => None,
+            _ => match items(ends)? {
+                [a, b] => Some((End::read(a)?, End::read(b)?)),
+                _ => return Err(IrError::Shape),
+            },
+        };
+        Ok(Self {
+            table: Table::read(table)?,
+            alias: String::read(alias)?,
+            key: read_names(key)?,
+            labels: all(items(labels)?)?,
+            ends,
+        })
+    }
+}
+
+impl Ir for Graph {
+    fn node(&self) -> Node {
+        call(
+            "create-graph",
+            [
+                self.name.node(),
+                list(nodes(&self.vertices)),
+                list(nodes(&self.edges)),
+            ],
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("create-graph", [name, vertices, edges]) = head(n)? else {
+            return Err(IrError::Shape);
+        };
+        let vertices: Vec<ElementTable> = all(items(vertices)?)?;
+        let edges: Vec<ElementTable> = all(items(edges)?)?;
+        if vertices.is_empty()
+            || vertices
+                .iter()
+                .any(|v| v.ends.is_some() || v.labels.is_empty())
+            || edges
+                .iter()
+                .any(|e| e.ends.is_none() || e.labels.is_empty())
+        {
+            return Err(IrError::Shape);
+        }
+        Ok(Self {
+            name: Table::read(name)?,
+            vertices,
+            edges,
+        })
+    }
+}
+
+impl LabelExpr {
+    fn node(&self) -> Node {
+        match self {
+            Self::Any => Node::Null,
+            Self::Label(l) => call("is", [l.node()]),
+            Self::Not(e) => call("not", [e.node()]),
+            Self::And(a, b) => call("and", [a.node(), b.node()]),
+            Self::Or(a, b) => call("or", [a.node(), b.node()]),
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        if *n == Node::Null {
+            return Ok(Self::Any);
+        }
+        let boxed = |n: &Node| Self::read(n).map(Box::new);
+        Ok(match head(n)? {
+            ("is", [l]) => Self::Label(String::read(l)?),
+            ("not", [e]) => Self::Not(boxed(e)?),
+            ("and", [a, b]) => Self::And(boxed(a)?, boxed(b)?),
+            ("or", [a, b]) => Self::Or(boxed(a)?, boxed(b)?),
+            _ => return Err(IrError::Shape),
+        })
+    }
+}
+
+impl PathMode {
+    /// Its name in the IR.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Walk => "walk",
+            Self::Trail => "trail",
+            Self::Acyclic => "acyclic",
+            Self::Simple => "simple",
+        }
+    }
+
+    fn named(s: &str) -> Option<Self> {
+        [Self::Walk, Self::Trail, Self::Acyclic, Self::Simple]
+            .into_iter()
+            .find(|m| m.name() == s)
+    }
+}
+
+impl Direction {
+    /// Its name in the IR.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::Any => "any",
+        }
+    }
+
+    fn named(s: &str) -> Option<Self> {
+        [Self::Right, Self::Left, Self::Any]
+            .into_iter()
+            .find(|m| m.name() == s)
+    }
+}
+
+impl Ir for ElementPattern {
+    fn node(&self) -> Node {
+        let name = self.name.as_ref().map_or(Node::Null, String::node);
+        let mut l = vec![name, self.label.node(), self.filter.node()];
+        match self.edge {
+            None => call("vertex", l),
+            Some((d, lo, hi)) => {
+                l.extend([
+                    Node::name(d.name()),
+                    Node::Int(lo.into()),
+                    Node::Int(hi.into()),
+                ]);
+                call("edge", l)
+            }
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let (name, label, filter, edge) = match head(n)? {
+            ("vertex", [name, label, filter]) => (name, label, filter, None),
+            ("edge", [name, label, filter, d, lo, hi]) => {
+                let (lo, hi) = (count(lo)?, count(hi)?);
+                if lo > hi || hi == 0 || hi > MAX_REPEAT {
+                    return Err(IrError::Shape);
+                }
+                (
+                    name,
+                    label,
+                    filter,
+                    Some((one_of(d, Direction::named)?, lo, hi)),
+                )
+            }
+            _ => return Err(IrError::Shape),
+        };
+        Ok(Self {
+            name: match name {
+                Node::Null => None,
+                n => Some(String::read(n)?),
+            },
+            label: LabelExpr::read(label)?,
+            filter: Expr::read(filter)?,
+            edge,
+        })
+    }
+}
+
+impl Ir for PathPattern {
+    fn node(&self) -> Node {
+        call(
+            "path",
+            core::iter::once(Node::name(self.mode.name())).chain(nodes(&self.elements)),
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let ("path", [mode, elements @ ..]) = head(n)? else {
+            return Err(IrError::Shape);
+        };
+        let elements: Vec<ElementPattern> = all(elements)?;
+        // A vertex, then an edge and a vertex, in turn.
+        let alternates = elements
+            .iter()
+            .enumerate()
+            .all(|(i, e)| e.edge.is_some() == (i % 2 == 1));
+        if elements.len().is_multiple_of(2) || !alternates {
+            return Err(IrError::Shape);
+        }
+        Ok(Self {
+            mode: one_of(mode, PathMode::named)?,
+            elements,
+        })
+    }
+}
+
+impl Ir for GraphTable {
+    fn node(&self) -> Node {
+        list([
+            self.graph.node(),
+            list(nodes(&self.paths)),
+            self.filter.node(),
+            list(nodes(&self.columns)),
+        ])
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let [graph, paths, filter, columns] = items(n)? else {
+            return Err(IrError::Shape);
+        };
+        let paths: Vec<PathPattern> = all(items(paths)?)?;
+        let columns: Vec<Named> = all(items(columns)?)?;
+        if paths.is_empty() || columns.is_empty() {
+            return Err(IrError::Shape);
+        }
+        Ok(Self {
+            graph: Table::read(graph)?,
+            paths,
+            filter: Expr::read(filter)?,
+            columns,
+        })
+    }
+}
+
 impl Ir for Named {
     fn node(&self) -> Node {
         list([self.0.node(), self.1.node()])
@@ -1842,6 +2288,7 @@ impl Ir for Step {
             Self::Intersect(q, all) => call("intersect", [q.node(), Node::name(every(*all))]),
             Self::Except(q, all) => call("except", [q.node(), Node::name(every(*all))]),
             Self::Rename(names) => call("rename", nodes(names)),
+            Self::Graph(t, name) => call("graph-table", [name.node(), t.node()]),
             Self::JsonTable(t, name, left) => {
                 let mut l = vec![
                     name.node(),
@@ -1911,6 +2358,9 @@ impl Ir for Step {
             ("intersect", [q, a]) => Self::Intersect(query(q)?, one_of(a, every_named)?),
             ("except", [q, a]) => Self::Except(query(q)?, one_of(a, every_named)?),
             ("rename", names) => Self::Rename(all(names)?),
+            ("graph-table", [name, t]) => {
+                Self::Graph(Box::new(GraphTable::read(t)?), String::read(name)?)
+            }
             ("json-table", [name, left, table @ ..]) => Self::JsonTable(
                 Box::new(JsonTable::read(&list(table.iter().cloned()))?),
                 String::read(name)?,
@@ -2218,6 +2668,8 @@ impl Ir for Statement {
                 [v.table.node(), list(nodes(&v.columns)), v.query.node()],
             ),
             Self::DropView(t) => call("drop-view", [t.node()]),
+            Self::CreateGraph(g) => g.node(),
+            Self::DropGraph(t) => call("drop-graph", [t.node()]),
             Self::DropKeyspace(name) => call("drop-keyspace", [name.node()]),
             Self::DropIndex(t) => call("drop-index", [t.node()]),
             Self::DropPolicy(name, t) => call("drop-policy", [name.node(), t.node()]),
@@ -2279,6 +2731,8 @@ impl Ir for Statement {
                 query: Query::read(q)?,
             }),
             ("drop-view", [t]) => Self::DropView(Table::read(t)?),
+            ("create-graph", _) => Self::CreateGraph(Graph::read(n)?),
+            ("drop-graph", [t]) => Self::DropGraph(Table::read(t)?),
             ("drop-keyspace", [name]) => Self::DropKeyspace(String::read(name)?),
             ("drop-index", [t]) => Self::DropIndex(Table::read(t)?),
             ("drop-policy", [name, t]) => Self::DropPolicy(String::read(name)?, Table::read(t)?),
@@ -2291,8 +2745,10 @@ impl Ir for Statement {
                         | Self::CreateTable(_)
                         | Self::CreateIndex(_)
                         | Self::CreateView(_)
+                        | Self::CreateGraph(_)
                         | Self::DropTable(_)
                         | Self::DropView(_)
+                        | Self::DropGraph(_)
                         | Self::DropKeyspace(_)
                         | Self::DropIndex(_)
                         | Self::DropPolicy(..)

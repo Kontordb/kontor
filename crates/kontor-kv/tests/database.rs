@@ -539,6 +539,62 @@ fn indexes_find_rows() {
     });
 }
 
+/// A property graph is kept in the schema log, and its edges are found by
+/// the keys of the vertices the pattern fixes.
+#[test]
+fn graphs_are_kept() {
+    run(15, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.p (id INT PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        db.define(
+            "CREATE TABLE s.k (a INT REFERENCES s.p, b INT REFERENCES s.p, PRIMARY KEY (a, b))",
+        )
+        .await
+        .unwrap();
+        for i in 0..20 {
+            db.run(&format!("INSERT INTO s.p VALUES ({i}, 'p{i}')"))
+                .await
+                .unwrap();
+        }
+        for i in 0..20 {
+            let j = (i + 1) % 20;
+            let k = (i * 7) % 20;
+            db.run(&format!(
+                "INSERT INTO s.k VALUES ({i}, {j}), ({i}, {k}) ON CONFLICT DO NOTHING"
+            ))
+            .await
+            .unwrap();
+        }
+        db.define(
+            "CREATE PROPERTY GRAPH s.g VERTEX TABLES (s.p) \
+             EDGE TABLES (s.k SOURCE KEY (a) REFERENCES p DESTINATION KEY (b) REFERENCES p)",
+        )
+        .await
+        .unwrap();
+        let sql = "SELECT t.name FROM GRAPH_TABLE (s.g MATCH (x WHERE x.id = 3)->(y)->(z) COLUMNS (z.name)) t ORDER BY 1";
+        // 3 goes to 4 and 1; 4 to 5 and 8; 1 to 2 and 7.
+        let want: Vec<Vec<Value>> = ["p2", "p5", "p7", "p8"]
+            .iter()
+            .map(|n| vec![Value::Text((*n).into())])
+            .collect();
+        assert_eq!(db.rows(sql).await, want);
+        // Only the edges from 3 are read of s.k at the first step.
+        let s = kontor_sql::parse(sql).unwrap();
+        let p = Plan::new(db.db.catalog(), &s, &[], &[]).unwrap();
+        assert!(
+            p.scans
+                .iter()
+                .any(|s| s.table.name == "k" && s.hi.is_some())
+        );
+        assert!(db.define("DROP TABLE s.k").await.is_err());
+        db.define("DROP PROPERTY GRAPH s.g").await.unwrap();
+        db.define("DROP TABLE s.k").await.unwrap();
+    });
+}
+
 #[test]
 fn json_paths_are_indexed() {
     run(14, |w| async move {

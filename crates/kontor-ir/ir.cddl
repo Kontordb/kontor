@@ -5,11 +5,12 @@
 statement = query / insert / update / delete / returning / schema-statement
           / [h<"quietly">, quiet-statement]   ; IF [NOT] EXISTS
 schema-statement = create-keyspace / create-table / create-partition
-          / create-policy / create-index / create-view / alter-table
-          / drop-table / drop-view / drop-keyspace / drop-index / drop-policy
-          / seal / resealed
+          / create-policy / create-index / create-view / create-graph
+          / alter-table / drop-table / drop-view / drop-graph / drop-keyspace
+          / drop-index / drop-policy / seal / resealed
 quiet-statement = create-keyspace / create-table / create-index / create-view
-          / drop-table / drop-view / drop-keyspace / drop-index / drop-policy
+          / create-graph / drop-table / drop-view / drop-graph / drop-keyspace
+          / drop-index / drop-policy
 
 name  = #6.39(tstr)                 ; an identifier
 table = name                        ; "keyspace.name"
@@ -38,6 +39,7 @@ returning        = [h<"returning">, insert / update / delete, [* named]] ; none:
 create-keyspace  = [h<"create-keyspace">, name]
 drop-table       = [h<"drop-table">, table]
 drop-view        = [h<"drop-view">, table]
+drop-graph       = [h<"drop-graph">, table]
 drop-keyspace    = [h<"drop-keyspace">, name]
 drop-index       = [h<"drop-index">, table]          ; "keyspace.index"
 drop-policy      = [h<"drop-policy">, name, table]
@@ -54,6 +56,16 @@ ref-action       = h<"no-action"> / h<"cascade"> / h<"set-null">
 ; Columns, or expressions over the row's columns.
 create-index     = [h<"create-index">, name, table, [+ expr], ? h<"unique">]
 create-view      = [h<"create-view">, table, [* name], query]
+; A property graph (SQL/PGQ): its vertex tables, then its edge tables.
+create-graph     = [h<"create-graph">, table, [+ vertex-table], [* edge-table]]
+vertex-table     = [h<"element">, table, name, key, [+ label], null]
+edge-table       = [h<"element">, table, name, key, [+ label], [end, end]]
+key              = [* name]         ; none: the table's primary key
+; An edge's columns, the vertex table they refer to by its name in the
+; graph, and its columns they equal. No columns: the one foreign key to it.
+; No columns there: its key.
+end              = [[* name], name, [* name]]
+label            = [h<"label">, name, h<"all"> / [h<"properties">, * named]]
 alter-table      = [h<"alter-table">, table, alter]
 seal             = [h<"seal">, table, [h<"by">, * name]
                                     / [h<"subject">, ? (name, ? name)]]
@@ -92,6 +104,7 @@ step  = [h<"scan">, table, name]
       / [h<"intersect">, query, every]
       / [h<"except">, query, every]
       / [h<"rename">, + name]
+      / [h<"graph-table">, name, graph-table]  ; first only
       / [h<"json-table">, name, h<"inner"> / h<"left">, json-table]
       / [h<"recursive">, name, [* name], every, query, query, name] ; first only
       / [h<"work">, name, name]                ; first only, in a recursive step
@@ -145,6 +158,19 @@ table-column = [h<"ordinality">, name]
              / [h<"column">, name, h<"json-query">, path, json-query]
              / [h<"nested">, path, + table-column]
 passing = [h<"passing">, * named]
+; GRAPH_TABLE: the graph, its path patterns, what has to be true of a
+; match, and the columns.
+graph-table = [table, [+ path-pattern], expr, [+ named]]
+path-pattern = [h<"path">, path-mode, vertex-pattern,
+                * (edge-pattern, vertex-pattern)]
+path-mode = h<"walk"> / h<"trail"> / h<"acyclic"> / h<"simple">
+vertex-pattern = [h<"vertex">, name / null, label-expr, expr]
+; Which way, and at least and at most how many edges in a row.
+edge-pattern = [h<"edge">, name / null, label-expr, expr,
+                h<"right"> / h<"left"> / h<"any">, 0..16, 1..16]
+label-expr = null                   ; any
+           / [h<"is">, name] / [h<"not">, label-expr]
+           / [h<"and">, label-expr, label-expr] / [h<"or">, label-expr, label-expr]
 wrapper = h<"without"> / h<"conditional"> / h<"unconditional">
 on-fail = h<"error"> / null / [h<"default">, expr] / h<"empty-array">
         / h<"empty-object"> / true / false / h<"unknown">

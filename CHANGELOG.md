@@ -35,6 +35,18 @@ Decision IDs (`D-n`) refer to the specification,
   `NESTED` paths, `PASSING` and `ON ERROR`. It can use the columns before
   it in `FROM` (after a comma, `CROSS JOIN`, `JOIN ... ON` or `LEFT JOIN
   ... ON TRUE`). The differential tests generate it for PostgreSQL.
+- Property graphs (SQL/PGQ): `CREATE PROPERTY GRAPH` over tables, with
+  labels, properties, keys, and edges' ends given or found from foreign
+  keys; `DROP PROPERTY GRAPH`; and `GRAPH_TABLE` with `MATCH` over path
+  patterns in both directions or either, label expressions, element and
+  pattern `WHERE`, edges repeated up to 16 times, and the `WALK`, `TRAIL`,
+  `ACYCLIC` and `SIMPLE` path modes. A pattern becomes a union of joins over
+  the graph's tables, read with their policies. The differential tests
+  generate patterns over a graph of five tables and compare them with the
+  same patterns written as joins for PostgreSQL.
+- A scan narrows by what the query says of a column equal to it in the same
+  conjunction (`a.id = b.id AND a.id = 3` narrows both), and a query that
+  reads one range of a table twice loads it once.
 - Resealing (D-81): `SEAL table BY (columns)` and `SEAL table BY SUBJECT
   (column)` change how a table with rows is sealed. `kontor reseal`, or
   `kontor tend`, moves its rows to their new partitions, then retires the

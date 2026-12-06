@@ -1388,6 +1388,29 @@ fn postgres(conn: &str, sql: &str) -> Answer {
     }
 }
 
+/// The same, for statements too long for a program's arguments.
+fn postgres_long(conn: &str, sql: &str) -> Answer {
+    use std::io::Write as _;
+    let mut child = Command::new("psql")
+        .args([conn, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"])
+        .args(["-P", "null=NULL", "-F", "\u{1f}", "-R", "\u{1e}"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(sql.as_bytes()).unwrap();
+    stdin.write_all(b";\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    if out.status.success() {
+        Answer::Rows(parse_output(&String::from_utf8_lossy(&out.stdout)))
+    } else {
+        Answer::Failed(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
 /// What a statement that changes rows answers, in a transaction that is
 /// then rolled back.
 fn postgres_undone(conn: &str, sql: &str) -> Answer {
@@ -1736,4 +1759,604 @@ fn generated_statements_run() {
         }
     }
     assert!(ran > 250, "only {ran} of 300 ran");
+}
+
+/// Tables of the graph tests, the same in both engines.
+const GRAPH_SCHEMA: &[&str] = &[
+    "CREATE TABLE gr.v1 (id INT PRIMARY KEY, x INT, t TEXT)",
+    "CREATE TABLE gr.v2 (id INT PRIMARY KEY, x INT, t TEXT)",
+    "CREATE TABLE gr.e1 (id INT PRIMARY KEY, s INT, d INT, w INT)",
+    "CREATE TABLE gr.e2 (id INT, s INT, d INT, w INT, PRIMARY KEY (s, d))",
+    "CREATE TABLE gr.e3 (id INT PRIMARY KEY, s INT, d INT, w INT)",
+];
+
+/// The graph, which only Kontor has.
+const GRAPH: &str = "CREATE PROPERTY GRAPH gr.g \
+    VERTEX TABLES (gr.v1 LABEL v1 LABEL a LABEL n, gr.v2 LABEL v2 LABEL b LABEL n) \
+    EDGE TABLES ( \
+      gr.e1 SOURCE KEY (s) REFERENCES v1 (id) DESTINATION KEY (d) REFERENCES v1 (id) LABEL e1 LABEL r, \
+      gr.e2 SOURCE KEY (s) REFERENCES v1 (id) DESTINATION KEY (d) REFERENCES v2 (id) LABEL e2 LABEL r, \
+      gr.e3 SOURCE KEY (s) REFERENCES v2 (id) DESTINATION KEY (d) REFERENCES v2 (id) LABEL e3)";
+
+/// Each table's labels, and for edges the vertex tables of their ends.
+const VERTEX_LABELS: &[(&str, &[&str])] = &[("v1", &["v1", "a", "n"]), ("v2", &["v2", "b", "n"])];
+const EDGE_LABELS: &[(&str, &[&str], &str, &str, &str)] = &[
+    ("e1", &["e1", "r"], "v1", "v1", "id"),
+    ("e2", &["e2", "r"], "v1", "v2", "(s, d)"),
+    ("e3", &["e3"], "v2", "v2", "id"),
+];
+
+fn graph_data(rng: &mut Rng) -> Vec<String> {
+    let mut out = Vec::new();
+    let small = |rng: &mut Rng| {
+        let v = rng.int(0, 4).to_string();
+        or_null(rng, v)
+    };
+    let text = |rng: &mut Rng| {
+        let v = format!("'{}'", rng.pick(&["a", "b", "c"]));
+        or_null(rng, v)
+    };
+    for (t, n) in [("v1", 6), ("v2", 5)] {
+        let rows: Vec<String> = (1..=n)
+            .map(|id| format!("({id}, {}, {})", small(rng), text(rng)))
+            .collect();
+        out.push(format!("INSERT INTO gr.{t} VALUES {}", rows.join(", ")));
+    }
+    for (t, n, keyed) in [("e1", 12, true), ("e2", 8, false), ("e3", 6, true)] {
+        let mut rows = Vec::new();
+        let mut pairs = Vec::new();
+        for id in 1..=n {
+            // Ends past the vertices, which match nothing.
+            let (s, d) = (rng.int(1, 7), rng.int(1, 7));
+            if !keyed {
+                if pairs.contains(&(s, d)) {
+                    continue;
+                }
+                pairs.push((s, d));
+            }
+            rows.push(format!("({id}, {s}, {d}, {})", small(rng)));
+        }
+        out.push(format!("INSERT INTO gr.{t} VALUES {}", rows.join(", ")));
+    }
+    out
+}
+
+/// A label expression, as SQL/PGQ writes it and as a test of a table's
+/// labels.
+#[derive(Clone)]
+enum Labels {
+    Any,
+    Is(&'static str),
+    Not(Box<Labels>),
+    Or(Box<Labels>, Box<Labels>),
+    And(Box<Labels>, Box<Labels>),
+}
+
+impl Labels {
+    fn sql(&self) -> String {
+        match self {
+            Self::Any => "%".into(),
+            Self::Is(l) => (*l).into(),
+            Self::Not(e) => format!("!{}", e.sql()),
+            Self::Or(a, b) => format!("({} | {})", a.sql(), b.sql()),
+            Self::And(a, b) => format!("({} & {})", a.sql(), b.sql()),
+        }
+    }
+
+    fn holds(&self, labels: &[&str]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Is(l) => labels.contains(l),
+            Self::Not(e) => !e.holds(labels),
+            Self::Or(a, b) => a.holds(labels) || b.holds(labels),
+            Self::And(a, b) => a.holds(labels) && b.holds(labels),
+        }
+    }
+}
+
+/// An element of a generated pattern.
+#[derive(Clone)]
+struct Elem {
+    name: Option<String>,
+    labels: Option<Labels>,
+    /// A filter, with `@` for the element's own name.
+    filter: Option<String>,
+    /// For an edge: `->`, `<-` or `-`, and how many times, at least and at
+    /// most.
+    edge: Option<(&'static str, u32, u32)>,
+}
+
+struct GraphPattern {
+    paths: Vec<(&'static str, Vec<Elem>)>,
+    filter: Option<String>,
+    columns: Vec<String>,
+}
+
+fn label_expr(rng: &mut Rng, names: &[&'static str], depth: u32) -> Labels {
+    match rng.below(if depth > 0 { 7 } else { 4 }) {
+        0 => Labels::Any,
+        1..=3 => Labels::Is(rng.pick(names)),
+        4 => Labels::Not(Box::new(label_expr(rng, names, depth - 1))),
+        5 => Labels::Or(
+            Box::new(label_expr(rng, names, depth - 1)),
+            Box::new(label_expr(rng, names, depth - 1)),
+        ),
+        _ => Labels::And(
+            Box::new(label_expr(rng, names, depth - 1)),
+            Box::new(label_expr(rng, names, depth - 1)),
+        ),
+    }
+}
+
+fn graph_pattern(rng: &mut Rng) -> GraphPattern {
+    const VERTEX_NAMES: &[&str] = &["p", "q", "u", "v"];
+    let vertex_labels = &["v1", "v2", "a", "b", "n"];
+    let edge_labels = &["e1", "e2", "e3", "r"];
+    let mut singles: Vec<(String, bool)> = Vec::new();
+    let mut fresh = 0;
+    let mut paths = Vec::new();
+    for _ in 0..rng.int(1, 2) {
+        let mode = *rng.pick(&["", "", "", "WALK ", "TRAIL ", "ACYCLIC ", "SIMPLE PATH "]);
+        let mut elems = Vec::new();
+        let hops = rng.int(0, 3);
+        for i in 0..=hops * 2 {
+            let edge = i % 2 == 1;
+            let mut e = Elem {
+                name: None,
+                labels: None,
+                filter: None,
+                edge: None,
+            };
+            if edge {
+                let d = *rng.pick(&["->", "<-", "-"]);
+                let (lo, hi) = if rng.chance(25) {
+                    *rng.pick(&[(1, 2), (0, 1), (2, 2), (0, 2), (1, 3)])
+                } else {
+                    (1, 1)
+                };
+                e.edge = Some((d, lo, hi));
+                if rng.chance(60) {
+                    fresh += 1;
+                    e.name = Some(format!("e{fresh}"));
+                }
+                if rng.chance(60) {
+                    e.labels = Some(label_expr(rng, edge_labels, 2));
+                }
+            } else {
+                if rng.chance(85) {
+                    e.name = Some((*rng.pick(VERTEX_NAMES)).to_owned());
+                }
+                if rng.chance(60) {
+                    e.labels = Some(label_expr(rng, vertex_labels, 2));
+                }
+            }
+            if e.name.is_some() && rng.chance(25) {
+                e.filter = Some(if edge {
+                    format!("@.w {} {}", rng.pick(&["<", ">", "=", "<>"]), rng.int(0, 4))
+                } else if rng.chance(50) {
+                    format!("@.x {} {}", rng.pick(&["<", ">", "=", "<>"]), rng.int(0, 4))
+                } else {
+                    format!("@.t = '{}'", rng.pick(&["a", "b"]))
+                });
+            }
+            let quantified = e.edge.is_some_and(|(_, lo, hi)| (lo, hi) != (1, 1));
+            if let Some(n) = &e.name
+                && !quantified
+                && !singles.iter().any(|(m, _)| m == n)
+            {
+                singles.push((n.clone(), edge));
+            }
+            elems.push(e);
+        }
+        // Patterns without a name show nothing.
+        if elems.first().is_some_and(|e| e.name.is_none()) {
+            if let Some(first) = elems.first_mut() {
+                first.name = Some("p".into());
+            }
+            if !singles.iter().any(|(m, _)| m == "p") {
+                singles.push(("p".into(), false));
+            }
+        }
+        paths.push((mode, elems));
+    }
+    let prop = |rng: &mut Rng, (n, edge): &(String, bool)| {
+        let p = if *edge {
+            *rng.pick(&["id", "w", "s", "d"])
+        } else {
+            *rng.pick(&["id", "x", "t"])
+        };
+        format!("{n}.{p}")
+    };
+    let columns: Vec<String> = (0..rng.int(1, 3))
+        .map(|_| {
+            let s = rng.pick(&singles).clone();
+            prop(rng, &s)
+        })
+        .collect();
+    let filter = rng.chance(30).then(|| {
+        let a = rng.pick(&singles).clone();
+        let b = rng.pick(&singles).clone();
+        let (pa, pb) = (prop(rng, &a), prop(rng, &b));
+        let op = *rng.pick(&["=", "<", "<>"]);
+        // Text with numbers is refused by both, so compare like with like.
+        if pa.ends_with(".t") != pb.ends_with(".t") {
+            format!("{pa} IS NOT NULL")
+        } else {
+            format!("{pa} {op} {pb}")
+        }
+    });
+    GraphPattern {
+        paths,
+        filter,
+        columns,
+    }
+}
+
+impl GraphPattern {
+    /// As `GRAPH_TABLE`, for Kontor.
+    fn kontor(&self) -> String {
+        let elem = |e: &Elem| {
+            let mut s = e.name.clone().unwrap_or_default();
+            if let Some(l) = &e.labels {
+                let _ = write!(s, " IS {}", l.sql());
+            }
+            if let (Some(f), Some(n)) = (&e.filter, &e.name) {
+                let _ = write!(s, " WHERE {}", f.replace('@', n));
+            }
+            s
+        };
+        let mut paths = Vec::new();
+        for (mode, elems) in &self.paths {
+            let mut p = String::from(*mode);
+            for e in elems {
+                match e.edge {
+                    None => {
+                        let _ = write!(p, "({})", elem(e));
+                    }
+                    Some((d, lo, hi)) => {
+                        let inner = elem(e);
+                        let q = match (lo, hi) {
+                            (1, 1) => String::new(),
+                            (0, 1) => "?".into(),
+                            (lo, hi) if lo == hi => format!("{{{lo}}}"),
+                            (0, hi) => format!("{{,{hi}}}"),
+                            (lo, hi) => format!("{{{lo},{hi}}}"),
+                        };
+                        let short = inner.is_empty();
+                        let _ = match (d, short) {
+                            ("->", true) => write!(p, "->{q}"),
+                            ("<-", true) => write!(p, "<-{q}"),
+                            ("-", true) => write!(p, "-{q}"),
+                            ("->", false) => write!(p, "-[{inner}]->{q}"),
+                            ("<-", false) => write!(p, "<-[{inner}]-{q}"),
+                            _ => write!(p, "-[{inner}]-{q}"),
+                        };
+                    }
+                }
+            }
+            paths.push(p);
+        }
+        let columns: Vec<String> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c} AS r{}", i + 1))
+            .collect();
+        let filter = self
+            .filter
+            .as_ref()
+            .map(|f| format!(" WHERE {f}"))
+            .unwrap_or_default();
+        format!(
+            "SELECT * FROM GRAPH_TABLE (gr.g MATCH {}{filter} COLUMNS ({})) g",
+            paths.join(", "),
+            columns.join(", ")
+        )
+    }
+
+    /// As joins over every vertex and every edge, for PostgreSQL: each
+    /// edge goes either way by `OR`, so one from a vertex to itself
+    /// matches once.
+    fn postgres(&self) -> String {
+        let vertices = VERTEX_LABELS
+            .iter()
+            .map(|(t, _)| format!("SELECT '{t}' AS tab, id, x, t FROM gr.{t}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let edges = EDGE_LABELS
+            .iter()
+            .map(|(t, _, from, to, key)| {
+                format!(
+                    "SELECT '{t}' AS tab, {key}::text AS k, id, s, d, w, '{from}' AS st, '{to}' AS dt FROM gr.{t}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        // How many times each quantified edge matches, in turn.
+        let ranges: Vec<(u32, u32)> = self
+            .paths
+            .iter()
+            .flat_map(|(_, es)| es.iter())
+            .filter_map(|e| e.edge)
+            .filter(|(_, lo, hi)| (*lo, *hi) != (1, 1))
+            .map(|(_, lo, hi)| (lo, hi))
+            .collect();
+        let mut counts: Vec<u32> = ranges.iter().map(|r| r.0).collect();
+        let mut selects = Vec::new();
+        loop {
+            selects.push(self.postgres_one(&counts));
+            let mut done = true;
+            for (c, (lo, hi)) in counts.iter_mut().zip(&ranges) {
+                if *c < *hi {
+                    *c += 1;
+                    done = false;
+                    break;
+                }
+                *c = *lo;
+            }
+            if done {
+                break;
+            }
+        }
+        let names: Vec<String> = (1..=self.columns.len()).map(|i| format!("r{i}")).collect();
+        format!(
+            "WITH vx AS ({vertices}), ex AS ({edges}) SELECT {} FROM ({}) g",
+            names.join(", "),
+            selects.join(" UNION ALL ")
+        )
+    }
+
+    fn postgres_one(&self, counts: &[u32]) -> String {
+        let mut from: Vec<String> = Vec::new();
+        let mut cond: Vec<String> = Vec::new();
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        let mut n = 0;
+        let mut counts = counts.iter();
+        // A new alias, or the one of a name.
+        let mut alias = |name: Option<&String>,
+                         edge: bool,
+                         from: &mut Vec<String>,
+                         names: &mut BTreeMap<String, String>| {
+            if let Some(a) = name.and_then(|m| names.get(m)) {
+                return (a.clone(), false);
+            }
+            n += 1;
+            let a = format!("g{n}");
+            from.push(format!("{} {a}", if edge { "ex" } else { "vx" }));
+            if let Some(m) = name {
+                names.insert(m.clone(), a.clone());
+            }
+            (a, true)
+        };
+        let labels = |a: &str, l: &Labels, edge: bool| {
+            let tabs: Vec<String> = if edge {
+                EDGE_LABELS
+                    .iter()
+                    .filter(|(_, ls, ..)| l.holds(ls))
+                    .map(|(t, ..)| format!("'{t}'"))
+                    .collect()
+            } else {
+                VERTEX_LABELS
+                    .iter()
+                    .filter(|(_, ls)| l.holds(ls))
+                    .map(|(t, _)| format!("'{t}'"))
+                    .collect()
+            };
+            if tabs.is_empty() {
+                "false".to_owned()
+            } else {
+                format!("{a}.tab IN ({})", tabs.join(", "))
+            }
+        };
+        let same = |a: &str, b: &str| format!("({a}.tab = {b}.tab AND {a}.id = {b}.id)");
+        let same_edge = |a: &str, b: &str| format!("({a}.tab = {b}.tab AND {a}.k = {b}.k)");
+        for (mode, elems) in &self.paths {
+            let mut vs: Vec<String> = Vec::new();
+            let mut es: Vec<String> = Vec::new();
+            let first = elems.first().unwrap();
+            let (mut left, _) = alias(first.name.as_ref(), false, &mut from, &mut names);
+            vs.push(left.clone());
+            let put = |a: &str, e: &Elem, own: bool, cond: &mut Vec<String>| {
+                if let Some(l) = &e.labels {
+                    cond.push(labels(a, l, e.edge.is_some()));
+                }
+                if let (Some(f), true) = (&e.filter, own || e.name.is_some()) {
+                    cond.push(f.replace('@', a));
+                }
+            };
+            put(&left, first, true, &mut cond);
+            let mut rest = elems.iter().skip(1);
+            while let (Some(e), Some(v)) = (rest.next(), rest.next()) {
+                let (d, lo, hi) = e.edge.unwrap();
+                let quantified = (lo, hi) != (1, 1);
+                let times = if quantified {
+                    *counts.next().unwrap()
+                } else {
+                    1
+                };
+                let (right, _) = alias(v.name.as_ref(), false, &mut from, &mut names);
+                put(&right, v, true, &mut cond);
+                if times == 0 {
+                    cond.push(same(&left, &right));
+                }
+                let mut at = left.clone();
+                for i in 0..times {
+                    let name = if quantified { None } else { e.name.as_ref() };
+                    let (ea, _) = alias(name, true, &mut from, &mut names);
+                    put(&ea, e, true, &mut cond);
+                    let to = if i + 1 == times {
+                        right.clone()
+                    } else {
+                        let (m, _) = alias(None, false, &mut from, &mut names);
+                        vs.push(m.clone());
+                        m
+                    };
+                    let fwd = format!(
+                        "({ea}.st = {at}.tab AND {ea}.s = {at}.id AND {ea}.dt = {to}.tab AND {ea}.d = {to}.id)"
+                    );
+                    let back = format!(
+                        "({ea}.st = {to}.tab AND {ea}.s = {to}.id AND {ea}.dt = {at}.tab AND {ea}.d = {at}.id)"
+                    );
+                    cond.push(match d {
+                        "->" => fwd,
+                        "<-" => back,
+                        _ => format!("({fwd} OR {back})"),
+                    });
+                    es.push(ea);
+                    at = to;
+                }
+                if times > 0 {
+                    vs.push(right.clone());
+                }
+                left = right;
+            }
+            let distinct = |list: &[String], f: &dyn Fn(&str, &str) -> String, ends: bool| {
+                let mut out = Vec::new();
+                for i in 0..list.len() {
+                    for j in i + 1..list.len() {
+                        if ends && i == 0 && j + 1 == list.len() {
+                            continue;
+                        }
+                        out.push(format!(
+                            "NOT {}",
+                            f(list.get(i).unwrap(), list.get(j).unwrap())
+                        ));
+                    }
+                }
+                out
+            };
+            cond.extend(match mode.trim() {
+                "TRAIL" => distinct(&es, &same_edge, false),
+                "ACYCLIC" => distinct(&vs, &same, false),
+                "SIMPLE PATH" => distinct(&vs, &same, true),
+                _ => Vec::new(),
+            });
+        }
+        if let Some(f) = &self.filter {
+            cond.push(f.clone());
+        }
+        let columns: Vec<String> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let (var, p) = c.split_once('.').unwrap();
+                format!("{}.{p} AS r{}", names.get(var).unwrap(), i + 1)
+            })
+            .collect();
+        let rewrite = |s: &str| {
+            // Names in filters, as aliases.
+            let mut s = s.to_owned();
+            for (m, a) in &names {
+                s = s.replace(&format!("{m}."), &format!("{a}."));
+            }
+            s
+        };
+        let cond: Vec<String> = cond.iter().map(|c| rewrite(c)).collect();
+        format!(
+            "SELECT {} FROM {} WHERE {}",
+            columns.join(", "),
+            from.join(", "),
+            if cond.is_empty() {
+                "true".to_owned()
+            } else {
+                cond.join(" AND ")
+            }
+        )
+    }
+}
+
+#[test]
+fn graphs_against_postgresql() {
+    let conn = std::env::var("KONTOR_DIFF_PG").ok();
+    let first: u64 = std::env::var("KONTOR_DIFF_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let queries: usize = std::env::var("KONTOR_DIFF_QUERIES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(400);
+    let mut rng = Rng(first);
+    let mut db = Db::default();
+    db.run("CREATE KEYSPACE gr").unwrap();
+    let mut statements: Vec<String> = GRAPH_SCHEMA.iter().map(|s| (*s).to_owned()).collect();
+    statements.extend(graph_data(&mut rng));
+    for s in &statements {
+        db.run(s).unwrap();
+    }
+    let place = Place {
+        domain: DomainId::from_bytes([0; 16]),
+        partition: PartitionId::from_bytes([0; 16]),
+    };
+    db.catalog
+        .apply(&kontor_sql::parse(GRAPH).unwrap(), Some(place))
+        .unwrap();
+    let Some(conn) = conn else {
+        // Without PostgreSQL, the patterns still have to run.
+        for _ in 0..queries {
+            let sql = graph_pattern(&mut rng).kontor();
+            assert!(matches!(kontor(&mut db, &sql), Answer::Rows(_)), "{sql}");
+        }
+        eprintln!("KONTOR_DIFF_PG is not set: graphs only ran here");
+        return;
+    };
+    let mut script = String::from(
+        "DROP SCHEMA IF EXISTS gr CASCADE; CREATE SCHEMA gr; SET client_min_messages = warning;\n",
+    );
+    for s in &statements {
+        script.push_str(s);
+        script.push_str(";\n");
+    }
+    let out = Command::new("psql")
+        .args([
+            conn.as_str(),
+            "-X",
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            &script,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut run = Run {
+        other: "postgresql",
+        checked: 0,
+        failures: Vec::new(),
+        lenient: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let mut rows = 0;
+    for i in 0..queries {
+        let p = graph_pattern(&mut rng);
+        let n = p.columns.len();
+        let (mine, theirs) = (wrapped(&p.kontor(), n), wrapped(&p.postgres(), n));
+        let (a, b) = (kontor(&mut db, &mine), postgres_long(&conn, &theirs));
+        run.checked += 1;
+        match &a {
+            Answer::Rows(r) => rows += r.len(),
+            // Every generated pattern is one that both engines run.
+            // Patterns that would be too many joins are refused.
+            Answer::Failed(e) if e == "Range" => {
+                run.lenient.push(format!("#{i} {mine}\n  kontor: {e}"));
+                continue;
+            }
+            Answer::Failed(e) => run
+                .failures
+                .push(format!("#{i} {mine}\n  failed: {e}\n  postgresql: {b:?}")),
+        }
+        if !agree(&a, &b) {
+            run.failures.push(format!(
+                "#{i} {mine}\n  as joins: {theirs}\n  kontor: {a:?}\n  postgresql: {b:?}"
+            ));
+        }
+    }
+    eprintln!("graph patterns matched {rows} rows in all");
+    report(&run);
 }

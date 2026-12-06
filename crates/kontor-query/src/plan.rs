@@ -63,6 +63,10 @@ pub struct Plan {
     pub columns: Vec<String>,
     /// The rows it needs.
     pub scans: Vec<Scan>,
+    /// For each scan the query plans, which of `scans` it reads: a query
+    /// that reads the same range twice, as each join of `GRAPH_TABLE` does,
+    /// loads it once. Empty when each reads its own.
+    shared: Vec<usize>,
     steps: Vec<Step>,
     write: Option<Write>,
 }
@@ -164,9 +168,34 @@ impl Plan {
         for s in &mut scans {
             s.narrow(catalog.table(&s.table)?);
         }
+        // Reads of one range, once.
+        let mut shared = Vec::new();
+        if write.is_none() {
+            let mut unique: Vec<Scan> = Vec::new();
+            for s in scans {
+                let same = |u: &Scan| {
+                    u.table == s.table
+                        && u.sealed == s.sealed
+                        && u.lo == s.lo
+                        && u.hi == s.hi
+                        && u.via == s.via
+                };
+                if let Some(i) = unique.iter().position(same) {
+                    shared.push(i);
+                } else {
+                    shared.push(unique.len());
+                    unique.push(s);
+                }
+            }
+            if shared.iter().enumerate().all(|(i, j)| i == *j) {
+                shared.clear();
+            }
+            scans = unique;
+        }
         Ok(Self {
             columns,
             scans,
+            shared,
             steps,
             write,
         })
@@ -247,7 +276,12 @@ impl Plan {
     /// The resulting rows, or for a write the rows it is about. `loaded` has the
     /// rows for each scan.
     pub fn rows(&self, loaded: &[Vec<Row>]) -> Result<Vec<Row>, QueryError> {
-        run(&self.steps, None, loaded)
+        if self.shared.is_empty() {
+            return run(&self.steps, None, loaded);
+        }
+        let each = self.shared.iter().map(|i| loaded.get(*i).cloned());
+        let each: Option<Vec<Vec<Row>>> = each.collect();
+        run(&self.steps, None, &each.ok_or(QueryError::Corrupt)?)
     }
 
     /// What a write changes. `loaded` has the rows for each scan.
@@ -729,6 +763,19 @@ impl Planner<'_> {
     /// Notes which rows `e` can be true for. It is never true for nulls, so this
     /// works for the right side of a left join too.
     fn narrow(&mut self, e: &Expr, open: &[(usize, usize)]) {
+        // Columns of one type that the conjunction says are equal: what
+        // narrows one narrows the others.
+        let mut equal: Vec<(usize, usize)> = Vec::new();
+        for part in parts(e) {
+            if let Expr::Call(Op::Eq, args) = part
+                && let [Expr::Cell(0, a), Expr::Cell(0, b)] = args.as_slice()
+                && a != b
+                && let (Some(ta), Some(tb)) = (self.cell_type(*a, open), self.cell_type(*b, open))
+                && ta == tb
+            {
+                equal.push((*a, *b));
+            }
+        }
         for part in parts(e) {
             let Expr::Call(op, args) = part else { continue };
             let (op, side, v) = match args.as_slice() {
@@ -752,27 +799,61 @@ impl Planner<'_> {
                 }
                 continue;
             };
-            let cell = *cell;
-            let from = open.iter().filter(|(_, start)| *start <= cell);
-            let Some((scan, start)) = from.max_by_key(|(_, start)| *start) else {
+            if !known {
                 continue;
-            };
-            let Some(scan) = self.scans.get_mut(*scan) else {
-                continue;
-            };
-            let i = cell.saturating_sub(*start);
-            let t = self.catalog.table(&scan.table).ok();
-            let column = t.and_then(|t| t.schema.columns.get(i));
-            // As the column stores it. Rounding keeps the range wide enough,
-            // and the filter still runs. Intervals and arrays are stored in an
-            // order that is not SQL's.
-            let stored = column
-                .filter(|c| !matches!(c.ty, Type::Interval | Type::Array(_) | Type::Json))
-                .and_then(|c| fit(&c.ty, v.clone()).ok())
-                .filter(|v| *v != Value::Null);
-            if let (true, Some(v)) = (known, stored) {
-                scan.bounds.push((i, op, v));
             }
+            // The cell and those equal to it.
+            let mut cells = vec![*cell];
+            let mut at = 0;
+            while let Some(c) = cells.get(at).copied() {
+                for (a, b) in &equal {
+                    for (x, y) in [(a, b), (b, a)] {
+                        if *x == c && !cells.contains(y) {
+                            cells.push(*y);
+                        }
+                    }
+                }
+                at = at.saturating_add(1);
+            }
+            for cell in cells {
+                self.narrow_cell(cell, op, v, open);
+            }
+        }
+    }
+
+    /// The scan and column a cell is, among the open scans.
+    fn column_of(&self, cell: usize, open: &[(usize, usize)]) -> Option<(usize, usize)> {
+        let from = open.iter().filter(|(_, start)| *start <= cell);
+        let (scan, start) = from.max_by_key(|(_, start)| *start)?;
+        Some((*scan, cell.saturating_sub(*start)))
+    }
+
+    /// The type of the column a cell is, if it is one of an open scan.
+    fn cell_type(&self, cell: usize, open: &[(usize, usize)]) -> Option<Type> {
+        let (scan, i) = self.column_of(cell, open)?;
+        let t = self.catalog.table(&self.scans.get(scan)?.table).ok()?;
+        t.schema.columns.get(i).map(|c| c.ty.clone())
+    }
+
+    /// Notes that a cell is compared with a value.
+    fn narrow_cell(&mut self, cell: usize, op: Op, v: &Value, open: &[(usize, usize)]) {
+        let Some((scan, i)) = self.column_of(cell, open) else {
+            return;
+        };
+        let Some(scan) = self.scans.get_mut(scan) else {
+            return;
+        };
+        let t = self.catalog.table(&scan.table).ok();
+        let column = t.and_then(|t| t.schema.columns.get(i));
+        // As the column stores it. Rounding keeps the range wide enough,
+        // and the filter still runs. Intervals and arrays are stored in an
+        // order that is not SQL's.
+        let stored = column
+            .filter(|c| !matches!(c.ty, Type::Interval | Type::Array(_) | Type::Json))
+            .and_then(|c| fit(&c.ty, v.clone()).ok())
+            .filter(|v| *v != Value::Null);
+        if let Some(v) = stored {
+            scan.bounds.push((i, op, v));
         }
     }
 
@@ -858,6 +939,17 @@ impl Planner<'_> {
             }
             IrStep::From(q, name) => {
                 let q = self.query(q, outer)?;
+                let named = |c: &String| format!("{name}.{}", last(c));
+                Ok(Planned {
+                    columns: q.columns.iter().map(named).collect(),
+                    steps: vec![Step::From(q.steps)],
+                    open: Vec::new(),
+                })
+            }
+            IrStep::Graph(t, name) => {
+                // A graph's pattern sees no outer query.
+                let q = crate::graph::lower(self.catalog, t)?;
+                let q = self.query(&q, None)?;
                 let named = |c: &String| format!("{name}.{}", last(c));
                 Ok(Planned {
                     columns: q.columns.iter().map(named).collect(),
@@ -976,7 +1068,7 @@ impl Planner<'_> {
         let scope = Scope::new(&before, outer);
         let mut open = Vec::new();
         let step = match s {
-            IrStep::Scan(..) | IrStep::Values(..) | IrStep::From(..) => {
+            IrStep::Scan(..) | IrStep::Values(..) | IrStep::From(..) | IrStep::Graph(..) => {
                 return Err(QueryError::Shape);
             }
             IrStep::Filter(e) => {

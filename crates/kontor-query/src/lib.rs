@@ -18,6 +18,7 @@ mod catalog;
 mod eval;
 mod fold;
 mod func;
+mod graph;
 mod json;
 mod plan;
 mod row;

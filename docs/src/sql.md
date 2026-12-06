@@ -520,6 +520,61 @@ makes no rows; an error in a path makes none unless the table says
 `ERROR ON ERROR`, which is not its columns' (theirs is null by default).
 Names of columns and paths have to differ.
 
+## Property graphs
+
+A property graph (SQL/PGQ, ISO/IEC 9075-16) looks at tables as vertices and
+edges. [`CREATE PROPERTY GRAPH`](#create-property-graph) says which tables
+are which; `GRAPH_TABLE` in `FROM` finds paths through them.
+
+```sql
+SELECT * FROM GRAPH_TABLE (social.g
+  MATCH (a IS person WHERE a.name = 'Ann')-[k IS knows]->{1,2}(b IS person),
+        (b)-[IS lives_in]->(c IS city)
+  WHERE b.age > 30
+  COLUMNS (b.name, c.name AS city)
+) AS friends;
+```
+
+```text
+GRAPH_TABLE (graph MATCH path_pattern, ... [WHERE condition]
+             COLUMNS (expression [AS name], ...)) [[AS] alias]
+
+path_pattern:  [WALK | TRAIL | ACYCLIC | SIMPLE] [PATH | PATHS]
+               vertex [edge vertex ...]
+vertex:        ([name] [IS label_expression] [WHERE condition])
+edge:          -[...]->  <-[...]-  -[...]-  <-[...]->   ->  <-  -  <->
+               with [name] [IS label_expression] [WHERE condition] inside
+               the brackets, and after it a quantifier:
+               {n}  {m,n}  {,n}  ?
+label_expression: label | % | !e | e & e | e | e | (e)
+```
+
+A pattern matches when each of its vertices and edges is a row of one of the
+graph's tables, with the labels it asks for, and each edge's ends are the
+vertices beside it, in the direction of its arrow; `-` goes either way, and
+an edge from a vertex to itself matches it once. A name that appears twice
+is one element, so `(a)->(b)->(a)` finds cycles, and names shared between
+patterns join them. `x.p` is property `p` of element `x`: null if `x`'s
+table does not have it, an error if no table of the graph does.
+`IS label` (`:label` too) asks for a label; with no label expression, or
+`%`, any table will do.
+
+A quantifier repeats an edge, with a vertex between each: `-[e]->{1,3}`
+matches one to three edges in a row, at most 16, and `{0,n}` lets the
+vertices on either side be one vertex. The name of a quantified edge means
+each of its edges in turn, so only its own `WHERE` can use it. The path's
+mode limits what repeats: `TRAIL` matches no edge twice, `ACYCLIC` no vertex
+twice, and `SIMPLE` no vertex twice but that it may end where it starts.
+`WALK`, the default, allows anything.
+
+Each match is a row, and `GRAPH_TABLE` is like a subquery: it cannot use the
+columns before it in `FROM`, and joins with them as any source does. It
+reads the graph's tables with the reader's policies, and finds a vertex's
+edges with the edge table's keys or indexes where the pattern fixes the
+vertex's key, as `(a WHERE a.id = 3)` does. A pattern becomes one join for
+each way of picking a table for each element; one that would need more than
+4096 joins is refused, as is any query inside `GRAPH_TABLE`.
+
 ## SELECT
 
 ```text
@@ -544,8 +599,8 @@ SELECT 1 + 2, 'a' || 'b', lower('ABC');
 ```
 
 **FROM and joins.** A source is a table with an optional alias, a name from
-`WITH`, a subquery in parentheses with a required alias, or
-[`JSON_TABLE`](#json_table). An alias may be
+`WITH`, a subquery in parentheses with a required alias,
+[`JSON_TABLE`](#json_table) or [`GRAPH_TABLE`](#property-graphs). An alias may be
 followed by names for the source's columns in parentheses:
 `(VALUES (1, 'a')) AS t (id, name)`. Sources are joined with:
 
@@ -915,6 +970,51 @@ CREATE VIEW shop.big_orders (id, amount) AS
 A view is a query with a name, which queries can read as a table. It reads
 its tables with the policies of whoever queries it. It cannot be written to.
 
+### CREATE PROPERTY GRAPH
+
+```sql
+CREATE PROPERTY GRAPH social.g
+  VERTEX TABLES (
+    social.people AS person,
+    social.cities AS city LABEL city LABEL place PROPERTIES (name, pop / 1000 AS kpop)
+  )
+  EDGE TABLES (
+    social.knows
+      SOURCE KEY (a) REFERENCES person (id)
+      DESTINATION KEY (b) REFERENCES person (id)
+      LABEL knows PROPERTIES (since),
+    social.lives AS lives_in SOURCE person DESTINATION city NO PROPERTIES
+  );
+```
+
+```text
+CREATE PROPERTY GRAPH [IF NOT EXISTS] graph
+  {VERTEX | NODE} TABLES (element, ...)
+  [{EDGE | RELATIONSHIP} TABLES (element, ...)]
+
+element:  table [AS name] [KEY (column, ...)]
+          [SOURCE [KEY (column, ...) REFERENCES] vertex [(column, ...)]
+           DESTINATION [KEY (column, ...) REFERENCES] vertex [(column, ...)]]
+          [labels]
+labels:   [properties] | {LABEL name | DEFAULT LABEL} [properties] ...
+properties: PROPERTIES (expression [AS name], ...)
+          | PROPERTIES [ARE] ALL COLUMNS | NO PROPERTIES
+```
+
+A graph's name is a table's, and its tables are its elements, each with a
+name in the graph (the table's, by default) and a key: its primary key, or
+the columns `KEY` gives. Edge tables say which vertex table each end refers
+to, by its name in the graph, and which columns: `KEY (columns) REFERENCES
+vertex (columns)`, where the vertex's columns are its key if left out, or
+just the vertex, when the edge table has one foreign key to it for that end.
+An element has the labels it lists, or its own name as one; each label has
+the properties it lists, or all of the table's columns as they are when the
+graph is made. A property can be an expression of the row, without queries.
+Tables with a label give it properties of the same names, and properties of
+a name that are columns have one type across the graph. The tables, and the
+columns that keys, ends and properties use, cannot be dropped or renamed
+while the graph is there.
+
 ### ALTER TABLE
 
 ```sql
@@ -971,18 +1071,19 @@ the partition is not retired: other tables use it.
 ```sql
 DROP TABLE shop.sessions;
 DROP VIEW shop.big_orders;
+DROP PROPERTY GRAPH social.g;
 DROP INDEX shop.by_customer;
 DROP POLICY own ON shop.orders;
 DROP KEYSPACE shop;
 ```
 
 `DROP TABLE` removes a table from the schema; its rows can no longer be
-queried. A table that another's foreign key refers to, or that a view reads,
-stays. A keyspace must be empty to go. Only `RESTRICT` is supported, and is
+queried. A table that another's foreign key refers to, or that a view or
+property graph reads, stays. A keyspace must be empty to go. Only `RESTRICT` is supported, and is
 the default.
 
-`IF NOT EXISTS` after `CREATE KEYSPACE`, `CREATE TABLE`, `CREATE INDEX` and
-`CREATE VIEW`, and `IF EXISTS` after `DROP`, make a statement do nothing when
+`IF NOT EXISTS` after `CREATE KEYSPACE`, `CREATE TABLE`, `CREATE INDEX`,
+`CREATE VIEW` and `CREATE PROPERTY GRAPH`, and `IF EXISTS` after `DROP`, make a statement do nothing when
 what it would create is there, or what it would remove is not.
 
 ## Not supported yet
@@ -997,8 +1098,13 @@ Each of these is refused by the parser or the planner:
 - `JSON_ARRAY` of a query; `FORMAT JSON` outside the columns of
   `JSON_TABLE`; `JSON_TABLE`'s `PLAN` clauses; PostgreSQL's
   other JSON operators and functions, such as `@>`, `?` and `jsonb_set`.
-- Graph (SQL/PGQ), time-series and vector queries
+- Time-series and vector queries
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
+- In graphs: `ALTER PROPERTY GRAPH`; unbounded quantifiers (`*`, `+`,
+  `{m,}`); quantified and parenthesized path patterns other than single
+  edges; path variables, `ANY`, `ALL` and `SHORTEST`; `~[...]~` edges;
+  `ONE ROW PER`; `x.*` in `COLUMNS`; `GRAPH_TABLE` that uses the columns
+  before it.
 - `SIMILAR TO`, regular expressions; `SELECT ... FOR UPDATE`;
   `FETCH ... WITH TIES`.
 - `DEFAULT` among an insert's values, `ON CONFLICT ON CONSTRAINT`,

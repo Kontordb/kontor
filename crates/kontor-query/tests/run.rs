@@ -48,6 +48,8 @@ impl Db {
                 | Statement::CreatePolicy(_)
                 | Statement::CreateIndex(_)
                 | Statement::AlterTable(..)
+                | Statement::CreateGraph(_)
+                | Statement::DropGraph(_)
         );
         if ddl {
             let place = Place {
@@ -217,6 +219,17 @@ fn loads_only_what_it_needs() {
             "SELECT * FROM (SELECT * FROM s.people LIMIT 1) p WHERE id = 3",
             3,
         ),
+        // One range, read twice, is loaded once.
+        ("SELECT * FROM s.people a JOIN s.people b ON a.id = b.id", 3),
+        // What narrows one side of an equality narrows the other.
+        (
+            "SELECT * FROM s.people a, s.people b WHERE a.id = b.id AND a.id = 1",
+            1,
+        ),
+        (
+            "SELECT * FROM s.people a, s.orders o WHERE a.id = o.person AND a.id > 2",
+            3,
+        ),
     ] {
         db.run(sql, &[]).unwrap();
         assert_eq!(db.loaded, want, "{sql}");
@@ -322,6 +335,16 @@ fn policies_apply_everywhere() {
     db.check(
         "SELECT 0 UNION ALL SELECT id FROM s.notes WHERE id < 3",
         &[&[Int(0)], &[Int(1)]],
+    );
+    // Nor does a graph over it.
+    db.run(
+        "CREATE PROPERTY GRAPH s.g VERTEX TABLES (s.notes) EDGE TABLES (s.notes AS self SOURCE KEY (id) REFERENCES notes DESTINATION KEY (id) REFERENCES notes)",
+        &[],
+    )
+    .unwrap();
+    db.check(
+        "SELECT * FROM GRAPH_TABLE (s.g MATCH (n)-[e IS self]->(m) COLUMNS (n.id))",
+        mine,
     );
     // The name that a query gives the table changes nothing.
     db.check(
@@ -1312,4 +1335,166 @@ fn json_values() {
         assert_eq!(db.fails(sql), QueryError::InUse("docs".into()), "{sql}");
     }
     db.run("ALTER TABLE f.docs DROP COLUMN k", &[]).unwrap();
+}
+
+fn social() -> Db {
+    Db::new(&[
+        "CREATE KEYSPACE g",
+        "CREATE TABLE g.person (id INT PRIMARY KEY, name TEXT NOT NULL, age INT)",
+        "CREATE TABLE g.city (id INT PRIMARY KEY, name TEXT)",
+        "CREATE TABLE g.knows (a INT REFERENCES g.person, b INT REFERENCES g.person, since INT, PRIMARY KEY (a, b))",
+        "CREATE TABLE g.lives (p INT PRIMARY KEY REFERENCES g.person, c INT REFERENCES g.city)",
+        "INSERT INTO g.person VALUES (1, 'Ann', 30), (2, 'Bo', 25), (3, 'Cy', NULL), (4, 'Di', 40)",
+        "INSERT INTO g.city VALUES (10, 'Oslo'), (20, 'Rome')",
+        "INSERT INTO g.knows VALUES (1, 2, 2020), (2, 3, 2021), (3, 1, 2022), (1, 4, 2019), (4, 4, 2023)",
+        "INSERT INTO g.lives VALUES (1, 10), (2, 20), (3, 10)",
+        "CREATE PROPERTY GRAPH g.social \
+         VERTEX TABLES (g.person, g.city LABEL place DEFAULT LABEL) \
+         EDGE TABLES ( \
+           g.knows KEY (a, b) SOURCE KEY (a) REFERENCES person (id) DESTINATION KEY (b) REFERENCES person (id), \
+           g.lives AS lives SOURCE person DESTINATION city NO PROPERTIES)",
+    ])
+}
+
+#[test]
+fn graph_tables() {
+    let mut db = social();
+    let q = |m: &str, c: &str| {
+        format!("SELECT * FROM GRAPH_TABLE (g.social MATCH {m} COLUMNS ({c})) t")
+    };
+    for (sql, want) in [
+        (
+            q("(a IS person)-[k IS knows]->(b IS person)", "a.name AS a, b.name AS b, k.since"),
+            "Ann|Bo|2020\nAnn|Di|2019\nBo|Cy|2021\nCy|Ann|2022\nDi|Di|2023",
+        ),
+        (
+            q("(a)<-[k]-(b WHERE b.name = 'Ann')", "a.name, a.id"),
+            "Bo|2\nDi|4\nOslo|10",
+        ),
+        (
+            q("(a IS person WHERE a.id = 4)-[k IS knows]-(b)", "b.name, k.since"),
+            "Ann|2019\nDi|2023",
+        ),
+        (
+            q("(a IS person WHERE a.id = 4)-(b)", "b.name, b.id"),
+            "Ann|1\nDi|4",
+        ),
+        (
+            q("(a IS person WHERE a.id = 1)-[IS knows]->{1,3}(b)", "b.name, a.id"),
+            "Ann|1\nBo|1\nCy|1\nDi|1\nDi|1\nDi|1",
+        ),
+        (
+            q("TRAIL (a IS person WHERE a.id = 1)-[IS knows]->{1,3}(b)", "b.name, a.id"),
+            "Ann|1\nBo|1\nCy|1\nDi|1\nDi|1",
+        ),
+        (
+            q("ACYCLIC PATH (a IS person WHERE a.id = 1)-[IS knows]->{1,3}(b)", "b.name, a.id"),
+            "Bo|1\nCy|1\nDi|1",
+        ),
+        (
+            q("SIMPLE (a IS person WHERE a.id = 1)-[IS knows]->{1,3}(b)", "b.name, a.id"),
+            "Ann|1\nBo|1\nCy|1\nDi|1",
+        ),
+        (
+            q("(a IS person WHERE a.id = 2)-[IS knows]->{0,1}(b)", "b.name, a.id"),
+            "Bo|2\nCy|2",
+        ),
+        (
+            q("(a IS person WHERE a.id = 2)-[k IS knows WHERE k.since > 2020]->{,2}(b)", "b.name, a.id"),
+            "Ann|2\nBo|2\nCy|2",
+        ),
+        (
+            q("(a IS person)-[IS knows]->(b IS person), (b)-[IS lives]->(c IS place)", "a.name AS who, c.name AS city, b.name"),
+            "Ann|Rome|Bo\nBo|Oslo|Cy\nCy|Oslo|Ann",
+        ),
+        (
+            q("(x IS person|city)", "x.name, x.age"),
+            "Ann|30\nBo|25\nCy|NULL\nDi|40\nOslo|NULL\nRome|NULL",
+        ),
+        (q("(x IS !person)", "x.name, x.id"), "Oslo|10\nRome|20"),
+        (q("(x IS place & !city)", "x.name, x.id"), ""),
+        (
+            q("(x IS %)", "x.name, x.id"),
+            "Ann|1\nBo|2\nCy|3\nDi|4\nOslo|10\nRome|20",
+        ),
+        (q("(a)-[IS knows]->(b)-[IS knows]->(a)", "a.name, b.name AS b"), "Di|Di"),
+        (
+            q("(a)-[IS knows]->(b)-[IS knows]->(c)-[IS knows]->(a)", "a.name, b.name AS b, c.name AS c"),
+            "Ann|Bo|Cy\nBo|Cy|Ann\nCy|Ann|Bo\nDi|Di|Di",
+        ),
+        (
+            "SELECT t.n, p.age FROM GRAPH_TABLE (g.social MATCH (a IS person)-[k IS knows]->(b) WHERE k.since > 2020 COLUMNS (b.name AS n, b.id AS id)) t JOIN g.person p ON p.id = t.id ORDER BY 1".to_owned(),
+            "Ann|30\nCy|NULL\nDi|40",
+        ),
+        (
+            "SELECT count(*) FROM GRAPH_TABLE (g.social MATCH (a IS city)-[e]->(b) COLUMNS (a.id))".to_owned(),
+            "0",
+        ),
+    ] {
+        let mut rows = db.show(&sql);
+        rows.sort();
+        assert_eq!(rows.join("\n"), want, "{sql}");
+    }
+    // The pattern fixes the start, and so the edges' key range.
+    db.show("SELECT * FROM GRAPH_TABLE (g.social MATCH (a IS person WHERE a.id = 1)-[k IS knows]->(b IS person) COLUMNS (b.name))");
+    assert_eq!(db.loaded, 1 + 2 + 4);
+    for (sql, want) in [
+        ("DROP TABLE g.knows", QueryError::InUse("social".into())),
+        (
+            "ALTER TABLE g.person DROP COLUMN age",
+            QueryError::InUse("social".into()),
+        ),
+        (
+            "ALTER TABLE g.knows RENAME COLUMN a TO x",
+            QueryError::InUse("social".into()),
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g.social MATCH (a)-[k]->{1,2}(b) COLUMNS (k.since))",
+            QueryError::Shape,
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g.social MATCH (a) COLUMNS (a.nope))",
+            QueryError::Unknown("nope".into()),
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g.social MATCH (a) COLUMNS (b.name))",
+            QueryError::Unknown("b".into()),
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g.social MATCH (a)-[a]->(b) COLUMNS (b.name))",
+            QueryError::Ambiguous("a".into()),
+        ),
+        (
+            "SELECT * FROM GRAPH_TABLE (g.nope MATCH (a) COLUMNS (a.name))",
+            QueryError::Unknown("nope".into()),
+        ),
+        (
+            "CREATE PROPERTY GRAPH g.bad VERTEX TABLES (g.person) EDGE TABLES (g.knows SOURCE person DESTINATION person)",
+            QueryError::Ambiguous("person".into()),
+        ),
+        (
+            "CREATE PROPERTY GRAPH g.bad VERTEX TABLES (g.person) EDGE TABLES (g.lives SOURCE person DESTINATION city)",
+            QueryError::Unknown("city".into()),
+        ),
+        (
+            "CREATE PROPERTY GRAPH g.social VERTEX TABLES (g.person)",
+            QueryError::Exists("social".into()),
+        ),
+        (
+            "CREATE PROPERTY GRAPH g.bad VERTEX TABLES (g.person LABEL x PROPERTIES (name AS n), g.city LABEL x PROPERTIES (id AS n))",
+            QueryError::Type,
+        ),
+        (
+            "CREATE PROPERTY GRAPH g.bad VERTEX TABLES (g.person LABEL x PROPERTIES (name), g.city LABEL x PROPERTIES (id))",
+            QueryError::Shape,
+        ),
+    ] {
+        assert_eq!(db.fails(sql), want, "{sql}");
+    }
+    db.run("DROP PROPERTY GRAPH g.social", &[]).unwrap();
+    db.run("DROP TABLE g.lives", &[]).unwrap();
+    assert_eq!(
+        db.fails("SELECT * FROM GRAPH_TABLE (g.social MATCH (a) COLUMNS (a.name))"),
+        QueryError::Unknown("social".into())
+    );
 }

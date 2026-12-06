@@ -10,10 +10,11 @@ use core::mem;
 use kontor_ir::path::Path;
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
-    Action, Aggregate, Alter, Bound, Column, Conflict, Enforced, Expr, Fold, Frame, Index, Ir as _,
-    Join, JsonKind, JsonQuery, JsonSpec, JsonTable, Named, Node, OnFail, Op, Order, Policy, Query,
-    Recursive, RefAction, Reference, Schema, Seal, Statement, Step, Table, TableColumn, Type, Unit,
-    Value, View, Window, Wrapper,
+    Action, Aggregate, Alter, Bound, Column, Conflict, Direction, ElementPattern, ElementTable,
+    End, Enforced, Expr, Fold, Frame, Graph, GraphTable, Index, Ir as _, Join, JsonKind, JsonQuery,
+    JsonSpec, JsonTable, Label, LabelExpr, MAX_REPEAT, Named, Node, OnFail, Op, Order, PathMode,
+    PathPattern, Policy, Query, Recursive, RefAction, Reference, Schema, Seal, Statement, Step,
+    Table, TableColumn, Type, Unit, Value, View, Window, Wrapper,
 };
 
 use crate::SqlError;
@@ -358,6 +359,12 @@ impl Parser {
                 }),
             ));
         }
+        if self.word("property") {
+            self.need("graph")?;
+            let quietly = self.if_not_exists()?;
+            let s = self.graph().map(Statement::CreateGraph)?;
+            return Ok(quiet(quietly, s));
+        }
         if self.word("keyspace") {
             let quietly = self.if_not_exists()?;
             let name = self.name()?;
@@ -395,7 +402,7 @@ impl Parser {
         if self.word("policy") {
             return self.policy().map(Statement::CreatePolicy);
         }
-        Err(self.error("keyspace, table, view, partition, policy or index"))
+        Err(self.error("keyspace, table, view, property graph, partition, policy or index"))
     }
 
     /// `INSERT`, `UPDATE` or `DELETE`, before any `RETURNING`.
@@ -481,11 +488,14 @@ impl Parser {
 
     /// What follows `DROP`.
     fn drop(&mut self) -> Result<Statement, SqlError> {
-        let what = self.error("table, view, keyspace, index or policy");
+        let what = self.error("table, view, property graph, keyspace, index or policy");
         let Token::Word(kind) = self.peek().clone() else {
             return Err(what);
         };
         self.skip();
+        if kind == "property" {
+            self.need("graph")?;
+        }
         let quietly = if self.word("if") {
             self.need("exists")?;
             true
@@ -495,6 +505,7 @@ impl Parser {
         let s = match kind.as_str() {
             "table" => Statement::DropTable(self.table()?),
             "view" => Statement::DropView(self.table()?),
+            "property" => Statement::DropGraph(self.table()?),
             "keyspace" => Statement::DropKeyspace(self.name()?),
             "index" => Statement::DropIndex(self.table()?),
             "policy" => {
@@ -1300,7 +1311,342 @@ impl Parser {
         }
     }
 
+    /// What follows `CREATE PROPERTY GRAPH [IF NOT EXISTS]`.
+    fn graph(&mut self) -> Result<Graph, SqlError> {
+        let name = self.table()?;
+        if !(self.word("vertex") || self.word("node")) {
+            return Err(self.error("vertex tables"));
+        }
+        self.need("tables")?;
+        let vertices = self.parens(|p| p.list(|p| p.element_table(false)))?;
+        let edges = if self.word("edge") || self.word("relationship") {
+            self.need("tables")?;
+            self.parens(|p| p.list(|p| p.element_table(true)))?
+        } else {
+            Vec::new()
+        };
+        Ok(Graph {
+            name,
+            vertices,
+            edges,
+        })
+    }
+
+    /// A vertex or edge table of `CREATE PROPERTY GRAPH`.
+    fn element_table(&mut self, edge: bool) -> Result<ElementTable, SqlError> {
+        let table = self.table()?;
+        let clause = |p: &Self| {
+            ["key", "source", "label", "properties", "no"]
+                .iter()
+                .any(|w| p.is(w))
+                || p.is("default")
+        };
+        let alias = if self.word("as") {
+            self.name()?
+        } else if clause(self) {
+            table.name.clone()
+        } else {
+            self.maybe_name().unwrap_or_else(|| table.name.clone())
+        };
+        let key = if self.word("key") {
+            self.names()?
+        } else {
+            Vec::new()
+        };
+        let ends = if edge {
+            self.need("source")?;
+            let from = self.edge_end()?;
+            self.need("destination")?;
+            Some((from, self.edge_end()?))
+        } else {
+            None
+        };
+        let mut labels = Vec::new();
+        loop {
+            let name = if self.word("label") {
+                self.name()?
+            } else if self.word("default") {
+                self.need("label")?;
+                alias.clone()
+            } else if labels.is_empty() && (self.is("properties") || self.is("no")) {
+                alias.clone()
+            } else {
+                break;
+            };
+            labels.push(Label {
+                name,
+                properties: self.properties()?,
+            });
+        }
+        if labels.is_empty() {
+            labels.push(Label {
+                name: alias.clone(),
+                properties: None,
+            });
+        }
+        Ok(ElementTable {
+            table,
+            alias,
+            key,
+            labels,
+            ends,
+        })
+    }
+
+    /// `[KEY (columns) REFERENCES] vertex [(columns)]`: with no columns, the
+    /// foreign key to the vertex table or its key says them.
+    fn edge_end(&mut self) -> Result<End, SqlError> {
+        let columns = if self.word("key") {
+            let c = self.names()?;
+            self.need("references")?;
+            c
+        } else {
+            Vec::new()
+        };
+        let vertex = self.name()?;
+        let references = if matches!(self.peek(), Token::Symbol("(")) {
+            self.names()?
+        } else {
+            Vec::new()
+        };
+        Ok(End {
+            columns,
+            vertex,
+            references,
+        })
+    }
+
+    /// A label's properties: `None` for all of the table's columns.
+    fn properties(&mut self) -> Result<Option<Vec<Named>>, SqlError> {
+        if self.word("no") {
+            self.need("properties")?;
+            return Ok(Some(Vec::new()));
+        }
+        if !self.word("properties") {
+            return Ok(None);
+        }
+        self.word("are");
+        if self.word("all") {
+            self.need("columns")?;
+            return Ok(None);
+        }
+        self.parens(|p| {
+            p.list(|p| {
+                let at = p.error("AS and a name");
+                let e = p.plain_expr()?;
+                match (p.alias()?, &e) {
+                    (Some(name), _) => Ok((name, e)),
+                    (None, Expr::Column(c)) => Ok((last(c).to_owned(), e)),
+                    (None, _) => Err(at),
+                }
+            })
+        })
+        .map(Some)
+    }
+
+    /// `GRAPH_TABLE (graph MATCH ... [WHERE ...] COLUMNS (...))`, after
+    /// `GRAPH_TABLE`.
+    fn graph_table(&mut self) -> Result<GraphTable, SqlError> {
+        self.parens(|p| {
+            let graph = p.table()?;
+            p.need("match")?;
+            let mut names = Vec::new();
+            let paths = p.list(|p| p.path_pattern(&mut names))?;
+            let filter = p.filter()?;
+            p.need("columns")?;
+            let mut n = 0u32;
+            let columns = p.parens(|p| {
+                p.list(|p| {
+                    n = n.saturating_add(1);
+                    let e = p.plain_expr()?;
+                    let name = p.alias()?.unwrap_or_else(|| match &e {
+                        Expr::Column(c) => last(c).to_owned(),
+                        _ => format!("column{n}"),
+                    });
+                    Ok((name, e))
+                })
+            })?;
+            Ok(GraphTable {
+                graph,
+                paths,
+                filter,
+                columns,
+            })
+        })
+    }
+
+    /// A path pattern of `MATCH`. `names` has the names of the quantified
+    /// edges, which name each edge they match, and so cannot be used again.
+    fn path_pattern(&mut self, names: &mut Vec<String>) -> Result<PathPattern, SqlError> {
+        let mode = [
+            ("walk", PathMode::Walk),
+            ("trail", PathMode::Trail),
+            ("acyclic", PathMode::Acyclic),
+            ("simple", PathMode::Simple),
+        ]
+        .into_iter()
+        .find(|(w, _)| self.word(w));
+        if mode.is_some() && !self.word("path") {
+            self.word("paths");
+        }
+        let mode = mode.map_or(PathMode::Walk, |(_, m)| m);
+        let mut elements = vec![self.element(None, names)?];
+        loop {
+            let direction = if self.symbol("->") {
+                Some((Direction::Right, false))
+            } else if self.symbol("<") {
+                if self.symbol("->") {
+                    Some((Direction::Any, false))
+                } else {
+                    self.expect("-")?;
+                    Some((Direction::Left, true))
+                }
+            } else if self.symbol("-") {
+                Some((Direction::Any, true))
+            } else {
+                None
+            };
+            let Some((d, open)) = direction else { break };
+            let mut edge = if open && matches!(self.peek(), Token::Symbol("[")) {
+                let left = d == Direction::Left;
+                self.skip();
+                let e = self.element(Some(d), names)?;
+                self.expect("]")?;
+                let d = if self.symbol("->") {
+                    if left {
+                        Direction::Any
+                    } else {
+                        Direction::Right
+                    }
+                } else {
+                    self.expect("-")?;
+                    d
+                };
+                ElementPattern {
+                    edge: Some((d, 1, 1)),
+                    ..e
+                }
+            } else {
+                ElementPattern {
+                    name: None,
+                    label: LabelExpr::Any,
+                    filter: Expr::Value(Value::Bool(true)),
+                    edge: Some((d, 1, 1)),
+                }
+            };
+            if let Some((lo, hi)) = self.quantifier()? {
+                if let Some(name) = &edge.name {
+                    if names.contains(name) {
+                        return Err(self.error("a name used only once"));
+                    }
+                    names.push(name.clone());
+                }
+                edge.edge = edge.edge.map(|(d, _, _)| (d, lo, hi));
+            }
+            elements.push(edge);
+            elements.push(self.element(None, names)?);
+        }
+        Ok(PathPattern { mode, elements })
+    }
+
+    /// `{m,n}`, `{n}`, `{,n}` or `?`: at least and at most how many times.
+    fn quantifier(&mut self) -> Result<Option<(u32, u32)>, SqlError> {
+        if self.symbol("?") {
+            return Ok(Some((0, 1)));
+        }
+        if !self.symbol("{") {
+            return Ok(None);
+        }
+        let at = self.error("a bound, at most 16");
+        let small = |p: &mut Self| -> Result<u32, SqlError> {
+            u32::try_from(p.count()?)
+                .ok()
+                .filter(|n| *n <= MAX_REPEAT)
+                .ok_or(at)
+        };
+        let lo = if matches!(self.peek(), Token::Symbol(",")) {
+            0
+        } else {
+            small(self)?
+        };
+        let hi = if self.symbol(",") { small(self)? } else { lo };
+        self.expect("}")?;
+        if lo > hi || hi == 0 {
+            return Err(at);
+        }
+        Ok(Some((lo, hi)))
+    }
+
+    /// A vertex pattern in parentheses, or what is in the brackets of an
+    /// edge pattern.
+    fn element(
+        &mut self,
+        edge: Option<Direction>,
+        names: &[String],
+    ) -> Result<ElementPattern, SqlError> {
+        if edge.is_none() {
+            self.expect("(")?;
+        }
+        let at = self.error("a name not used for a quantified edge");
+        let name = self.maybe_name();
+        if name.as_ref().is_some_and(|n| names.contains(n)) {
+            return Err(at);
+        }
+        let label = if self.word("is") || self.symbol(":") {
+            self.label_or()?
+        } else {
+            LabelExpr::Any
+        };
+        let filter = self.filter()?;
+        if edge.is_none() {
+            self.expect(")")?;
+        }
+        Ok(ElementPattern {
+            name,
+            label,
+            filter,
+            edge: edge.map(|d| (d, 1, 1)),
+        })
+    }
+
+    fn label_or(&mut self) -> Result<LabelExpr, SqlError> {
+        let mut e = self.label_and()?;
+        while self.symbol("|") {
+            e = LabelExpr::Or(Box::new(e), Box::new(self.label_and()?));
+        }
+        Ok(e)
+    }
+
+    fn label_and(&mut self) -> Result<LabelExpr, SqlError> {
+        let mut e = self.label_not()?;
+        while self.symbol("&") {
+            e = LabelExpr::And(Box::new(e), Box::new(self.label_not()?));
+        }
+        Ok(e)
+    }
+
+    fn label_not(&mut self) -> Result<LabelExpr, SqlError> {
+        self.deeper(|p| {
+            if p.symbol("!") {
+                return Ok(LabelExpr::Not(Box::new(p.label_not()?)));
+            }
+            if p.symbol("%") {
+                return Ok(LabelExpr::Any);
+            }
+            if matches!(p.peek(), Token::Symbol("(")) {
+                return p.parens(Self::label_or);
+            }
+            p.name().map(LabelExpr::Label)
+        })
+    }
+
     fn source(&mut self) -> Result<Step, SqlError> {
+        if self.is("graph_table") && matches!(self.ahead(1), Token::Symbol("(")) {
+            self.skip();
+            let t = self.graph_table()?;
+            let name = self.alias()?.unwrap_or_else(|| "graph_table".to_owned());
+            return Ok(Step::Graph(Box::new(t), name));
+        }
         if self.is("json_table") && matches!(self.ahead(1), Token::Symbol("(")) {
             self.skip();
             let mut t = self.json_table()?;
