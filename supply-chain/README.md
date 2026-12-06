@@ -24,8 +24,8 @@ counts besides those audits:
 
 Everything else is an **exemption**: a recorded, unaudited backlog, not an
 approval. Each exemption lists only the criteria still missing. The backlog
-must be audited before the first external security review (M1 exit, spec
-doc 07). `cargo vet suggest` ranks it by size; the largest are aws-lc-sys
+must be audited before the first external security audit, which ends M2
+(spec doc 07, D-243). `cargo vet suggest` ranks it by size; the largest are aws-lc-sys
 (2.1 million lines, mostly generated bindings), ring, libc, openmls,
 fiat-crypto and syn.
 

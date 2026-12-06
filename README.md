@@ -76,7 +76,7 @@ and the witness let them in, and you run `kontor add`.
 | `kontor-ir` | `no_std` | The public query representation, a draft, with its binary and text forms (spec doc 05 §7) |
 | `kontor-sql` | `no_std` | Parser for key-value and core relational SQL (spec doc 05, D-199) |
 | `kontor-query` | `no_std` | Plans queries with their tables' policies, and runs them on decrypted rows |
-| `kontor-client` | `no_std` | Client: keys, encryption, verified reads, deterministic cross-checked rebuilds, subjects and shreds, offline writes, re-keying (spec docs 04, 14, 15 §9) |
+| `kontor-client` | `no_std` | Client: keys, encryption, verified reads, deterministic cross-checked rebuilds, subjects and shreds, transactions signed offline and sent later, re-keying (spec docs 04, 14, 15 §9) |
 | `kontor-kv` | `no_std` | Single-process engine: a client and a storage node in one, with crash recovery (`ENGINE.md`) |
 | `kontor-host-std` | `std` | Capabilities on a Unix host: file-backed `BlockStore` with `fsync` durability, OS entropy, system clocks; the composition root's building blocks (D-67) |
 | `kontor-server` | `std` | The programs: `kontor-server`, reached over TLS 1.3 with a hybrid post-quantum key exchange, and `kontor` |
