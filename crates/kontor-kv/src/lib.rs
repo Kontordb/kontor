@@ -29,7 +29,9 @@ extern crate alloc;
 mod engine;
 
 pub use engine::{Engine, Mirrors};
-pub use kontor_client::{Ack, Op, Prepared, Signer, Txn, Value, keytree, offline};
+pub use kontor_client::{
+    Ack, Op, Prepared, Refused, SignedIr, Signer, Txn, Value, keytree, offline,
+};
 pub use kontor_log::log::Rebuilt;
 pub use kontor_log::state::{Checkpoint, Flag, ShredStatus};
 pub use kontor_log::{KvError, control, domain, recovery};

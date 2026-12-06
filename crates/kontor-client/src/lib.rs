@@ -24,6 +24,8 @@ mod recovery;
 mod rekey;
 mod replay;
 mod retention;
+mod signed;
 mod tree;
 
 pub use client::{Ack, Client, Op, Opening, Prepared, Signer, Txn, Value};
+pub use signed::{Refused, SignedIr};

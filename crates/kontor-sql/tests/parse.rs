@@ -410,3 +410,70 @@ fn refuses_the_rest() {
         assert!(kontor_sql::parse(&long).is_err());
     }
 }
+
+/// The builders make the trees that SQL makes.
+#[test]
+fn builders_make_what_sql_makes() {
+    use kontor_ir::build::{col, fold, param, val};
+    use kontor_ir::{Fold, Join, Query, Table};
+    let t = || Table::new("s", "t");
+    let pairs: [(&str, Statement); 6] = [
+        (
+            "SELECT id, a + 1 AS b FROM s.t WHERE a > 2 AND NOT c IS NULL ORDER BY id DESC LIMIT 5 OFFSET 2",
+            Statement::Select(
+                Query::scan(t(), "t")
+                    .filter(col("a").greater(val(2)).and(!col("c").is_null()))
+                    .order_by(col("id"), true)
+                    .project([("id", col("id")), ("b", col("a") + val(1))])
+                    .limit(5)
+                    .offset(2),
+            ),
+        ),
+        (
+            "SELECT k, count(*) AS n FROM s.t GROUP BY k",
+            Statement::Select(
+                Query::scan(t(), "t")
+                    // SQL names the aggregates $0, $1, ...
+                    .group([("k", col("k"))], [("$0", fold(Fold::Count, []))])
+                    .project([("k", col("k")), ("n", col("$0"))]),
+            ),
+        ),
+        (
+            "SELECT t.id FROM s.t JOIN s.u ON t.id = u.id",
+            Statement::Select(
+                Query::scan(t(), "t")
+                    .join(
+                        Join::Inner,
+                        Query::scan(Table::new("s", "u"), "u"),
+                        col("t.id").equals(col("u.id")),
+                    )
+                    .project([("id", col("t.id"))]),
+            ),
+        ),
+        (
+            "INSERT INTO s.t (id, name) VALUES (1, 'a'), ($1, NULL)",
+            Statement::insert(
+                t(),
+                ["id", "name"],
+                [vec![val(1), val("a")], vec![param(1), val(None::<i64>)]],
+            ),
+        ),
+        (
+            "UPDATE s.t SET n = n * 2 WHERE id IN (1, 2)",
+            Statement::update(
+                t(),
+                [("n", col("n") * val(2))],
+                col("id").within([val(1), val(2)]),
+            ),
+        ),
+        (
+            "DELETE FROM s.t WHERE name LIKE 'a%'",
+            Statement::delete(t(), col("name").like(val("a%"))),
+        ),
+    ];
+    for (sql, built) in pairs {
+        let parsed = kontor_sql::parse(sql).unwrap();
+        assert_eq!(parsed.to_string(), built.to_string(), "{sql}");
+        assert_eq!(parsed, built, "{sql}");
+    }
+}

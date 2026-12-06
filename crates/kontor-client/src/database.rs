@@ -12,6 +12,7 @@ use core::fmt;
 
 use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::{CipherSuite, CryptoError, Label, hash};
+use kontor_ir::version::Versioned;
 use kontor_ir::{Ir as _, RefAction, Statement, Table, Type, Value};
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
@@ -124,7 +125,8 @@ impl Made {
         if let Some(p) = place {
             w.put(&p.domain.to_bytes()).put(&p.partition.to_bytes());
         }
-        w.bytes32(&s.encode())?;
+        // With its version, so that later builds read it as it was meant.
+        w.bytes32(&Versioned::new(s.clone()).encode())?;
         Ok(Self(w.finish()))
     }
 
@@ -145,7 +147,7 @@ impl Made {
 
     fn apply(&self, catalog: &mut Catalog) -> Result<(), DbError> {
         let (place, s) = self.read()?;
-        let s = Statement::decode(s).map_err(QueryError::from)?;
+        let s = Versioned::decode(s).map_err(QueryError::from)?.statement;
         Ok(catalog.apply(&s, place)?)
     }
 }

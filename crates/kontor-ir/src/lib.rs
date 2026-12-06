@@ -1,8 +1,11 @@
 //! Queries as Kontor's front-ends produce them and its clients run them (spec
-//! doc 05 §2, D-60). This is a draft: it has no compatibility guarantees yet.
+//! doc 05 §2, D-60): IR version 1.
 //!
 //! A query is a tree, written in lists headed by a name. `ir.cddl` in this
-//! crate describes them.
+//! crate describes them. Each tree has one binary form, deterministic CBOR
+//! (D-84), and a text form that converts to it losslessly (D-87). Statements
+//! travel with their version ([`version::Versioned`], D-85); [`build`]
+//! makes them in Rust.
 //!
 //! ```text
 //! (select
@@ -21,10 +24,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+pub mod build;
 pub mod json;
 pub mod path;
 mod tree;
 pub mod value;
+pub mod version;
 pub use json::Json;
 pub use tree::Node;
 pub use value::{Decimal, Float, Interval, Vector};
@@ -38,6 +43,13 @@ pub enum IrError {
     Text,
     /// The tree does not describe a query.
     Shape,
+    /// It is in a version newer than this build reads.
+    Newer,
+    /// It is in a version older than this build still reads.
+    Older,
+    /// The peer's version cannot express it, or there is no version both
+    /// read.
+    Unsupported,
 }
 
 impl fmt::Display for IrError {

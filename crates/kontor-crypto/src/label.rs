@@ -66,11 +66,13 @@ pub enum Label {
     Pass,
     /// Hash of the statements that made the domain's tables.
     Schema,
+    /// Hash of a signed statement, as the audit log records it (D-86).
+    Ir,
 }
 
 impl Label {
     /// Every label, for registry checks.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Siv,
         Self::SivKey,
         Self::SivIv,
@@ -102,6 +104,7 @@ impl Label {
         Self::HolderCheck,
         Self::Pass,
         Self::Schema,
+        Self::Ir,
     ];
 
     /// The label's registered string.
@@ -138,6 +141,7 @@ impl Label {
             Self::HolderCheck => "kontor/v1/holder-check",
             Self::Pass => "kontor/v1/pass",
             Self::Schema => "kontor/v1/schema",
+            Self::Ir => "kontor/v1/ir",
         }
     }
 }

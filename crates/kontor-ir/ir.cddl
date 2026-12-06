@@ -1,6 +1,12 @@
-; Kontor's query representation (spec doc 05 §7, RFC 8610). A draft.
+; Kontor's query representation (spec doc 05 §7, RFC 8610), version 1.
 ; The encoding is core deterministic CBOR (RFC 8949 §4.2.1). Other forms are
 ; refused.
+
+; A statement as it travels and is stored: with the version it is written in
+; (D-85). A build reads its own version and the two before it; forms that a
+; later version adds are refused in a statement of an earlier one.
+ir = [h<"kontor-ir">, version, statement]
+version = 1
 
 statement = query / insert / update / delete / returning / schema-statement
           / [h<"quietly">, quiet-statement]   ; IF [NOT] EXISTS

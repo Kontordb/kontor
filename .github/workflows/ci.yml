@@ -143,3 +143,5 @@ jobs:
           tool: cargo-fuzz
       - name: Fuzz the page decoders for 60 s
         run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml) fuzz run decode -- -max_total_time=60
+      - name: Fuzz the query decoders for 60 s
+        run: cargo +$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml) fuzz run ir -- -max_total_time=60

@@ -56,6 +56,13 @@ Decision IDs (`D-n`) refer to the specification,
   shreds them. `kontor tend` packs the rows of closed chunks into compressed
   column pages (deltas of deltas, XOR floats, dictionaries, bitmaps), which
   reads and writes see through.
+- IR 1 (W7, D-84 to D-87): statements travel and are stored with their
+  version as `(kontor-ir <version> <statement>)`; builds read their own
+  version and the two before, and negotiate down to an older peer's,
+  failing explicitly on forms it lacks; `SignedIr` for delegates and
+  validators, with the hash the audit log records; typed builders in
+  `kontor_ir::build`; the `ir` fuzz target covers versioned statements
+  and runs in CI. Schema statements are now stored with their version.
 - Offline writes (W8, D-12, D-56, D-170): a client that cannot reach its
   node reads its kept copy of the log and pages, and queues write
   transactions as tentative, signed and stored on the device;

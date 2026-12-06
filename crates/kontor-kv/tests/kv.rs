@@ -936,3 +936,52 @@ async fn queued_writes(mut w: World) {
         assert_eq!(kv.tentative().count(), 0);
     }
 }
+
+/// A statement signed for a delegate holds only with its author's key, and
+/// only as it was signed (D-86).
+#[test]
+fn statements_are_signed() {
+    use kontor_ir::version::Versioned;
+    use kontor_kv::{Refused, SignedIr};
+    run(43, |mut w| async move {
+        let ir = Versioned::parse("(kontor-ir 1 (select (scan s.t t) (filter (> n 1))))").unwrap();
+        let mut e = w.take_entropy();
+        let signed = SignedIr::<S>::sign(&ir, &w.alice, &mut e).unwrap();
+        let bytes = signed.encode();
+        let back = SignedIr::<S>::decode(&bytes).unwrap();
+        assert_eq!(back.verify(&w.alice.verifying_key()), Ok(ir.clone()));
+        assert_eq!(back.author(), w.alice.id());
+        assert_eq!(back.hash(), signed.hash());
+        // Another member's key.
+        assert_eq!(back.verify(&w.bob.verifying_key()), Err(Refused::Signature));
+        // Any byte changed: the statement, the author or the signature.
+        for i in [6, 40, bytes.len() - 20] {
+            let mut changed = bytes.clone();
+            changed[i] ^= 1;
+            let r = SignedIr::<S>::decode(&changed).map(|s| s.verify(&w.alice.verifying_key()));
+            assert!(!matches!(r, Ok(Ok(_))), "byte {i}");
+        }
+        // Signed by bob, claimed as alice's.
+        let by_bob = SignedIr::<S>::sign(&ir, &w.bob, &mut e).unwrap().encode();
+        let mut claimed = by_bob.clone();
+        let at = 4 + ir.encode().len();
+        claimed[at..at + 16].copy_from_slice(&w.alice.id().to_bytes());
+        let claimed = SignedIr::<S>::decode(&claimed).unwrap();
+        assert_eq!(
+            claimed.verify(&w.alice.verifying_key()),
+            Err(Refused::Signature)
+        );
+        assert_eq!(
+            claimed.verify(&w.bob.verifying_key()),
+            Err(Refused::Signature)
+        );
+        // A statement from a later version is refused after the signature.
+        let later = Versioned {
+            version: 2,
+            statement: ir.statement.clone(),
+        };
+        let signed = SignedIr::<S>::sign(&later, &w.alice, &mut e).unwrap();
+        let r = signed.verify(&w.alice.verifying_key());
+        assert_eq!(r, Err(Refused::Ir(kontor_ir::IrError::Newer)));
+    });
+}

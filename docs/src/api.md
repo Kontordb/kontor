@@ -59,9 +59,38 @@ SELECT id FROM a.b WHERE x > 1
 (select (scan a.b b) (filter (> x 1)) (project (id id)))
 ```
 
-The IR is a draft, and is specified in
-[spec doc 05](https://github.com/Kontordb/spec/blob/master/docs/05-query-and-ir.md).
-Other languages (graph queries, documents) will compile to it in M2.
+Each statement has exactly one binary form, deterministic CBOR (D-84),
+described by `crates/kontor-ir/ir.cddl`, and the text form above, which
+converts to it and back without loss (D-87). Decoders refuse every other
+encoding. The IR is specified in
+[spec doc 05](https://github.com/Kontordb/spec/blob/master/docs/05-query-and-ir.md)
+§7; SQL, SQL/JSON and SQL/PGQ all compile to it.
+
+**Versions (D-85).** IR 1 is the first version with compatibility
+guarantees. A statement travels and is stored as
+`(kontor-ir <version> <statement>)`, through `kontor_ir::version::Versioned`.
+A build reads its own version and the two before it. Talking to an older
+peer, `Versioned::for_peer` writes in the newest version both read, and
+fails with `IrError::Unsupported` if the statement needs a form that
+version lacks, rather than letting the peer misread it.
+
+**Builders.** `kontor_ir::build` makes statements in Rust, with the trees
+SQL makes:
+
+```rust
+use kontor_ir::build::{col, val};
+use kontor_ir::{Query, Statement, Table};
+
+let s = Statement::Select(
+    Query::scan(Table::new("billing", "orders"), "o")
+        .filter(col("amount").greater(val(100)))
+        .project([("id", col("id"))]),
+);
+```
+
+**Signed statements (D-86).** `SignedIr` signs a versioned statement with
+the author's hybrid key, for a delegate or validator to check before it runs
+it; `SignedIr::hash` is what the audit log records.
 
 ## Other languages
 
