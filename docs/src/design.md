@@ -85,9 +85,19 @@ D-234). Epoch keys are random; a device sends them to the group through the
 control log, so every device sees key changes in one order (D-235). Epochs
 rotate daily and whenever a member is removed (D-44).
 
-In M1 every member's device holds every key of the domain. Access for some
-members only needs a child domain (D-240). Delegating scoped keys to a node,
-so that queries can run near the data, is planned for M2 (D-7).
+Every member's device holds every key of the domain. Access for some
+members only needs a child domain (D-240).
+
+Entries are sealed under hourly window keys, `N_e,w = KDF(N_e,
+"kontor/v1/window" || w)`, where `w` is the hour of log time the node orders
+the transaction in (D-126). An admin can delegate some hours of a partition
+to a delegate, so that queries run near the data (D-7): the delegate gets
+those hours' keys and the partition's structure keys, never an epoch key,
+so it can open entries of its hours only. The control log records each
+delegation, and the node refuses a delegate's writes outside it. Members
+send a delegate statements they signed (D-86); it runs them as theirs and
+keeps an audit trail of what it ran. A delegate's key may be bound to
+attested code where the platform has it (D-5), but nothing depends on it.
 
 ## Signed writes, verified reads
 

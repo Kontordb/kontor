@@ -157,7 +157,9 @@ pub enum Body<S: CipherSuite> {
     EndDelegation(AuthorId, PartitionId),
 }
 
-/// The most windows one delegation spans: 31 days of hours.
+/// The most windows a delegation reaches ahead of the time it is made: 31
+/// days of hours. It may reach back as far as it likes; there are keys only
+/// for windows that hold entries.
 pub const MAX_WINDOWS: u64 = 31 * 24;
 
 /// A delegation (D-7, D-126): which windows of a partition a delegate may
@@ -1014,7 +1016,8 @@ impl<S: CipherSuite> Control<S> {
             Body::Delegate(d) => {
                 self.active(&d.delegate, &[Role::Delegate])
                     .ok_or(KvError::Unauthorized)?;
-                if d.first > d.last || d.last.saturating_sub(d.first) >= MAX_WINDOWS {
+                let from = d.first.max(e.log_time.window());
+                if d.first > d.last || d.last.saturating_sub(from) >= MAX_WINDOWS {
                     return Err(KvError::TooLarge);
                 }
                 self.partitions

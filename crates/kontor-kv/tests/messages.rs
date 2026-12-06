@@ -1269,6 +1269,126 @@ async fn try_put(
     c.commit(t, author).await.map(|_| ())
 }
 
+/// A delegate runs statements that members signed, for them, on the rows of
+/// its windows, and says what it ran (D-86).
+#[test]
+fn a_delegate_answers_signed_statements() {
+    use kontor_client::SignedIr;
+    use kontor_client::database::{Database, DbError};
+    use kontor_client::delegation::{Grant, ask, read_answer};
+    use kontor_ir::Value::Int;
+    use kontor_ir::version::Versioned;
+    run(17, |mut w| async move {
+        let mut e = w.entropy.pop().unwrap();
+        let (secret, public) = kem::generate(&mut e).unwrap();
+        let erin = Signer::new(sig::generate::<S, _>(&mut e).unwrap());
+        let eve = Signer::new(sig::generate::<S, _>(&mut e).unwrap());
+        let mut c = w.create().await;
+        c.add_principal(&w.alice, erin.verifying_key(), Role::Delegate)
+            .await
+            .unwrap();
+        let home = c.control().domain().unwrap();
+        let mut db = Database::new(c).unwrap();
+        let both = [&w.alice, &w.bob];
+        for sql in [
+            "CREATE KEYSPACE s",
+            "CREATE TABLE s.t (id INT PRIMARY KEY, n INT)",
+        ] {
+            let st = kontor_sql::parse(sql).unwrap();
+            db.define(&w.alice, both, &st).await.unwrap();
+        }
+        let insert = |sql: &str| kontor_sql::parse(sql).unwrap();
+        let hour = LogTime::from_u64(1_800_000_000_000).window();
+        let st = insert("INSERT INTO s.t VALUES (1, 10), (2, 20)");
+        db.run(&w.dave, &st, &[]).await.unwrap();
+        w.sleep(1).await;
+        let st = insert("INSERT INTO s.t VALUES (3, 30)");
+        db.run(&w.dave, &st, &[]).await.unwrap();
+
+        // The table's rows of hour 1, and the tables' definitions.
+        db.refresh().await.unwrap();
+        let t = kontor_ir::Table::new("s", "t");
+        let data = db
+            .catalog()
+            .table(&t)
+            .unwrap()
+            .places
+            .values()
+            .next()
+            .unwrap()
+            .partition;
+        let c = db.client(home).unwrap();
+        let schema = c.control().schema().unwrap().partition;
+        let mut bundles = Vec::new();
+        for (p, windows) in [(data, hour + 1..=hour + 1), (schema, 0..=hour + 1)] {
+            let grant = Grant {
+                delegate: erin.id(),
+                partition: p,
+                windows,
+                write: false,
+                to: &public,
+                enclave: None,
+            };
+            bundles.push(c.delegate(&w.alice, grant).await.unwrap());
+        }
+        let home_disk = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(6));
+        let remote = Remote::connect(w.wire.share()).await.unwrap();
+        let mut o =
+            Opening::<S, _, _, _>::guest(remote, vec![home_disk.store()], e, Custody::new())
+                .await
+                .unwrap();
+        o.catch_up().await.unwrap();
+        let mut g = o.finish().await.unwrap();
+        for b in &bundles {
+            g.receive_delegation(b, erin.id(), &secret).await.unwrap();
+        }
+        let mut delegate = Database::new(g).unwrap();
+
+        // Dave asks; the delegate runs it for him, on hour 1's rows only.
+        let mut ent = w.entropy.pop().unwrap();
+        let select = |sql: &str| Versioned::new(kontor_sql::parse(sql).unwrap());
+        let ir = select("SELECT id, n FROM s.t WHERE id >= $1");
+        let signed = SignedIr::<S>::sign(&ir, &w.dave, &mut ent).unwrap();
+        let (answer, audited) = delegate.answer(&erin, &ask(&signed, &[Int(1)])).await;
+        let audited = audited.unwrap();
+        assert_eq!((audited.author, audited.hash), (w.dave.id(), signed.hash()));
+        let answer = read_answer(&answer).unwrap();
+        assert_eq!(answer.columns, ["id", "n"]);
+        assert_eq!(answer.rows, [[Int(3), Int(30)]]);
+        let (answer, _) = delegate.answer(&erin, &ask(&signed, &[Int(4)])).await;
+        assert!(read_answer(&answer).unwrap().rows.is_empty());
+
+        // Nobody else's signature counts: not someone outside the domain's,
+        // not a delegate's, and not a changed statement's.
+        for who in [&eve, &erin] {
+            let signed = SignedIr::<S>::sign(&ir, who, &mut ent).unwrap();
+            let (answer, audited) = delegate.answer(&erin, &ask(&signed, &[Int(1)])).await;
+            assert!(matches!(read_answer(&answer), Err(DbError::Delegate(_))));
+            assert!(audited.is_none());
+        }
+        // Signed by eve, claimed as dave's.
+        let by_eve = SignedIr::<S>::sign(&ir, &eve, &mut ent).unwrap().encode();
+        let mut claimed = by_eve.clone();
+        let at = 4 + ir.encode().len();
+        let author = claimed.get_mut(at..at + 16).unwrap();
+        author.copy_from_slice(&w.dave.id().to_bytes());
+        let claimed = SignedIr::<S>::decode(&claimed).unwrap();
+        let (answer, audited) = delegate.answer(&erin, &ask(&claimed, &[Int(1)])).await;
+        assert!(matches!(read_answer(&answer), Err(DbError::Delegate(_))));
+        assert!(audited.is_none());
+        let mut changed = ask(&signed, &[Int(1)]);
+        *changed.get_mut(10).unwrap() ^= 1;
+        let (answer, audited) = delegate.answer(&erin, &changed).await;
+        assert!(matches!(read_answer(&answer), Err(DbError::Delegate(_))));
+        assert!(audited.is_none());
+        // A statement that fails is still audited.
+        let wrong = SignedIr::<S>::sign(&select("SELECT x FROM s.t"), &w.dave, &mut ent).unwrap();
+        let (answer, audited) = delegate.answer(&erin, &ask(&wrong, &[])).await;
+        assert!(matches!(read_answer(&answer), Err(DbError::Delegate(_))));
+        assert_eq!(audited.unwrap().hash, wrong.hash());
+    });
+}
+
 /// The keys of the rows `g` reads in partition `p`.
 async fn seen(g: &mut Remotely, p: PartitionId) -> Vec<Vec<u8>> {
     let rows = g.scan(p, &[], None, None).await.unwrap();

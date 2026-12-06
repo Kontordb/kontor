@@ -659,3 +659,58 @@ fn writes_are_queued_while_the_node_is_away() {
         "id\tage\twrites\n"
     );
 }
+
+/// A member has a delegate run a statement for it: the delegate holds only
+/// the keys of the hours it was given, and keeps what it ran (D-7, D-86).
+#[test]
+fn a_delegate_answers_for_members() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("delegate");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let [laptop, helper] = ["laptop", "helper"].map(|d| dir.join(d));
+    let (id, _) = new_device(&laptop);
+    let (helper_id, _) = new_device(&helper);
+    let server = node(&dir, "127.0.0.1:0", &[id, helper_id]);
+    let n = at(&server);
+    let init = ["init", "--node", &n, "--no-witness"];
+    kontor(&laptop, &init, "").unwrap();
+    let sql = "CREATE KEYSPACE app;
+        CREATE TABLE app.notes (id INT PRIMARY KEY, note TEXT);
+        INSERT INTO app.notes (id, note) VALUES (1, 'a'), (2, 'b');";
+    kontor(&laptop, &["sql"], sql).unwrap();
+
+    // The helper offers itself; an admin adds it and delegates the table.
+    let offer = raw(&helper, &["offer", "--node", &n, "--no-witness"], b"").unwrap();
+    let said = raw(&laptop, &["add", "delegate"], &offer).unwrap();
+    assert!(String::from_utf8(said).unwrap().starts_with("added "));
+    let keys = raw(&laptop, &["delegate", "app.notes", "1", "1"], &offer).unwrap();
+    assert!(raw(&helper, &["accept"], b"not keys").is_err());
+    raw(&helper, &["accept"], &keys).unwrap();
+
+    let mut serving = Command::new(env!("CARGO_BIN_EXE_kontor"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--dir"])
+        .arg(&helper)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(serving.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let (identity, address) = line.trim().split_once(' ').unwrap();
+    let delegate = format!("{identity}@{address}");
+    let select = "SELECT id, note FROM app.notes ORDER BY id";
+    let asked = kontor(&laptop, &["sql", "--delegate", &delegate, select], "");
+    let wrong = kontor(
+        &laptop,
+        &["sql", "--delegate", &delegate, "SELECT x FROM app.notes"],
+        "",
+    );
+    let _ = serving.kill();
+    let _ = serving.wait();
+    assert_eq!(asked.unwrap(), "id\tnote\n1\ta\n2\tb\n");
+    assert!(wrong.is_err());
+    let audit = std::fs::read_to_string(helper.join("audit")).unwrap();
+    assert_eq!(audit.lines().count(), 2);
+    drop(server);
+}

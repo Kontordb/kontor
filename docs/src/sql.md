@@ -1066,8 +1066,10 @@ refused ([D-79](https://github.com/Kontordb/spec/blob/master/docs/decisions.md))
 Reading is limited by keys: whoever has a partition's keys can decrypt its
 rows. A policy is a rule that keys cannot enforce, so the schema has to say who
 does. `ADVISORY` means honest clients apply it; a modified client can ignore
-it. `DELEGATED` means a delegate evaluates it. Version 0.1.0 has no delegates,
-so clients apply `DELEGATED` policies exactly like advisory ones. To keep rows
+it. `DELEGATED` means a delegate evaluates it: a delegate applies the
+policies of the member who signed the statement it runs ([delegates](cli.md#delegates)).
+A member that holds the keys can read the rows on its own device, where its
+client applies `DELEGATED` policies exactly like advisory ones. To keep rows
 from someone, seal them into a partition that person has no keys for.
 
 ### CREATE VIEW

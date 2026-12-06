@@ -23,7 +23,7 @@ use kontor_query::{
     Catalog, Change, Chunks, Place, Plan, QueryError, Row, Scan, TableInfo, Target,
 };
 use kontor_query::{index_entry, index_key, index_target, index_values, key, read_row, write_row};
-use kontor_types::{DomainId, KeyspaceId, PartitionId};
+use kontor_types::{AuthorId, DomainId, KeyspaceId, PartitionId};
 
 use crate::client::Value as Stored;
 use crate::retention::{chunk, name, over, pair, period, roster, roster_entry};
@@ -50,6 +50,8 @@ pub enum DbError {
     Spans,
     /// It needs a transaction, or there is one already.
     Transaction,
+    /// A delegate refused it, and said why.
+    Delegate(String),
 }
 
 impl fmt::Display for DbError {
@@ -97,7 +99,7 @@ type Entered<'a, S, N, B, E> = (&'a mut Client<S, N, B, E>, &'a mut Txn);
 /// A domain's tables. Rows sealed for fewer people are in other domains, and
 /// those that were not attached are left out.
 pub struct Database<S: CipherSuite, N, B, E> {
-    home: DomainId,
+    pub(crate) home: DomainId,
     clients: BTreeMap<DomainId, Client<S, N, B, E>>,
     catalog: Catalog,
     /// The statements it is made of, and where they are from.
@@ -1001,11 +1003,24 @@ where
         s: &Statement,
         params: &[Value],
     ) -> Result<Answer, DbError> {
+        self.run_for(who, who.id(), s, params).await
+    }
+
+    /// The same, for `user`: who the statement takes as the current user.
+    /// `who` signs what it writes. A delegate runs statements for the
+    /// members who signed them (D-86).
+    pub(crate) async fn run_for(
+        &mut self,
+        who: &Signer<S>,
+        user: AuthorId,
+        s: &Statement,
+        params: &[Value],
+    ) -> Result<Answer, DbError> {
         let alone = self.open.is_none();
         if alone {
             self.refresh().await?;
         }
-        let plan = Plan::new(&self.catalog, s, params, &who.id().to_bytes())?;
+        let plan = Plan::new(&self.catalog, s, params, &user.to_bytes())?;
         // Reads outside of a transaction see all partitions at the same time.
         let reads = alone && plan.table().is_none();
         if alone && !reads {

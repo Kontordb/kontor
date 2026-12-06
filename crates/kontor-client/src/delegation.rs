@@ -10,19 +10,24 @@
 //! written outside them read as absent. It never holds an epoch key, so it
 //! cannot derive any other window's key, and it gets no subject secrets.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
 use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::kem::{DecapsKey, EncapsKey, KEM_CIPHERTEXT_LEN, KemCiphertext};
 use kontor_crypto::{CipherSuite, Label, WrapKey, hash};
+use kontor_ir::{Ir, Node, Value};
 use kontor_log::KvError;
-use kontor_log::control::{Body, Delegation, MAX_WINDOWS};
+use kontor_log::codec::{Reader, Writer};
+use kontor_log::control::{Body, Delegation, MAX_WINDOWS, Role};
 use kontor_log::log::NodeApi;
 use kontor_types::{AuthorId, DomainId, Epoch, PartitionId};
 
+use crate::database::{Answer, Database, DbError};
 use crate::keys::Keys;
 use crate::keytree::{LeafKey, LeafLabel, pack, unpack};
+use crate::signed::SignedIr;
 use crate::{Client, Signer};
 
 /// Evidence that a key lives in attested code (D-5): a report the host has
@@ -49,7 +54,8 @@ pub struct Grant<'a> {
     pub delegate: AuthorId,
     /// The partition.
     pub partition: PartitionId,
-    /// The windows: hours since the Unix epoch, at most [`MAX_WINDOWS`].
+    /// The windows: hours since the Unix epoch, reaching at most
+    /// [`MAX_WINDOWS`] ahead.
     pub windows: RangeInclusive<u64>,
     /// Whether it may write in them.
     pub write: bool,
@@ -92,7 +98,8 @@ where
         self.live()?;
         let p = grant.partition;
         let (first, last) = (*grant.windows.start(), *grant.windows.end());
-        if first > last || last.saturating_sub(first) >= MAX_WINDOWS {
+        let now = self.window_now(grant.partition).max(first);
+        if first > last || last.saturating_sub(now) >= MAX_WINDOWS {
             return Err(KvError::TooLarge);
         }
         let enclave = match grant.enclave {
@@ -123,7 +130,6 @@ where
             })
             .filter(|(_, w)| grant.windows.contains(w))
             .collect();
-        let now = self.window_now(p).max(first);
         pairs.extend((now..=last).map(|w| (current, w)));
         pairs.sort_unstable();
         pairs.dedup();
@@ -235,5 +241,148 @@ where
         self.persist_keys().await?;
         self.local.forget_views(p);
         Ok(p)
+    }
+}
+
+/// What a member sends a delegate: a statement it signed, and the values of
+/// its parameters (D-86).
+pub fn ask<S: CipherSuite>(signed: &SignedIr<S>, params: &[Value]) -> Vec<u8> {
+    let values = Node::List(params.iter().map(Ir::node).collect()).encode();
+    let mut w = Writer::new();
+    // Both are at most what one message carries.
+    let _ = w.bytes32(&signed.encode());
+    let _ = w.bytes32(&values);
+    w.finish()
+}
+
+/// Reads what a delegate answered to [`ask`].
+pub fn read_answer(bytes: &[u8]) -> Result<Answer, DbError> {
+    let (status, rest) = bytes.split_first().ok_or(KvError::Corrupt)?;
+    if *status != 0 {
+        let why = core::str::from_utf8(rest).map_err(|_| KvError::Corrupt)?;
+        return Err(DbError::Delegate(why.into()));
+    }
+    let bad = |_| KvError::Corrupt;
+    let Node::List(parts) = Node::decode(rest).map_err(bad)? else {
+        return Err(KvError::Corrupt.into());
+    };
+    let [Node::List(columns), Node::List(rows), Node::Int(changed)] = parts.as_slice() else {
+        return Err(KvError::Corrupt.into());
+    };
+    let columns = columns
+        .iter()
+        .map(|c| match c {
+            Node::Text(t) => Ok(t.clone()),
+            _ => Err(KvError::Corrupt),
+        })
+        .collect::<Result<_, _>>()?;
+    let rows = rows
+        .iter()
+        .map(|r| match r {
+            Node::List(vs) => vs.iter().map(Value::read).collect::<Result<Vec<_>, _>>(),
+            _ => Err(kontor_ir::IrError::Shape),
+        })
+        .collect::<Result<_, _>>()
+        .map_err(bad)?;
+    Ok(Answer {
+        columns,
+        rows,
+        changed: usize::try_from(*changed).map_err(|_| KvError::Corrupt)?,
+    })
+}
+
+/// What a delegate ran, for its audit trail: who signed it, and its hash.
+pub struct Audited<D> {
+    /// The member who signed it.
+    pub author: AuthorId,
+    /// The hash of the signed statement.
+    pub hash: D,
+}
+
+impl<S, N, B, E> Database<S, N, B, E>
+where
+    S: CipherSuite,
+    N: NodeApi<S>,
+    B: BlockStore,
+    E: Entropy,
+{
+    /// Answers what a member sent with [`ask`], as the delegate `me`: checks
+    /// that a member or admin of the domain signed the statement, runs it as
+    /// that member's, with `me` signing any writes, and returns the answer
+    /// to send back. It also returns what ran, which the delegate keeps in
+    /// its audit trail before it answers (D-86).
+    pub async fn answer(
+        &mut self,
+        me: &Signer<S>,
+        request: &[u8],
+    ) -> (Vec<u8>, Option<Audited<S::Digest>>) {
+        match self.answered(me, request).await {
+            Ok((answer, audited)) => {
+                let node = Node::List(alloc::vec![
+                    Node::List(answer.columns.iter().cloned().map(Node::Text).collect()),
+                    Node::List(
+                        answer
+                            .rows
+                            .iter()
+                            .map(|r| Node::List(r.iter().map(Ir::node).collect()))
+                            .collect(),
+                    ),
+                    Node::Int(i64::try_from(answer.changed).unwrap_or(i64::MAX)),
+                ]);
+                let mut out = alloc::vec![0];
+                out.extend(node.encode());
+                (out, Some(audited))
+            }
+            Err((e, audited)) => {
+                let mut out = alloc::vec![1];
+                out.extend(alloc::format!("{e}").into_bytes());
+                (out, audited)
+            }
+        }
+    }
+
+    /// The answer, or why there is none.
+    async fn answered(
+        &mut self,
+        me: &Signer<S>,
+        request: &[u8],
+    ) -> Result<(Answer, Audited<S::Digest>), (DbError, Option<Audited<S::Digest>>)> {
+        let plain = |e: DbError| (e, None);
+        let mut r = Reader::new(request);
+        let signed = r.bytes32().map_err(|e| plain(e.into()))?;
+        let values = r.bytes32().map_err(|e| plain(e.into()))?;
+        r.finish().map_err(|e| plain(e.into()))?;
+        let signed = SignedIr::<S>::decode(signed).map_err(|e| plain(e.into()))?;
+        let author = signed.author();
+        let home = self.home;
+        let client = self.client(home).map_err(|e| plain(e.into()))?;
+        Box::pin(client.catch_up())
+            .await
+            .map_err(|e| plain(e.into()))?;
+        let member = client
+            .control()
+            .principal(&author)
+            .filter(|p| p.revoked.is_none() && matches!(p.role, Role::Member | Role::Admin));
+        let unauthorized = || plain(KvError::Unauthorized.into());
+        let key = member.ok_or_else(unauthorized)?.key.clone();
+        let statement = signed.verify(&key).map_err(|_| unauthorized())?;
+        let audited = Audited {
+            author,
+            hash: signed.hash(),
+        };
+        let params = match Node::decode(values) {
+            Ok(Node::List(vs)) => vs.iter().map(Value::read).collect::<Result<Vec<_>, _>>(),
+            _ => Err(kontor_ir::IrError::Shape),
+        };
+        let Ok(params) = params else {
+            return Err((KvError::Corrupt.into(), Some(audited)));
+        };
+        match self
+            .run_for(me, author, &statement.statement, &params)
+            .await
+        {
+            Ok(a) => Ok((a, audited)),
+            Err(e) => Err((e, Some(audited))),
+        }
     }
 }

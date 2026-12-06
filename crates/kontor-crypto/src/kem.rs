@@ -41,6 +41,12 @@ pub fn generate<E: Entropy>(entropy: &mut E) -> Result<(DecapsKey, EncapsKey), C
     Ok(generate_from_seed(*seed))
 }
 
+/// The key pair a secret 64-byte seed `d || z` makes (FIPS 203): for a key
+/// kept as its seed.
+pub fn from_seed(seed: &[u8; 64]) -> (DecapsKey, EncapsKey) {
+    generate_from_seed(*seed)
+}
+
 /// Key generation from the 64-byte seed `d || z` (FIPS 203). For known-answer
 /// tests.
 pub(crate) fn generate_from_seed(seed: [u8; 64]) -> (DecapsKey, EncapsKey) {

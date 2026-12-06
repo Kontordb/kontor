@@ -70,6 +70,19 @@ Decision IDs (`D-n`) refer to the specification,
   epoch, where they commit or abort like any late write; a 7-day window
   and `Client::resolve_tentative` for older ones; `Database::work_offline`
   for SQL; `kontor` works offline on its own, with `queued` and `resolve`.
+- Delegation (W9, D-7, D-86, D-126): entries are sealed under hourly
+  window keys `N_e,w`, and the log manifest names the window; nodes refuse a
+  transaction built for another hour, and clients build it again. Admins
+  delegate windows of a partition to a principal with the delegate role
+  (`Client::delegate`, `Client::end_delegation`, recorded in the control
+  log, optionally bound to an attested enclave); the delegate receives only
+  those windows' keys (`Client::receive_delegation`) and reads rows written
+  in them, with every other row reading as absent. Nodes accept a
+  delegate's writes only within its delegation. `Database::answer` runs
+  statements that members signed, for them, and reports what it ran for
+  the audit trail. `kontor offer`, `add delegate`, `delegate`, `accept`,
+  `serve` and `sql --delegate` do it from the command line. The log manifest
+  and record addresses gain the window: a format change.
 - Anchoring in tiled transparency logs (W11, D-16, D-54): `kontor-server
   --anchor` runs a C2SP tlog-tiles log with witness cosigning; `kontor
   tend --anchor` publishes the domain's head there and checks inclusion and

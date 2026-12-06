@@ -100,6 +100,30 @@ pages to a fixed size, but the node still learns:
 | Who connects | Machine identities and addresses |
 | The control log | In plaintext: principals and their public keys, roles, partitions, epochs, and the recovery plan with its holders' public keys |
 
+## Delegation
+
+A delegate runs statements for members near the data (D-7). It holds the
+partition's blinding and structure keys and the entry keys of the hours it
+was given, never an epoch key, so it cannot derive the key of any other
+hour (D-126). What it learns:
+
+| A delegate sees | Notes |
+|-----------------|-------|
+| Rows written in its hours | Except rows sealed by a data subject, and merged counters, which are under the epoch's key |
+| The key set | Index keys and separators of the partition's trees, over all history (doc 14 §2) |
+| Write timing | Each row's last-write and provenance positions |
+| The statements it runs | And who signed them |
+
+Rows written outside its hours read as absent, never as an older value.
+Until a rebuild records their verdicts, it takes the write sets of
+transactions it cannot open on trust. The node takes its writes only in
+the hours of a delegation that allows writing. A delegation reaches no
+further than the epoch it was given in; ending one early rotates the epoch,
+so its keys open nothing written after. The audit trail of what a delegate
+ran is kept by the delegate, so it is only as honest as the delegate. A
+delegate keeps what it read (D-119). Binding its key to attested code is
+optional and depends on the host's attestation checks (D-5).
+
 ## What a breach of the node yields
 
 An attacker who copies everything on the node gets encrypted pages and log

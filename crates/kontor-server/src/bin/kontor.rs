@@ -47,7 +47,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use kontor_caps::{Entropy as _, IoError, PeerIdentity, SecretStore as _, WallClock as _};
+use kontor_client::SignedIr;
 use kontor_client::database::{Answer, Database};
+use kontor_client::delegation::{Grant, ask, read_answer};
 use kontor_client::group::sign_application;
 use kontor_client::keytree::Custody;
 use kontor_client::offline::{Outcome, Resolution, WINDOW};
@@ -57,8 +59,9 @@ use kontor_crypto::{HolderKey, V1Aes, kem};
 use kontor_exec::{Executor, Fifo};
 use kontor_host_std::{
     FileBlockStore, FileSecrets, HttpLog, HttpWitness, OsEntropy, SystemWallClock, TlsDialer,
-    TransportKey,
+    TlsServer, TransportKey,
 };
+use kontor_ir::version::Versioned;
 use kontor_ir::{Column, Statement, Table, Type, Value};
 use kontor_log::KvError;
 use kontor_log::check::PageSource as _;
@@ -176,7 +179,7 @@ struct Options {
     dir: PathBuf,
     /// Options by name, for `init` to keep.
     set: BTreeMap<String, String>,
-    /// Options of `import`, which are not kept.
+    /// Options for this run only, which are not kept.
     import: BTreeMap<String, String>,
     words: Vec<String>,
 }
@@ -199,7 +202,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, Failur
                 let v = args.next().ok_or(format!("{a} needs a value"))?;
                 set.insert(name.into(), v);
             }
-            Some(name @ ("sqlite" | "from")) => {
+            Some(name @ ("sqlite" | "from" | "listen" | "delegate")) => {
                 let v = args.next().ok_or(format!("{a} needs a value"))?;
                 import.insert(name.into(), v);
             }
@@ -231,6 +234,9 @@ struct Device {
     anchor: Option<(Verifier, String, Option<Verifier>)>,
     /// Whether the node could be reached when the client was opened.
     online: core::cell::Cell<bool>,
+    /// Whether this device is a delegate: it holds only the keys that
+    /// delegations gave it, and is in no group.
+    delegate: bool,
 }
 
 #[expect(
@@ -318,6 +324,7 @@ impl Device {
             witness,
             anchor,
             online: core::cell::Cell::new(true),
+            delegate: set.contains_key("delegate"),
         })
     }
 
@@ -390,6 +397,9 @@ impl Device {
     }
 
     async fn open(&self) -> Result<Me, Failure> {
+        if self.delegate {
+            return self.open_delegate().await;
+        }
         let (node, home, custody) = self.parts().await?;
         let mut o = Opening::new(node, home, OsEntropy::open()?, custody).await?;
         let saved = o.stored_group()?.ok_or("the domain was not set up")?;
@@ -402,6 +412,185 @@ impl Device {
             self.send_queued(&mut c).await?;
         }
         Ok(c)
+    }
+
+    /// A delegate's client: with the keys it was given, or none yet.
+    async fn open_delegate(&self) -> Result<Me, Failure> {
+        let (node, home, custody) = self.parts().await?;
+        let o = match Opening::new(node, home, OsEntropy::open()?, custody).await {
+            Ok(o) => o,
+            Err(KvError::KeyCustody) => {
+                let (node, home, custody) = self.parts().await?;
+                Opening::guest(node, home, OsEntropy::open()?, custody).await?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut o = o;
+        self.check(&mut o).await?;
+        let mut c = Box::pin(o.finish()).await?;
+        c.set_clock(Rc::new(SystemWallClock));
+        Ok(c)
+    }
+
+    /// This device's key for receiving delegations: kept as its seed, made
+    /// the first time.
+    fn delegation_key(&self) -> Result<(kem::DecapsKey, kem::EncapsKey), Failure> {
+        let mut store = FileSecrets::new(self.dir.join("delegation"));
+        let mut seed = Zeroizing::new(store.load()?);
+        if seed.is_empty() {
+            seed.resize(64, 0);
+            OsEntropy::open()?.fill(&mut seed)?;
+            store.replace(&seed)?;
+        }
+        let seed: &[u8; 64] = seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| "damaged delegation key")?;
+        Ok(kem::from_seed(seed))
+    }
+
+    /// Offers this device as a delegate. What it returns is for an admin.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the composition root keeps its own settings (D-66)"
+    )]
+    fn offer(&self) -> Result<Vec<u8>, Failure> {
+        let (_, public) = self.delegation_key()?;
+        let mut set: BTreeMap<String, String> = std::fs::read_to_string(self.dir.join("settings"))?
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        set.insert("delegate".into(), "yes".into());
+        Self::keep(&self.dir, &set)?;
+        let mut w = Writer::new();
+        w.put(&self.me.verifying_key().to_bytes())
+            .put(&public.to_bytes());
+        Ok(w.finish())
+    }
+
+    /// Adds a delegate that offered itself.
+    async fn add_delegate(&self, offer: &[u8]) -> Result<(), Failure> {
+        let mut r = Reader::new(offer);
+        let key = VerifyingKey::<S>::from_bytes(&r.array()?)?;
+        let id = id_of(&key);
+        let mut c = Box::pin(self.open()).await?;
+        c.add_principal(&self.me, key, Role::Delegate).await?;
+        self.attest(&mut c).await?;
+        say(&format!("added {}", hex(&id.to_bytes())))
+    }
+
+    /// Delegates a table's rows of some hours, and the tables' definitions,
+    /// to a delegate that offered itself. Returns the keys, sealed to it.
+    async fn delegate(
+        &self,
+        name: &str,
+        back: u64,
+        ahead: u64,
+        write: bool,
+        offer: &[u8],
+    ) -> Result<Vec<u8>, Failure> {
+        let mut r = Reader::new(offer);
+        let id = id_of(&VerifyingKey::<S>::from_bytes(&r.array()?)?);
+        let to = kem::EncapsKey::from_bytes(&r.array()?)?;
+        r.finish()?;
+        let (keyspace, table) = name
+            .split_once('.')
+            .ok_or("name the table as keyspace.table")?;
+        let c = Box::pin(self.open()).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let mut db = Database::new(c)?;
+        Box::pin(db.refresh()).await?;
+        let t = db.catalog().table(&Table::new(keyspace, table))?;
+        let places: Vec<_> = t.places.values().map(|p| p.partition).collect();
+        let c = db.client(domain)?;
+        let schema = c.control().schema().ok_or(KvError::Missing)?.partition;
+        let hour = kontor_types::LogTime::from_u64(now()?).window();
+        let first = hour.saturating_sub(back);
+        let last = hour.saturating_add(ahead);
+        let mut grants = vec![(schema, 0..=last, false)];
+        grants.extend(places.into_iter().map(|p| (p, first..=last, write)));
+        let mut w = Writer::new();
+        w.u32(u32::try_from(grants.len())?);
+        for (partition, windows, write) in grants {
+            let grant = Grant {
+                delegate: id,
+                partition,
+                windows,
+                write,
+                to: &to,
+                enclave: None,
+            };
+            w.bytes32(&Box::pin(c.delegate(&self.me, grant)).await?)?;
+        }
+        self.attest(c).await?;
+        Ok(w.finish())
+    }
+
+    /// Takes the keys of delegations to this device.
+    async fn accept(&self, keys: &[u8]) -> Result<(), Failure> {
+        let (secret, _) = self.delegation_key()?;
+        let mut c = Box::pin(self.open()).await?;
+        let mut r = Reader::new(keys);
+        for _ in 0..r.u32()? {
+            let bundle = r.bytes32()?;
+            Box::pin(c.receive_delegation(bundle, self.me.id(), &secret)).await?;
+        }
+        r.finish()?;
+        Ok(())
+    }
+
+    /// Answers statements that members signed, as their delegate, and keeps
+    /// what it ran in `audit` first (D-86).
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the composition root keeps its audit trail (D-66)"
+    )]
+    async fn serve(&self, at: &str) -> Result<(), Failure> {
+        let at: SocketAddr = at.parse().map_err(|_| "--listen: not an address")?;
+        let c = Box::pin(self.open()).await?;
+        let mut db = Database::new(c)?;
+        let key = self.key()?;
+        // Members say who they are by what they sign.
+        let server = TlsServer::listen(at, &key, None)?;
+        let mut audit = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.dir.join("audit"))?;
+        say(&format!(
+            "{} {}",
+            hex(&key.identity().to_bytes()),
+            server.address()
+        ))?;
+        while let Some(next) = server.next_within(core::time::Duration::from_secs(10)) {
+            let Some(request) = next else {
+                continue;
+            };
+            let (answer, audited) = Box::pin(db.answer(&self.me, &request.message)).await;
+            if let Some(a) = audited {
+                let line = format!(
+                    "{} {} {}\n",
+                    now()?,
+                    hex(&a.author.to_bytes()),
+                    hex(a.hash.as_ref())
+                );
+                audit.write_all(line.as_bytes())?;
+                audit.sync_data()?;
+            }
+            request.answer(answer);
+        }
+        Err("no longer listening".into())
+    }
+
+    /// Has a delegate run a statement, signed by this device.
+    async fn ask_delegate(&self, at: &str, s: &str) -> Result<(), Failure> {
+        let peer = Peer::read(at).ok_or("--delegate: use <identity>@<address>")?;
+        let s = kontor_sql::parse(s.trim().trim_end_matches(';'))?;
+        let mut e = OsEntropy::open()?;
+        let signed = SignedIr::sign(&Versioned::new(s), &self.me, &mut e)?;
+        let mut link = self.dial(peer)?;
+        let answer = link.call(&ask(&signed, &[])).await?;
+        print(&read_answer(&answer)?)
     }
 
     /// Sends the writes queued while offline, and says what became of them.
@@ -1008,7 +1197,46 @@ async fn run(o: Options) -> Result<(), Failure> {
             [kind, who] => d.forget(kind, who).await,
             _ => Err("use: forget <kind> <data subject>".into()),
         },
-        (Some("sql"), s) => d.sql(s).await,
+        (Some("sql"), s) => match o.import.get("delegate") {
+            None => d.sql(s).await,
+            Some(at) => {
+                let mut text = String::new();
+                match s {
+                    Some(s) => text.push_str(s),
+                    None => {
+                        std::io::stdin().lock().read_to_string(&mut text)?;
+                    }
+                }
+                d.ask_delegate(at, &text).await
+            }
+        },
+        (Some("offer"), None) => Ok(std::io::stdout().write_all(&d.offer()?)?),
+        (Some("add"), Some("delegate")) => {
+            let mut offer = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut offer)?;
+            d.add_delegate(&offer).await
+        }
+        (Some("delegate"), Some(table)) => {
+            let hours = |s: &str| s.parse::<u64>().map_err(|_| "hours: a number");
+            let (back, ahead, write) = match rest {
+                [_, back, ahead] => (hours(back)?, hours(ahead)?, false),
+                [_, back, ahead, w] if w == "write" => (hours(back)?, hours(ahead)?, true),
+                _ => return Err("use: delegate <keyspace.table> <hours back> <hours ahead> [write]".into()),
+            };
+            let mut offer = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut offer)?;
+            let keys = d.delegate(table, back, ahead, write, &offer).await?;
+            Ok(std::io::stdout().write_all(&keys)?)
+        }
+        (Some("accept"), None) => {
+            let mut keys = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut keys)?;
+            d.accept(&keys).await
+        }
+        (Some("serve"), None) => {
+            let at = o.import.get("listen").ok_or("--listen is required")?;
+            d.serve(at).await
+        }
         (Some("queued"), None) => d.queued().await,
         (Some("resolve"), Some(id)) => match rest {
             [_, how] => d.resolve(id, how).await,
@@ -1020,7 +1248,7 @@ async fn run(o: Options) -> Result<(), Failure> {
             d.import(table, sqlite).await
         }
         _ => {
-            Err("use: key, init, sql, import, queued, resolve, forget, reseal, tend, recover, apply, add, members or remove (see --help)".into())
+            Err("use: key, init, sql, import, queued, resolve, forget, reseal, tend, recover, apply, add, members, remove, offer, delegate, accept or serve (see --help)".into())
         }
     }
 }

@@ -16,6 +16,13 @@ kontor apply   (as init) > <application>
 kontor add     --dir <directory> (admin | member) < <application>
 kontor members --dir <directory>
 kontor remove  --dir <directory> <member>...
+kontor offer   (as init) > <offer>
+kontor add     --dir <directory> delegate < <offer>
+kontor delegate --dir <directory> <keyspace.table> <hours back> <hours ahead>
+               [write] < <offer> > <keys>
+kontor accept  --dir <directory> < <keys>
+kontor serve   --dir <directory> --listen <address>
+kontor sql     --dir <directory> --delegate <identity>@<address> <statement>
 
 If the node cannot be reached, kontor reads what the device kept and queues
 writes, which it sends the next time it reaches the node.

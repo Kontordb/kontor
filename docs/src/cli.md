@@ -30,6 +30,11 @@ node, the witness and the log are kept there, so later commands need only
 | `add` | Adds an application as `admin` or `member`. Make sure who sent it: a member can read everything. |
 | `members` | Lists the members and their roles. |
 | `remove` | Removes members, by the names `add` printed. New data uses keys they do not have. |
+| `offer` | Offers this device as a delegate: writes its signing key and the key that delegations are sealed to, for an admin. |
+| `add delegate` | Adds a device that offered itself as a delegate. It gets no keys yet. |
+| `delegate` | Gives a delegate a table's rows written from `<hours back>` hours before this one to `<hours ahead>` hours after it, and the tables' definitions. With `write`, it may also write in those hours. Writes the sealed keys, for the delegate. |
+| `accept` | Takes the keys of delegations, on a delegate. |
+| `serve` | Runs statements that members sign, on a delegate, and prints its identity and address. It keeps the time, the member and the hash of each statement it runs in `audit` in its directory, before it answers. |
 
 ### Working offline
 
@@ -48,6 +53,31 @@ took, is refused and dropped, and `kontor` says which. A write queued more
 than 7 days ago waits for `kontor resolve` (D-56). A device removed while
 offline cannot send its queued writes.
 
+### Delegates
+
+A delegate is a device that runs statements for members near the data, with
+only some of the keys (D-7). It holds the keys of the hours it was given:
+rows written in other hours read as absent to it, and so do rows sealed by
+a data subject. It sees which keys a table has, and when rows were written,
+over all of history. The node takes its writes only in its hours, when it
+may write.
+
+```sh
+kontor key   --dir helper --log example.com/helper
+kontor offer --dir helper --node <identity>@<address> --no-witness > offer
+kontor add      --dir laptop delegate < offer
+kontor delegate --dir laptop app.notes 24 24 < offer > keys
+kontor accept --dir helper < keys
+kontor serve  --dir helper --listen 0.0.0.0:7000
+kontor sql --dir laptop --delegate <identity>@<address> "SELECT * FROM app.notes"
+```
+
+A member's device signs each statement it sends; the delegate runs it as
+that member's, with the member's policies. A delegation reaches no further
+than the epoch it was given in: epochs rotate daily, so delegate again each
+day. Keys it was given open the rows of its hours for as long as it keeps
+them, as with anyone who read them (D-119).
+
 ### Options
 
 | Option | Used by | Meaning |
@@ -62,6 +92,8 @@ offline cannot send its queued writes.
 | `--anchor-witness <verifier key>` | `init`, `tend` | A witness that must have cosigned the anchor log's checkpoint. |
 | `--sqlite <file>` | `import` | Read from this SQLite file, with the `sqlite3` program. |
 | `--from <table>` | `import` | The SQLite table; by default, the Kontor table's name. |
+| `--listen <address>` | `serve` | Where the delegate takes statements. |
+| `--delegate <identity>@<address>` | `sql` | Has this delegate run the statement, as `serve` printed itself. |
 
 ### Output
 

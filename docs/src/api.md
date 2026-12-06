@@ -92,6 +92,15 @@ let s = Statement::Select(
 the author's hybrid key, for a delegate or validator to check before it runs
 it; `SignedIr::hash` is what the audit log records.
 
+**Delegation (D-7, D-126).** `Client::delegate` gives a delegate the keys
+of some hours of a partition, sealed to its KEM key, and records the
+delegation in the control log; `Client::end_delegation` ends it early and
+rotates the epoch. The delegate takes the keys with
+`Client::receive_delegation`. On a delegate, `Database::answer` takes what
+a member sent with `delegation::ask`, checks the member's signature, runs
+the statement for that member, and returns the answer for
+`delegation::read_answer` and what it ran, for its audit trail.
+
 ## Other languages
 
 Libraries for Python, TypeScript and JavaScript, Swift, Kotlin and Go come
