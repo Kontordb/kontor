@@ -60,6 +60,86 @@ pub struct TableInfo {
     /// Partitions it was in before it was resealed, and how it was sealed
     /// there, which are to be retired once nothing is left to do there.
     pub former: Vec<(Place, Sealing)>,
+    /// Its chunks of time, if it is a time series.
+    pub chunks: Option<Chunks>,
+}
+
+/// How a time series is in chunks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Chunks {
+    /// Where the column of the time is: the first of the key.
+    pub column: usize,
+    /// How long a chunk is, in microseconds or in the integers of the column.
+    pub every: i64,
+    /// How long rows are kept, in microseconds, if not forever.
+    pub keep: Option<i64>,
+}
+
+/// A time as microseconds, or an integer as it is.
+pub fn instant(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(n) | Value::Timestamp(n) | Value::TimestampTz(n) => Some(*n),
+        Value::Date(d) => i64::from(*d).checked_mul(kontor_ir::value::DAY),
+        _ => None,
+    }
+}
+
+impl Chunks {
+    /// The chunk that a time is in.
+    pub fn of(&self, v: &Value) -> Option<i64> {
+        Some(instant(v)?.div_euclid(self.every))
+    }
+}
+
+/// A positive length of time without months, in microseconds.
+fn length(v: &Value) -> Result<i64, QueryError> {
+    let Value::Interval(i) = v else {
+        return Err(QueryError::Type);
+    };
+    let us = i64::from(i.days)
+        .checked_mul(kontor_ir::value::DAY)
+        .and_then(|d| d.checked_add(i.micros))
+        .filter(|us| i.months == 0 && *us > 0);
+    us.ok_or(QueryError::Range)
+}
+
+/// How a table's time series is in chunks: by its first key column, of a
+/// type with an order of time; and kept by time only if it is.
+fn chunks(s: &Schema, key: &[usize]) -> Result<Option<Chunks>, QueryError> {
+    let Some(ts) = &s.time else {
+        return Ok(None);
+    };
+    let column = position(s, &ts.column)?;
+    if key.first() != Some(&column) {
+        return Err(QueryError::InUse(ts.column.clone()));
+    }
+    let ty = s
+        .columns
+        .get(column)
+        .map(|c| &c.ty)
+        .ok_or(QueryError::Corrupt)?;
+    let every = match (ty, &ts.every) {
+        (Type::SmallInt | Type::Int, Value::Int(n)) if *n > 0 => *n,
+        (Type::SmallInt | Type::Int, Value::Int(_)) => return Err(QueryError::Range),
+        (Type::Date | Type::Timestamp | Type::TimestampTz, v) => length(v)?,
+        _ => return Err(QueryError::Type),
+    };
+    let keep = match &ts.keep {
+        None => None,
+        Some(_) if matches!(ty, Type::SmallInt | Type::Int) => {
+            return Err(QueryError::Type);
+        }
+        // Rows are sealed for their chunk, and for nothing else.
+        Some(_) if s.subject.is_some() || s.retention.is_some() => {
+            return Err(QueryError::Shape);
+        }
+        Some(v) => Some(length(v)?),
+    };
+    Ok(Some(Chunks {
+        column,
+        every,
+        keep,
+    }))
 }
 
 /// How a table is sealed.
@@ -215,6 +295,7 @@ impl TableInfo {
         self.key.iter_mut().for_each(down);
         self.sealed.iter_mut().for_each(down);
         self.subject.iter_mut().for_each(down);
+        self.chunks.iter_mut().for_each(|c| down(&mut c.column));
         for ix in &mut self.indexes {
             for k in &mut ix.keys {
                 if let IndexKey::Column(i) = k {
@@ -632,6 +713,9 @@ impl Catalog {
             }
         };
         let mut next = t.sealing();
+        if matches!(seal, Seal::Subject(Some(_))) && t.chunks.is_some_and(|c| c.keep.is_some()) {
+            return Err(QueryError::Shape);
+        }
         match seal {
             Seal::By(columns) => {
                 let sealed = columns.iter().map(column).collect::<Result<Vec<_>, _>>()?;
@@ -745,6 +829,10 @@ impl Catalog {
     fn add_reference(&mut self, table: &Table, r: &kontor_ir::Reference) -> Result<(), QueryError> {
         let child = self.table(table)?;
         let parent = self.table(&r.table)?;
+        // Forgetting old chunks deletes rows without asking who refers to them.
+        if parent.chunks.is_some_and(|c| c.keep.is_some()) {
+            return Err(QueryError::InUse(r.table.name.clone()));
+        }
         // A transaction writes one partition, which has to hold both rows.
         let same = child.places.values().next() == parent.places.values().next();
         if !child.sealed.is_empty() || !parent.sealed.is_empty() || !same {
@@ -912,6 +1000,7 @@ impl Catalog {
                 s.key.iter_mut().for_each(rename);
                 s.sealed.iter_mut().for_each(rename);
                 s.subject.iter_mut().for_each(rename);
+                s.time.iter_mut().for_each(|ts| rename(&mut ts.column));
             }
             Alter::RenameTo(name) => {
                 plain(name)?;
@@ -1022,6 +1111,7 @@ impl Catalog {
             return Err(QueryError::Shape);
         }
         let sealed = all(&s.sealed)?;
+        let chunks = chunks(s, &key)?;
         let keyspace = &s.table.keyspace;
         let home = self.keyspaces.get(keyspace);
         let home = *home.ok_or_else(|| QueryError::Unknown(keyspace.clone()))?;
@@ -1051,6 +1141,7 @@ impl Catalog {
             missing: vec![Value::Null; s.columns.len()],
             next: None,
             former: Vec::new(),
+            chunks,
             schema,
         })
     }

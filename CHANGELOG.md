@@ -49,6 +49,11 @@ Decision IDs (`D-n`) refer to the specification,
   `time_bucket_gapfill`, `locf` and `interpolate`. The differential tests
   compare them with PostgreSQL, gap filling as the same query written with
   `generate_series` and windows.
+- Time series (W5): `CREATE TABLE ... TIME SERIES (column) EVERY length
+  [KEEP length]` keeps rows in chunks of time, by the first key column. With
+  `KEEP`, each chunk is sealed for itself, and `kontor tend` deletes the
+  chunks that are older than the table keeps, with their index entries, and
+  shreds them.
 - A scan narrows by what the query says of a column equal to it in the same
   conjunction (`a.id = b.id AND a.id = 3` narrows both), and a query that
   reads one range of a table twice loads it once.

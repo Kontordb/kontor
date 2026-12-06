@@ -898,6 +898,16 @@ After the parentheses come options, in any order:
   subject and a retention together
   ([D-248](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
 
+- `TIME SERIES (column) EVERY length [KEEP length]`: the table is a time
+  series, in chunks of `length` of its first key column, a `DATE`, a
+  `TIMESTAMP`, a `TIMESTAMPTZ` (lengths are intervals without months) or an
+  integer (lengths are integers). Its rows sort by time, so a range of time
+  reads only the rows in it. With `KEEP`, of a time column only, each chunk is
+  sealed as a subject of its own, and `kontor tend` deletes the rows of
+  chunks that end more than `KEEP` before the node's time, with their index
+  entries, and shreds the chunks. Such a table has no other subject or
+  retention, and no foreign key may refer to it.
+
 Sealed and subject columns must be `NOT NULL` or part of the primary key,
 because they decide where a row is kept.
 
@@ -912,6 +922,13 @@ SEALED BY (region)
 SEALED BY SUBJECT (customer) AS person;
 CREATE TABLE shop.sessions (id UUID PRIMARY KEY, who BYTES NOT NULL)
   NONCRITICAL RETENTION 30 DAYS;
+CREATE TABLE plant.readings (
+  at     TIMESTAMP,
+  sensor TEXT,
+  temp   DOUBLE PRECISION,
+  PRIMARY KEY (at, sensor)
+)
+TIME SERIES (at) EVERY INTERVAL '1 day' KEEP INTERVAL '90 days';
 ```
 
 ### CREATE INDEX

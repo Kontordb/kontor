@@ -65,6 +65,12 @@ pub(crate) fn pair(table: u32, period: u64, subject: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+/// What a chunk of a time series is called, as a data subject. Unlike a
+/// subject's, a period's or a pair's, its first byte is 4.
+pub(crate) fn chunk(table: u32, chunk: i64) -> Vec<u8> {
+    [&[4][..], &table.to_be_bytes(), &chunk.to_be_bytes()].concat()
+}
+
 /// Where a table's roster is. Tables and indexes never have this number.
 const ROSTER: u32 = u32::MAX;
 

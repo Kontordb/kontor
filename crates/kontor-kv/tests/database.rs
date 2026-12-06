@@ -1110,3 +1110,107 @@ fn tables_are_resealed() {
         assert_eq!(db.rows(all).await, [[Int(2)], [Int(3)], [Int(5)]]);
     });
 }
+
+/// A time series that keeps its rows for a while forgets the chunks that
+/// are wholly older, with their index entries, and shreds them.
+#[test]
+fn time_series_forget_old_chunks() {
+    run(17, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        for bad in [
+            // The time is the first column of the key.
+            "CREATE TABLE s.x (dev TEXT, at TIMESTAMP, PRIMARY KEY (dev, at)) TIME SERIES (at) EVERY INTERVAL '1 day'",
+            "CREATE TABLE s.x (at TIMESTAMP PRIMARY KEY) TIME SERIES (at) EVERY INTERVAL '1 month'",
+            "CREATE TABLE s.x (at TIMESTAMP PRIMARY KEY) TIME SERIES (at) EVERY 5",
+            "CREATE TABLE s.x (at INT PRIMARY KEY) TIME SERIES (at) EVERY 5 KEEP INTERVAL '1 day'",
+            "CREATE TABLE s.x (at TIMESTAMP PRIMARY KEY, who TEXT NOT NULL) SEALED BY SUBJECT (who) TIME SERIES (at) EVERY INTERVAL '1 day' KEEP INTERVAL '2 days'",
+        ] {
+            assert!(db.define(bad).await.is_err(), "{bad}");
+        }
+        db.define(
+            "CREATE TABLE s.m (at TIMESTAMP, dev TEXT, v INT, PRIMARY KEY (at, dev)) \
+             TIME SERIES (at) EVERY INTERVAL '1 day' KEEP INTERVAL '2 days'",
+        )
+        .await
+        .unwrap();
+        db.define("CREATE INDEX m_dev ON s.m (dev)").await.unwrap();
+        // Nothing may refer to rows that go by themselves.
+        let refers = "CREATE TABLE s.r (id INT PRIMARY KEY, at TIMESTAMP, dev TEXT, \
+                      FOREIGN KEY (at, dev) REFERENCES s.m)";
+        assert!(db.define(refers).await.is_err());
+        // The nodes' clocks start 8 hours into a day, and the test takes
+        // far less than the hours between its rows and the chunks' ends.
+        let now: i64 = 1_800_000_000_000 * 1000;
+        const HOUR: i64 = 3_600_000_000;
+        let hours = [-110, -86, -60, -40, -12, 10];
+        let insert = kontor_sql::parse("INSERT INTO s.m VALUES ($1, $2, $3)").unwrap();
+        for (i, h) in hours.iter().enumerate() {
+            let at = Value::Timestamp(now + h * HOUR);
+            let dev = Text(if i % 2 == 0 { "a" } else { "b" }.into());
+            let params = [at, dev, Int(i64::try_from(i).unwrap())];
+            Box::pin(db.db.run(&db.w.dave, &insert, &params))
+                .await
+                .unwrap();
+        }
+        let table = Table {
+            keyspace: "s".into(),
+            name: "m".into(),
+        };
+        let p = db
+            .db
+            .catalog()
+            .table(&table)
+            .unwrap()
+            .place(&[])
+            .unwrap()
+            .partition;
+        let (then, before, after) = {
+            let both = [&db.w.alice, &db.w.bob];
+            let alice = &db.w.alice;
+            let c = db.db.client(HOME).unwrap();
+            c.grant_shred(alice, alice.id()).await.unwrap();
+            let then = c.head(p).unwrap();
+            let before = c.scan(p, &[], None, Some(then)).await.unwrap().len();
+            Box::pin(db.db.forget_history(alice)).await.unwrap();
+            let c = db.db.client(HOME).unwrap();
+            c.rebuild_all(both, 0).await.unwrap();
+            c.complete_shreds(alice, p).await.unwrap();
+            let after = c.scan(p, &[], None, Some(then)).await.unwrap().len();
+            (then, before, after)
+        };
+        let _ = then;
+        // Kept: what is in a chunk that ends after two days ago.
+        const DAY: i64 = 24 * HOUR;
+        let until = (now - 2 * DAY).div_euclid(DAY) * DAY;
+        let kept: Vec<i64> = hours
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| now + *h * HOUR >= until)
+            .map(|(i, _)| i64::try_from(i).unwrap())
+            .collect();
+        assert!(kept.len() < hours.len() && !kept.is_empty(), "{kept:?}");
+        let rows = db.rows("SELECT v FROM s.m ORDER BY v").await;
+        let want: Vec<Vec<Value>> = kept.iter().map(|v| vec![Int(*v)]).collect();
+        assert_eq!(rows, want);
+        // The index forgot them too.
+        let a = db
+            .rows("SELECT v FROM s.m WHERE dev = 'a' ORDER BY v")
+            .await;
+        let want: Vec<Vec<Value>> = kept
+            .iter()
+            .filter(|v| *v % 2 == 0)
+            .map(|v| vec![Int(*v)])
+            .collect();
+        assert_eq!(a, want);
+        // What the old version had is shredded: rows and index entries.
+        let gone = 2 * (hours.len() - kept.len());
+        assert_eq!(after, before - gone, "{before} {after}");
+        // Forgetting again changes nothing.
+        Box::pin(db.db.forget_history(&db.w.alice)).await.unwrap();
+        assert_eq!(
+            db.rows("SELECT v FROM s.m ORDER BY v").await.len(),
+            kept.len()
+        );
+    });
+}

@@ -12,17 +12,19 @@ use core::fmt;
 
 use kontor_caps::{BlockStore, Entropy};
 use kontor_crypto::{CipherSuite, CryptoError, Label, hash};
-use kontor_ir::{Ir as _, RefAction, Statement, Table, Value};
+use kontor_ir::{Ir as _, RefAction, Statement, Table, Type, Value};
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Mode, Schema};
 use kontor_log::log::NodeApi;
-use kontor_query::{Catalog, Change, Place, Plan, QueryError, Row, Scan, TableInfo, Target};
+use kontor_query::{
+    Catalog, Change, Chunks, Place, Plan, QueryError, Row, Scan, TableInfo, Target,
+};
 use kontor_query::{index_entry, index_key, index_target, index_values, key, read_row, write_row};
 use kontor_types::{DomainId, KeyspaceId, PartitionId};
 
 use crate::client::Value as Stored;
-use crate::retention::{name, over, pair, period, roster, roster_entry};
+use crate::retention::{chunk, name, over, pair, period, roster, roster_entry};
 use crate::{Client, Op, Signer, Txn};
 
 /// How much of a statement is in one row. Rows have to fit into a page.
@@ -207,6 +209,10 @@ fn whose(t: &TableInfo, row: &Row) -> Option<Vec<u8>> {
 /// What a row is sealed for, written in `period` if its table has a
 /// retention: its data subject, the period, or both.
 fn sealed_for(t: &TableInfo, period: Option<u64>, row: &Row) -> Option<Vec<u8>> {
+    // A time series that forgets old chunks seals each for itself.
+    if let Some(c) = t.chunks.filter(|c| c.keep.is_some()) {
+        return Some(chunk(t.id, c.of(row.get(c.column)?)?));
+    }
     match (period, whose(t, row)) {
         (Some(n), Some(who)) => Some(pair(t.id, n, &who)),
         (Some(n), None) => Some(name(t.id, n)),
@@ -650,6 +656,15 @@ where
             return Err(DbError::Transaction);
         }
         self.refresh().await?;
+        let kept: Vec<Table> = self
+            .catalog
+            .tables()
+            .filter(|t| t.chunks.is_some_and(|c| c.keep.is_some()))
+            .map(|t| t.schema.table.clone())
+            .collect();
+        for t in &kept {
+            Box::pin(self.forget_chunks(admin, t)).await?;
+        }
         let (catalog, clients) = (&self.catalog, &mut self.clients);
         for t in catalog.tables() {
             let Some(days) = t.schema.retention else {
@@ -691,6 +706,84 @@ where
                     };
                     let skip = Some(&roster(t.id)[..]);
                     Box::pin(c.succeed_with(admin, p, &from, &to, skip, Some(first))).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the rows of a time series' chunks that are older than it
+    /// keeps, with their index entries, and shreds the chunks.
+    async fn forget_chunks(&mut self, admin: &Signer<S>, table: &Table) -> Result<(), DbError> {
+        let t = self.catalog.table(table)?;
+        let Some(Chunks {
+            column,
+            every,
+            keep: Some(keep),
+        }) = t.chunks
+        else {
+            return Ok(());
+        };
+        let ty = t.schema.columns.get(column).map(|c| c.ty.clone());
+        let places: Vec<Place> = t.places.values().copied().collect();
+        for place in places {
+            let Some(c) = self.clients.get_mut(&place.domain) else {
+                continue;
+            };
+            if c.control().shredder(&admin.id()).is_err() {
+                continue;
+            }
+            // Log time is in milliseconds; chunks wholly before the cut go.
+            let now = i64::try_from(c.time().await?.to_u64()).map_err(|_| KvError::Corrupt)?;
+            let cut = now.saturating_mul(1000).saturating_sub(keep);
+            let until = cut.div_euclid(every).saturating_mul(every);
+            let bound = match ty {
+                Some(Type::Date) => Value::Date(
+                    i32::try_from(until.div_euclid(kontor_ir::value::DAY)).unwrap_or(i32::MIN),
+                ),
+                Some(Type::TimestampTz) => Value::TimestampTz(until),
+                _ => Value::Timestamp(until),
+            };
+            let t = self.catalog.table(table)?;
+            let (lo, hi) = (key(t, []), key(t, [&bound]));
+            let c = self.client(place.domain)?;
+            let found = c.scan(place.partition, &lo, Some(&hi), None).await?;
+            let t = self.catalog.table(table)?;
+            let mut rows = Vec::new();
+            let mut chunks = BTreeSet::new();
+            for (k, v) in found {
+                let Stored::Bytes(v) = v else {
+                    return Err(KvError::Corrupt.into());
+                };
+                let row = read_row(t, &k, &v)?;
+                let n = row.get(column).and_then(|v| t.chunks?.of(v));
+                chunks.insert(n.ok_or(KvError::Corrupt)?);
+                rows.push(row);
+            }
+            for batch in rows.chunks(FILL) {
+                let changes: Vec<Change> = batch
+                    .iter()
+                    .map(|row| Change {
+                        old: Some(row.clone()),
+                        new: None,
+                    })
+                    .collect();
+                self.open = Some(Open::Empty);
+                let wrote = self.write(table, &changes).await;
+                match wrote {
+                    Ok(()) => self.commit(admin).await?,
+                    Err(e) => {
+                        self.open = None;
+                        return Err(e);
+                    }
+                }
+            }
+            let id = self.catalog.table(table)?.id;
+            let c = self.client(place.domain)?;
+            for n in chunks {
+                let name = chunk(id, n);
+                if c.knows(place.partition, &name)? {
+                    Box::pin(c.shred(admin, place.partition, &name)).await?;
                 }
             }
         }

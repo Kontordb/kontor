@@ -101,6 +101,14 @@ const GOOD: &[(&str, &str)] = &[
         "(create-table app.sessions ((id uuid)) (key id) (check) (sealed) (subject) (retention 30))",
     ),
     (
+        "CREATE TABLE m.r (at TIMESTAMP, dev TEXT, v FLOAT, PRIMARY KEY (at, dev)) TIME SERIES (at) EVERY INTERVAL '1 day' KEEP INTERVAL '30 days'",
+        "(create-table m.r ((at timestamp) (dev text) (v float nullable)) (key at dev) (check) (sealed) (subject) (time-series at (interval 0 1 0) (interval 0 30 0)))",
+    ),
+    (
+        "CREATE TABLE m.n (t INT PRIMARY KEY) TIME SERIES (t) EVERY 1000",
+        "(create-table m.n ((t int)) (key t) (check) (sealed) (subject) (time-series t 1000))",
+    ),
+    (
         "CREATE TABLE b.orders (id UUID PRIMARY KEY, customer UUID NOT NULL, region TEXT, amount INT CHECK (amount > 0)) SEALED BY (region) SEALED BY SUBJECT (customer)",
         "(create-table b.orders ((id uuid) (customer uuid) (region text nullable) (amount int nullable)) (key id) (check (> amount 0)) (sealed region) (subject customer))",
     ),

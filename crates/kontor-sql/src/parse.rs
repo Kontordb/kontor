@@ -14,7 +14,7 @@ use kontor_ir::{
     End, Enforced, Expr, Fold, Frame, GapFill, Graph, GraphTable, Index, Ir as _, Join, JsonKind,
     JsonQuery, JsonSpec, JsonTable, Label, LabelExpr, MAX_REPEAT, Named, Node, OnFail, Op, Order,
     PathMode, PathPattern, Policy, Query, Recursive, RefAction, Reference, Schema, Seal, Statement,
-    Step, Table, TableColumn, Type, Unit, Value, View, Window, Wrapper,
+    Step, Table, TableColumn, TimeSeries, Type, Unit, Value, View, Window, Wrapper,
 };
 
 use crate::SqlError;
@@ -540,6 +540,7 @@ impl Parser {
                 subject: None,
                 subject_kind: None,
                 retention: None,
+                time: None,
                 unique: Vec::new(),
                 references: Vec::new(),
             };
@@ -646,6 +647,7 @@ impl Parser {
             subject: None,
             subject_kind: None,
             retention: None,
+            time: None,
             unique: Vec::new(),
             references: Vec::new(),
         };
@@ -657,6 +659,26 @@ impl Parser {
             c.nullable &= !s.key.contains(&c.name);
         }
         loop {
+            if self.word("time") {
+                self.need("series")?;
+                if s.time.is_some() {
+                    return Err(self.error("one time series"));
+                }
+                let column = self.parens(Self::name)?;
+                self.need("every")?;
+                let every = self.value()?;
+                let keep = if self.word("keep") {
+                    Some(self.value()?)
+                } else {
+                    None
+                };
+                s.time = Some(TimeSeries {
+                    column,
+                    every,
+                    keep,
+                });
+                continue;
+            }
             if self.word("noncritical") {
                 self.need("retention")?;
                 let e = self.error("a number of days");

@@ -48,7 +48,12 @@ create-table     = [h<"create-table">, table, [* column],
                     [h<"key">, * name], [h<"check">, * expr],
                     [h<"sealed">, * name], [h<"subject">, ? (name, ? name)],
                     ? [h<"retention">, 1..4294967295],
+                    ? time-series,
                     * [h<"unique">, + name], * reference]
+; Rows in chunks of a time column, the first of the key: chunks of `every`
+; (an interval without months, or an integer), and chunks older than `keep`
+; forgotten.
+time-series      = [h<"time-series">, name, value, ? value]
 column           = [name, type, ? h<"nullable">, ? [h<"default">, expr]]
 reference        = [h<"references">, [+ name], table, [* name],
                     ref-action, ref-action]          ; on delete, on update

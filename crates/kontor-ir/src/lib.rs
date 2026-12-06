@@ -1410,10 +1410,49 @@ pub struct Schema {
     pub subject_kind: Option<String>,
     /// Days that its history is kept, if not forever (D-82).
     pub retention: Option<u32>,
+    /// Whether its rows are a time series, in chunks of time.
+    pub time: Option<TimeSeries>,
     /// Lists of columns whose values no two rows share, but for nulls.
     pub unique: Vec<Vec<String>>,
     /// Foreign keys.
     pub references: Vec<Reference>,
+}
+
+/// How a table's rows are kept as a time series.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TimeSeries {
+    /// The column of the time: the first of the key, a date, a timestamp or
+    /// an integer.
+    pub column: String,
+    /// How long a chunk is: an interval without months, or an integer for an
+    /// integer column.
+    pub every: Value,
+    /// How long rows are kept, by their time, if not forever: an interval
+    /// without months. Chunks wholly older are forgotten.
+    pub keep: Option<Value>,
+}
+
+impl Ir for TimeSeries {
+    fn node(&self) -> Node {
+        let parts = [self.column.node(), self.every.node()];
+        call(
+            "time-series",
+            parts.into_iter().chain(self.keep.as_ref().map(Ir::node)),
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let (column, every, keep) = match head(n)? {
+            ("time-series", [c, e]) => (c, e, None),
+            ("time-series", [c, e, k]) => (c, e, Some(Value::read(k)?)),
+            _ => return Err(IrError::Shape),
+        };
+        Ok(Self {
+            column: String::read(column)?,
+            every: Value::read(every)?,
+            keep,
+        })
+    }
 }
 
 /// A rule about rows that keys do not enforce (D-79).
@@ -2610,6 +2649,7 @@ impl Ir for Schema {
             ),
         ];
         let retention = retention.map(|n| call("retention", [n]));
+        let time = self.time.iter().map(Ir::node);
         let unique = self.unique.iter().map(|u| call("unique", nodes(u)));
         let references = self.references.iter().map(Ir::node);
         call(
@@ -2617,6 +2657,7 @@ impl Ir for Schema {
             parts
                 .into_iter()
                 .chain(retention)
+                .chain(time)
                 .chain(unique)
                 .chain(references),
         )
@@ -2653,6 +2694,11 @@ impl Ir for Schema {
                 Some(("retention", _)) => return Err(IrError::Shape),
                 _ => None,
             },
+            time: rest
+                .iter()
+                .find(|n| matches!(head(n), Ok(("time-series", _))))
+                .map(TimeSeries::read)
+                .transpose()?,
             unique: rest
                 .iter()
                 .filter(|n| matches!(head(n), Ok(("unique", _))))
