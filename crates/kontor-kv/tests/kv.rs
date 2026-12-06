@@ -335,6 +335,32 @@ fn counters_merge_through_rebuilds() {
     });
 }
 
+/// The node takes no write to a retired partition (D-81), even one built
+/// before, by someone who still had the keys.
+#[test]
+fn retired_partitions_take_no_writes() {
+    run(15, |mut w| async move {
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"late", b"1");
+        let prepared = kv.prepare(&w.dave, &t).await.unwrap();
+        let built = kv.assemble(&prepared, &w.dave).unwrap();
+        // Only admins retire.
+        assert_eq!(kv.retire(&w.dave, p).await, Err(KvError::Unauthorized));
+        kv.retire(&w.alice, p).await.unwrap();
+        kv.retire(&w.alice, p).await.unwrap();
+        assert!(kv.retired(p));
+        assert_eq!(kv.order(built).await.unwrap_err(), KvError::RetiredEpoch);
+        assert_eq!(kv.get(p, b"late", None).await, Err(KvError::KeyCustody));
+        // Nor can its epoch move on.
+        assert!(kv.rotate_epoch(&w.alice, p).await.is_err());
+    });
+}
+
 #[test]
 fn offline_writes_and_epochs() {
     run(4, |mut w| async move {

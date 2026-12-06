@@ -1140,6 +1140,12 @@ where
                     c.forget_views(*partition);
                     c.untidy = true;
                 }
+                // So does a retired partition, whose keys go.
+                if let Body::Retire(p) = &entry.body {
+                    c.caches.remove(p);
+                    c.opened.clear();
+                    c.untidy = true;
+                }
             }
             Appended::Commit {
                 partition,

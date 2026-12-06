@@ -755,6 +755,37 @@ the key, a sealing, an index or a foreign key, or one that a check, policy or
 view names, and a table that a view names. Such statements are refused; drop
 what uses it first.
 
+### SEAL
+
+```sql
+SEAL shop.invoices BY (region, tier);
+SEAL shop.invoices BY ();
+SEAL shop.invoices BY SUBJECT (customer) AS person;
+```
+
+`SEAL` changes how a table that has rows is sealed: by other columns, by
+none (`BY ()`, into its keyspace's partition), or by another data subject
+(`BY SUBJECT ()` for none). Resealing is a migration
+([D-81](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)):
+
+1. `SEAL` starts it. Queries go on reading the rows where they are, but
+   nothing can change them, or the table's columns and indexes, until it
+   is done. `CREATE PARTITION` now makes partitions for the new sealing.
+2. `kontor reseal`, or the next `kontor tend`, writes each row again in its
+   new partition, under that partition's keys and its new subject's. It
+   stops, and changes nothing, if a row has no partition to go to, or if
+   rows of two partitions would have one key in one. Run it again once
+   the partitions are there.
+3. Then the table is sealed the new way, and each old partition is
+   retired: its keys are destroyed, it takes no more writes, and the
+   control log records it.
+
+`SEAL` with the sealing a table has calls off a reseal that has not
+finished. Rows resealed by subject in the same partition are written over;
+the versions before stay in its history, under the old subjects' keys. A
+table that leaves its keyspace's partition has its rows deleted there, but
+the partition is not retired: other tables use it.
+
 ### DROP
 
 ```sql
@@ -797,6 +828,5 @@ Each of these is refused by the parser or the planner:
   `CREATE OR REPLACE VIEW`, writing to views, and materialized views;
   `GRANT` and `REVOKE`.
 - `MODE MERGEABLE`, `ACCESS OBLIVIOUS`, a keyspace retention other than
-  `FOREVER`, `RETENTION` on a table without `NONCRITICAL`, and resealing a
-  table (`SEAL ... BY`).
+  `FOREVER`, and `RETENTION` on a table without `NONCRITICAL`.
 - Several statements in one string.

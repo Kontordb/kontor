@@ -14,6 +14,11 @@ Decision IDs (`D-n`) refer to the specification,
   (adding, dropping and renaming columns, renaming tables, defaults and
   `DROP NOT NULL`), `DROP VIEW`, `DROP INDEX`, `DROP POLICY`, `DROP
   KEYSPACE`, and `IF [NOT] EXISTS`.
+- Resealing (D-81): `SEAL table BY (columns)` and `SEAL table BY SUBJECT
+  (column)` change how a table with rows is sealed. `kontor reseal`, or
+  `kontor tend`, moves its rows to their new partitions, then retires the
+  old ones with a new `Retire` control entry, after which the node takes
+  no writes there and members destroy their keys.
 - Scalar functions of text, numbers, dates and times, arrays and bytes:
   `substring`, `position`, `trim`, `replace`, `left`, `right`, `lpad`,
   `split_part`, `concat`, `round`, `trunc`, `ceil`, `floor`, `power`, `sqrt`,

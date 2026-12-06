@@ -10,7 +10,7 @@ use core::mem;
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
     Action, Aggregate, Alter, Bound, Column, Conflict, Enforced, Expr, Fold, Frame, Index, Ir as _,
-    Join, Named, Node, Op, Order, Policy, Query, Recursive, RefAction, Reference, Schema,
+    Join, Named, Node, Op, Order, Policy, Query, Recursive, RefAction, Reference, Schema, Seal,
     Statement, Step, Table, Type, Unit, Value, View, Window,
 };
 
@@ -308,6 +308,9 @@ impl Parser {
             self.need("table")?;
             let table = self.table()?;
             return Ok(Statement::AlterTable(table, self.alter()?));
+        }
+        if self.word("seal") {
+            return self.seal();
         }
         if !self.word("create") {
             return Err(self.error("a statement"));
@@ -662,6 +665,37 @@ impl Parser {
             }
         }
         Ok(s)
+    }
+
+    /// `SEAL table BY [SUBJECT] (columns)`, after `SEAL` (D-81).
+    fn seal(&mut self) -> Result<Statement, SqlError> {
+        let table = self.table()?;
+        self.need("by")?;
+        let subject = self.word("subject");
+        self.expect("(")?;
+        let names = if self.symbol(")") {
+            Vec::new()
+        } else {
+            let names = self.list(Self::name)?;
+            self.expect(")")?;
+            names
+        };
+        if !subject {
+            return Ok(Statement::Seal(table, Seal::By(names)));
+        }
+        let mut names = names.into_iter();
+        let column = names.next();
+        if names.next().is_some() {
+            return Err(self.error("one column"));
+        }
+        let kind = match column {
+            Some(_) if self.word("as") => Some(self.name()?),
+            _ => None,
+        };
+        Ok(Statement::Seal(
+            table,
+            Seal::Subject(column.map(|c| (c, kind))),
+        ))
     }
 
     /// A column or a constraint.

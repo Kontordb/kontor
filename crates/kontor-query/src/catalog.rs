@@ -8,8 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use kontor_ir::{
-    Action, Alter, Column, Expr, Op, Policy, Query, RefAction, Schema, Statement, Step, Table,
-    Type, Value, View,
+    Action, Alter, Column, Expr, Op, Policy, Query, RefAction, Schema, Seal, Statement, Step,
+    Table, Type, Value, View,
 };
 use kontor_types::{DomainId, PartitionId};
 
@@ -54,6 +54,24 @@ pub struct TableInfo {
     pub slots: Vec<Option<usize>>,
     /// Each column's value in rows stored before it was added.
     pub missing: Row,
+    /// How it is being resealed, if it is (D-81).
+    pub next: Option<Sealing>,
+    /// Partitions it was in before it was resealed, and how it was sealed
+    /// there, which are to be retired once nothing is left to do there.
+    pub former: Vec<(Place, Sealing)>,
+}
+
+/// How a table is sealed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Sealing {
+    /// Where the columns are whose values have partitions.
+    pub sealed: Vec<usize>,
+    /// Where the column is that names the data subject.
+    pub subject: Option<usize>,
+    /// What kind of subject it names.
+    pub subject_kind: String,
+    /// Its partitions, by the values of the sealed columns.
+    pub places: BTreeMap<Row, Place>,
 }
 
 /// An index.
@@ -93,6 +111,16 @@ impl TableInfo {
         position(&self.schema, name)
     }
 
+    /// How it is sealed now.
+    pub fn sealing(&self) -> Sealing {
+        Sealing {
+            sealed: self.sealed.clone(),
+            subject: self.subject,
+            subject_kind: self.subject_kind.clone(),
+            places: self.places.clone(),
+        }
+    }
+
     /// The place for a row.
     pub fn place(&self, row: &[Value]) -> Option<Place> {
         let values: Row = self
@@ -102,6 +130,14 @@ impl TableInfo {
             .cloned()
             .collect();
         self.places.get(&values).copied()
+    }
+
+    /// Refuses what would change its rows while it is resealed.
+    pub fn writable(&self) -> Result<(), QueryError> {
+        match self.next {
+            Some(_) => Err(QueryError::Resealing(self.schema.table.name.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Which rows policies allow for `action`. With any policy, what no policy
@@ -200,6 +236,12 @@ impl Catalog {
     /// Whether a statement changes anything: `false` for one under
     /// `IF [NOT] EXISTS` that need not run.
     pub fn needed(&self, s: &Statement) -> bool {
+        if let Statement::Seal(t, seal) = s
+            && let Ok(info) = self.table(t)
+            && info.next.is_none()
+        {
+            return self.sealing(info, seal).is_ok_and(|n| n != info.sealing());
+        }
         let Statement::Quietly(s) = s else {
             return true;
         };
@@ -218,6 +260,11 @@ impl Catalog {
                 .is_some_and(|t| t.policies.iter().any(|p| p.name == *n)),
             _ => true,
         }
+    }
+
+    /// Whether a place is a keyspace's, which its unsealed tables share.
+    pub fn shared(&self, place: &Place) -> bool {
+        self.keyspaces.values().any(|p| p == place)
     }
 
     /// Whether a table or a view has this name.
@@ -317,17 +364,27 @@ impl Catalog {
             }
             Statement::CreatePartition(table, values, _) => {
                 let t = self.table(table)?;
-                let types = t.sealed.iter().filter_map(|i| t.schema.columns.get(*i));
+                // While a table is resealed by other columns, new partitions
+                // are for those.
+                let s = match &t.next {
+                    Some(n) if n.sealed != t.sealed => n.clone(),
+                    _ => t.sealing(),
+                };
+                let types = s.sealed.iter().filter_map(|i| t.schema.columns.get(*i));
                 let fit = types.zip(values).all(|(c, v)| fits(&c.ty, v));
-                if t.sealed.is_empty() || t.sealed.len() != values.len() || !fit {
+                if s.sealed.is_empty() || s.sealed.len() != values.len() || !fit {
                     return Err(QueryError::Type);
                 }
                 let place = place.ok_or(QueryError::Corrupt)?;
-                if t.places.contains_key(values) {
+                if s.places.contains_key(values) {
                     return Err(QueryError::Exists(table.name.clone()));
                 }
                 if let Some(t) = self.tables.get_mut(table) {
-                    t.places.insert(values.clone(), place);
+                    let places = match &mut t.next {
+                        Some(n) if n.sealed != t.sealed => &mut n.places,
+                        _ => &mut t.places,
+                    };
+                    places.insert(values.clone(), place);
                 }
                 self.number()?;
             }
@@ -343,6 +400,7 @@ impl Catalog {
                 self.number()?;
             }
             Statement::CreateIndex(ix) => {
+                self.table(&ix.table)?.writable()?;
                 self.add_index(&ix.table, &ix.name, &ix.columns, ix.unique)?;
             }
             Statement::CreateView(v) => {
@@ -411,7 +469,51 @@ impl Catalog {
                 self.number()?;
             }
             Statement::AlterTable(t, a) => {
+                self.table(t)?.writable()?;
                 self.alter(t, a)?;
+                self.number()?;
+            }
+            Statement::Seal(table, seal) => {
+                let t = self.table(table)?;
+                let next = self.sealing(t, seal)?;
+                let info = self.tables.get_mut(table).ok_or(QueryError::Corrupt)?;
+                match info.next.take() {
+                    // Sealing it as it is calls off what was under way: the
+                    // partitions made for it are not needed.
+                    Some(n) if next == info.sealing() => {
+                        let unused = n
+                            .places
+                            .values()
+                            .filter(|p| !info.places.values().any(|q| q == *p));
+                        let unused: Vec<Place> = unused.copied().collect();
+                        info.former
+                            .extend(unused.into_iter().map(|p| (p, n.clone())));
+                    }
+                    Some(_) => return Err(QueryError::Resealing(table.name.clone())),
+                    None if next == info.sealing() => {}
+                    None => info.next = Some(next),
+                }
+                self.number()?;
+            }
+            Statement::Resealed(table) => {
+                let info = self.tables.get_mut(table);
+                let info = info.ok_or_else(|| QueryError::Unknown(table.name.clone()))?;
+                let next = info.next.take().ok_or(QueryError::Shape)?;
+                let old = info.sealing();
+                info.former
+                    .extend(old.places.values().map(|p| (*p, old.clone())));
+                info.former
+                    .retain(|(p, _)| !next.places.values().any(|q| q == p));
+                let name = |i: &usize| info.schema.columns.get(*i).map(|c| c.name.clone());
+                info.schema.sealed = next.sealed.iter().filter_map(name).collect();
+                info.schema.subject = next.subject.as_ref().and_then(name);
+                let own = format!("{}.{}", table.keyspace, table.name);
+                info.schema.subject_kind = (next.subject.is_some() && next.subject_kind != own)
+                    .then(|| next.subject_kind.clone());
+                info.sealed = next.sealed;
+                info.subject = next.subject;
+                info.subject_kind = next.subject_kind;
+                info.places = next.places;
                 self.number()?;
             }
             Statement::Quietly(s) => self.change(s, place)?,
@@ -422,6 +524,65 @@ impl Catalog {
             | Statement::Returning(..) => return Err(QueryError::Shape),
         }
         Ok(())
+    }
+
+    /// How `seal` would have a table sealed.
+    fn sealing(&self, t: &TableInfo, seal: &Seal) -> Result<Sealing, QueryError> {
+        let column = |name: &String| {
+            let i = t.column(name)?;
+            match t.schema.columns.get(i) {
+                Some(c) if !c.nullable => Ok(i),
+                _ => Err(QueryError::Null(name.clone())),
+            }
+        };
+        let mut next = t.sealing();
+        match seal {
+            Seal::By(columns) => {
+                let sealed = columns.iter().map(column).collect::<Result<Vec<_>, _>>()?;
+                if sealed
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| sealed.iter().take(i).any(|d| d == c))
+                {
+                    return Err(QueryError::Shape);
+                }
+                if sealed == t.sealed {
+                    return Ok(next);
+                }
+                next.places = BTreeMap::new();
+                if sealed.is_empty() {
+                    let home = self.keyspaces.get(&t.schema.table.keyspace);
+                    next.places
+                        .insert(Row::new(), *home.ok_or(QueryError::Corrupt)?);
+                }
+                // As for a new table: each partition has its own rows, and a
+                // transaction is in one.
+                let ix = t.indexes.iter().filter(|i| i.unique);
+                if let Some(ix) = ix
+                    .into_iter()
+                    .find(|i| !sealed.iter().all(|s| i.columns.contains(s)))
+                {
+                    return Err(QueryError::Partitioned(ix.name.clone()));
+                }
+                let refers = !t.references.is_empty()
+                    || self
+                        .tables
+                        .values()
+                        .any(|o| o.references.iter().any(|r| r.table == t.schema.table));
+                if refers && !sealed.is_empty() {
+                    return Err(QueryError::Partitioned(t.schema.table.name.clone()));
+                }
+                next.sealed = sealed;
+            }
+            Seal::Subject(s) => {
+                next.subject = s.as_ref().map(|(c, _)| column(c)).transpose()?;
+                let kind = s.as_ref().and_then(|(_, k)| k.clone());
+                let table = &t.schema.table;
+                next.subject_kind =
+                    kind.unwrap_or_else(|| format!("{}.{}", table.keyspace, table.name));
+            }
+        }
+        Ok(next)
     }
 
     fn add_index(
@@ -753,6 +914,8 @@ impl Catalog {
             places: unsealed.into_iter().collect(),
             slots,
             missing: vec![Value::Null; s.columns.len()],
+            next: None,
+            former: Vec::new(),
             schema,
         })
     }

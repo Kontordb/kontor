@@ -245,7 +245,8 @@ impl<S: CipherSuite> LogState<S> {
         if m.location != part.location {
             return Err(KvError::Unauthorized);
         }
-        if fresh && m.epoch != config.epoch {
+        // A retired partition's epochs are all over (D-81).
+        if fresh && (m.epoch != config.epoch || config.retired) {
             return Err(KvError::RetiredEpoch);
         }
         self.control.writer(&manifest.signed().submitter())?;

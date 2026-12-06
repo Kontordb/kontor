@@ -7,6 +7,7 @@ statement = query / insert / update / delete / returning / schema-statement
 schema-statement = create-keyspace / create-table / create-partition
           / create-policy / create-index / create-view / alter-table
           / drop-table / drop-view / drop-keyspace / drop-index / drop-policy
+          / seal / resealed
 quiet-statement = create-keyspace / create-table / create-index / create-view
           / drop-table / drop-view / drop-keyspace / drop-index / drop-policy
 
@@ -52,6 +53,9 @@ ref-action       = h<"no-action"> / h<"cascade"> / h<"set-null">
 create-index     = [h<"create-index">, name, table, [+ name], ? h<"unique">]
 create-view      = [h<"create-view">, table, [* name], query]
 alter-table      = [h<"alter-table">, table, alter]
+seal             = [h<"seal">, table, [h<"by">, * name]
+                                    / [h<"subject">, ? (name, ? name)]]
+resealed         = [h<"resealed">, table]          ; only a reseal writes it
 alter            = [h<"add-column">, column] / [h<"drop-column">, name]
                  / [h<"rename-column">, name, name] / [h<"rename-to">, name]
                  / [h<"set-default">, name, ? expr] / [h<"drop-not-null">, name]

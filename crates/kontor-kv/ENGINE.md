@@ -231,6 +231,16 @@ The shred completes when two conditions hold:
 Completion deletes the generation's secret from the key tree, then
 appends a `ShredComplete` control entry.
 
+## Retiring a partition (D-81)
+
+When a table is resealed, its rows are written again into its new
+partitions, and an admin retires each old one with a `Retire` control
+entry. From that position on the node orders no commit there, whatever
+epoch it was built under. Each member that follows the entry destroys the
+partition's keys, as a member does after a re-key, and the admin that signs
+it renews the domain's recovery slot, so the keys cannot be recovered
+either.
+
 ## Re-keying (doc 14 §7)
 
 1. Rebuild to the head, so every verdict is recorded.

@@ -322,6 +322,217 @@ where
         rebuilders: [&Signer<S>; 2],
         s: &Statement,
     ) -> Result<(), DbError> {
+        // Only [`Database::reseal`] knows that the rows were moved.
+        if matches!(s, Statement::Resealed(_)) {
+            return Err(QueryError::Shape.into());
+        }
+        Box::pin(self.record(admin, rebuilders, s)).await
+    }
+
+    /// Moves a table that is being resealed (D-81) to its new partitions,
+    /// makes it sealed as it is to be, and retires the partitions it was in.
+    /// Each row is written again, under the keys of its new partition and
+    /// for its new data subject, in transactions of the admin's own; the
+    /// table's rows cannot change until it is done. If it stops, it can be
+    /// run again. With no reseal under way, it retires what one left.
+    pub async fn reseal(
+        &mut self,
+        admin: &Signer<S>,
+        rebuilders: [&Signer<S>; 2],
+        table: &Table,
+    ) -> Result<(), DbError> {
+        if self.open.is_some() {
+            return Err(DbError::Transaction);
+        }
+        self.refresh().await?;
+        let t = self.catalog.table(table)?.clone();
+        if let Some(next) = &t.next {
+            let mut moved = t.clone();
+            moved.sealed.clone_from(&next.sealed);
+            moved.subject = next.subject;
+            moved.subject_kind.clone_from(&next.subject_kind);
+            moved.places.clone_from(&next.places);
+            moved.next = None;
+            self.copy(admin, &t, &moved).await?;
+            let done = Statement::Resealed(table.clone());
+            Box::pin(self.record(admin, rebuilders, &done)).await?;
+        }
+        self.retire(admin, table).await
+    }
+
+    /// Moves every table that is being resealed, as [`Database::reseal`]
+    /// does, and retires what reseals left. Returns the tables it did not
+    /// finish, and why.
+    pub async fn reseal_all(
+        &mut self,
+        admin: &Signer<S>,
+        rebuilders: [&Signer<S>; 2],
+    ) -> Result<Vec<(Table, DbError)>, DbError> {
+        self.refresh().await?;
+        let tables: Vec<Table> = self
+            .catalog
+            .tables()
+            .filter(|t| t.next.is_some() || !t.former.is_empty())
+            .map(|t| t.schema.table.clone())
+            .collect();
+        let mut failed = Vec::new();
+        for t in tables {
+            if let Err(e) = Box::pin(self.reseal(admin, rebuilders, &t)).await {
+                failed.push((t, e));
+            }
+        }
+        Ok(failed)
+    }
+
+    /// Writes the rows of `t` as `moved` keeps them. Nothing is written if
+    /// a row has no partition there, or two rows would have one key.
+    async fn copy(
+        &mut self,
+        admin: &Signer<S>,
+        t: &TableInfo,
+        moved: &TableInfo,
+    ) -> Result<(), DbError> {
+        let kept = match t.schema.retention {
+            Some(days) => Some(period(self.client(self.home)?.time().await?, days)),
+            None => None,
+        };
+        let lo = key(t, []);
+        let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
+        let mut rows = Vec::new();
+        for p in t.places.values() {
+            let c = self.clients.get_mut(&p.domain).ok_or(DbError::NoPlace)?;
+            for (k, v) in c.scan(p.partition, &lo, Some(&hi), None).await? {
+                let Stored::Bytes(v) = v else {
+                    return Err(KvError::Corrupt.into());
+                };
+                rows.push(read_row(t, &k, &v)?);
+            }
+        }
+        let mut ops: BTreeMap<Place, BTreeMap<Vec<u8>, Op>> = BTreeMap::new();
+        for row in &rows {
+            let q = moved.place(row).ok_or(DbError::NoPlace)?;
+            let subject = sealed_for(moved, kept, row);
+            let mut writes = vec![write_row(moved, row)];
+            writes.extend(moved.indexes.iter().map(|ix| index_entry(moved, ix, row)));
+            let there = ops.entry(q).or_default();
+            for (key, value) in writes {
+                if there.contains_key(&key) {
+                    return Err(DbError::Duplicate);
+                }
+                let subject = subject.clone();
+                there.insert(
+                    key.clone(),
+                    Op::Put {
+                        key,
+                        value,
+                        subject,
+                    },
+                );
+            }
+            if let (Some(now), Some(who), Some(sealed)) = (kept, whose(moved, row), &subject) {
+                let c = self.clients.get_mut(&q.domain).ok_or(DbError::NoPlace)?;
+                let key = roster_entry(t.id, now, &c.subject_tag(q.partition, sealed)?);
+                let subject = Some(sealed.clone());
+                let op = Op::Put {
+                    key: key.clone(),
+                    value: who,
+                    subject,
+                };
+                ops.entry(q).or_default().insert(key, op);
+            }
+        }
+        for (q, ops) in ops {
+            let c = self.clients.get_mut(&q.domain).ok_or(DbError::NoPlace)?;
+            let ops: Vec<Op> = ops.into_values().collect();
+            for chunk in ops.chunks(FILL) {
+                let mut txn = c.begin(q.partition)?;
+                for op in chunk {
+                    txn.write(op.clone());
+                }
+                Box::pin(c.commit(txn, admin)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Retires the partitions a table was in before it was resealed. Those
+    /// that other tables share keep theirs, and lose only its rows.
+    async fn retire(&mut self, admin: &Signer<S>, table: &Table) -> Result<(), DbError> {
+        let former = self.catalog.table(table)?.former.clone();
+        for (p, sealing) in former {
+            if self.catalog.shared(&p) {
+                self.clear(admin, table, p, sealing).await?;
+                continue;
+            }
+            let c = self.clients.get_mut(&p.domain).ok_or(DbError::NoPlace)?;
+            Box::pin(c.retire(admin, p.partition)).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a table's rows, index entries and roster from a partition
+    /// that it shares, where it was sealed as `sealing` says.
+    async fn clear(
+        &mut self,
+        admin: &Signer<S>,
+        table: &Table,
+        p: Place,
+        sealing: kontor_query::Sealing,
+    ) -> Result<(), DbError> {
+        let mut t = self.catalog.table(table)?.clone();
+        t.sealed = sealing.sealed;
+        t.subject = sealing.subject;
+        t.subject_kind = sealing.subject_kind;
+        t.places = sealing.places;
+        let kept = match t.schema.retention {
+            Some(days) => Some(period(self.client(self.home)?.time().await?, days)),
+            None => None,
+        };
+        let c = self.clients.get_mut(&p.domain).ok_or(DbError::NoPlace)?;
+        let lo = key(&t, []);
+        let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
+        let mut ops = Vec::new();
+        for (k, v) in c.scan(p.partition, &lo, Some(&hi), None).await? {
+            let Stored::Bytes(v) = v else {
+                return Err(KvError::Corrupt.into());
+            };
+            let row = read_row(&t, &k, &v)?;
+            let subject = sealed_for(&t, kept, &row);
+            for ix in &t.indexes {
+                let (key, _) = index_entry(&t, ix, &row);
+                let subject = subject.clone();
+                ops.push(Op::Delete { key, subject });
+            }
+            ops.push(Op::Delete { key: k, subject });
+        }
+        let lo = roster(t.id);
+        let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
+        for (k, who) in c.scan(p.partition, &lo, Some(&hi), None).await? {
+            let Stored::Bytes(who) = who else {
+                return Err(KvError::Corrupt.into());
+            };
+            let n = k.get(8..16).and_then(|n| n.try_into().ok());
+            let n = u64::from_be_bytes(n.ok_or(KvError::Corrupt)?);
+            let subject = Some(pair(t.id, n, &who));
+            ops.push(Op::Delete { key: k, subject });
+        }
+        for chunk in ops.chunks(FILL) {
+            let mut txn = c.begin(p.partition)?;
+            for op in chunk {
+                txn.write(op.clone());
+            }
+            Box::pin(c.commit(txn, admin)).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs a schema statement, as [`Database::define`] does.
+    async fn record(
+        &mut self,
+        admin: &Signer<S>,
+        rebuilders: [&Signer<S>; 2],
+        s: &Statement,
+    ) -> Result<(), DbError> {
         if self.open.is_some() {
             return Err(DbError::Transaction);
         }
@@ -374,7 +585,7 @@ where
                     keyspace: index.table.keyspace.clone(),
                     name: index.name.clone(),
                 };
-                Box::pin(self.define(admin, rebuilders, &Statement::DropIndex(name))).await?;
+                Box::pin(self.record(admin, rebuilders, &Statement::DropIndex(name))).await?;
             }
             return Err(e);
         }
@@ -1101,6 +1312,7 @@ where
     }
 
     async fn write(&mut self, table: &Table, changes: &[Change]) -> Result<(), DbError> {
+        self.catalog.table(table)?.writable()?;
         let kept = match self.catalog.table(table)?.schema.retention {
             Some(days) => {
                 let now = self.client(self.home)?.time().await?;

@@ -110,6 +110,15 @@ impl Db {
         Box::pin(self.db.run(&self.w.dave, &s, &[])).await
     }
 
+    async fn reseal(&mut self, name: &str) -> Result<(), DbError> {
+        let t = Table {
+            keyspace: "s".into(),
+            name: name.into(),
+        };
+        let both = [&self.w.alice, &self.w.bob];
+        Box::pin(self.db.reseal(&self.w.alice, both, &t)).await
+    }
+
     async fn rows(&mut self, sql: &str) -> Vec<Vec<Value>> {
         self.run(sql).await.unwrap().rows
     }
@@ -773,5 +782,137 @@ fn tables_change() {
         db.define("DROP TABLE s.u").await.unwrap();
         db.define("DROP TABLE IF EXISTS s.u").await.unwrap();
         db.define("DROP KEYSPACE s").await.unwrap();
+    });
+}
+
+/// A table with rows can be sealed another way (D-81): its rows move to new
+/// partitions, and the old ones are retired.
+#[test]
+fn tables_are_resealed() {
+    run(14, |w| async move {
+        let mut db = Db::new(w).await;
+        let table = |name: &str| Table {
+            keyspace: "s".into(),
+            name: name.into(),
+        };
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define(
+            "CREATE TABLE s.t (id INT PRIMARY KEY, region TEXT NOT NULL, tier TEXT NOT NULL, \
+             v INT) SEALED BY (region)",
+        )
+        .await
+        .unwrap();
+        db.define("CREATE INDEX by_v ON s.t (v)").await.unwrap();
+        for r in ["eu", "us"] {
+            let sql = format!("CREATE PARTITION OF s.t FOR ('{r}')");
+            db.define(&sql).await.unwrap();
+        }
+        db.run("INSERT INTO s.t VALUES (1, 'eu', 'a', 10), (3, 'eu', 'b', 30)")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t VALUES (2, 'us', 'b', 20)")
+            .await
+            .unwrap();
+        let old: Vec<_> = db
+            .db
+            .catalog()
+            .table(&table("t"))
+            .unwrap()
+            .places
+            .values()
+            .copied()
+            .collect();
+        // As it is already: nothing to do.
+        db.define("SEAL s.t BY (region)").await.unwrap();
+        assert!(db.db.catalog().table(&table("t")).unwrap().next.is_none());
+        db.define("SEAL s.t BY (tier)").await.unwrap();
+        let r = db.run("INSERT INTO s.t VALUES (4, 'eu', 'a', 40)").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Resealing("t".into()))));
+        let r = db.define("ALTER TABLE s.t ADD COLUMN w INT").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Resealing("t".into()))));
+        let r = db.define("SEAL s.t BY ()").await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Resealing("t".into()))));
+        let all = "SELECT id FROM s.t ORDER BY id";
+        assert_eq!(db.rows(all).await, [[Int(1)], [Int(2)], [Int(3)]]);
+        // Rows need partitions to go to.
+        let r = db.reseal("t").await;
+        assert_eq!(r, Err(DbError::NoPlace));
+        for tier in ["a", "b"] {
+            let sql = format!("CREATE PARTITION OF s.t FOR ('{tier}')");
+            db.define(&sql).await.unwrap();
+        }
+        // Only the reseal says that the rows were moved.
+        let s = kontor_ir::Statement::Resealed(table("t"));
+        let both = [&db.w.alice, &db.w.bob];
+        let r = Box::pin(db.db.define(&db.w.alice, both, &s)).await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Shape)));
+        db.reseal("t").await.unwrap();
+        let t = db.db.catalog().table(&table("t")).unwrap();
+        assert!(t.next.is_none());
+        assert_eq!(t.schema.sealed, ["tier"]);
+        assert_eq!(db.rows(all).await, [[Int(1)], [Int(2)], [Int(3)]]);
+        assert_eq!(db.rows("SELECT id FROM s.t WHERE v = 20").await, [[Int(2)]]);
+        db.run("INSERT INTO s.t VALUES (4, 'eu', 'a', 40)")
+            .await
+            .unwrap();
+        let r = db.run("INSERT INTO s.t VALUES (5, 'eu', 'c', 50)").await;
+        assert_eq!(r, Err(DbError::NoPlace));
+        // The old partitions are retired, and their keys are gone.
+        let dave = &db.w.dave;
+        let c = db.db.client(HOME).unwrap();
+        for p in &old {
+            assert!(c.retired(p.partition));
+            let r = c.scan(p.partition, &[], None, None).await;
+            assert_eq!(r.err(), Some(KvError::KeyCustody));
+            let mut txn = c.begin(p.partition).unwrap();
+            txn.put(b"k", b"v");
+            let r = c.commit(txn, dave).await;
+            assert_eq!(r.err(), Some(KvError::KeyCustody));
+        }
+        // Rows that would have one key in one partition stay where they are.
+        db.define("CREATE TABLE s.d (id INT PRIMARY KEY, r TEXT NOT NULL) SEALED BY (r)")
+            .await
+            .unwrap();
+        for r in ["x", "y"] {
+            let sql = format!("CREATE PARTITION OF s.d FOR ('{r}')");
+            db.define(&sql).await.unwrap();
+            let sql = format!("INSERT INTO s.d VALUES (1, '{r}')");
+            db.run(&sql).await.unwrap();
+        }
+        db.define("SEAL s.d BY ()").await.unwrap();
+        let r = db.reseal("d").await;
+        assert_eq!(r, Err(DbError::Duplicate));
+        // Sealing it as it is calls the reseal off.
+        db.define("SEAL s.d BY (r)").await.unwrap();
+        db.run("INSERT INTO s.d VALUES (2, 'x')").await.unwrap();
+        let both = [&db.w.alice, &db.w.bob];
+        let failed = Box::pin(db.db.reseal_all(&db.w.alice, both)).await.unwrap();
+        assert!(failed.is_empty());
+        assert_eq!(
+            db.rows("SELECT id, r FROM s.d ORDER BY r, id").await,
+            [
+                [Int(1), Text("x".into())],
+                [Int(2), Text("x".into())],
+                [Int(1), Text("y".into())]
+            ]
+        );
+        // Back to one partition, the keyspace's.
+        db.define("SEAL s.t BY ()").await.unwrap();
+        db.reseal("t").await.unwrap();
+        assert_eq!(db.rows(all).await, [[Int(1)], [Int(2)], [Int(3)], [Int(4)]]);
+        db.run("INSERT INTO s.t VALUES (5, 'eu', 'c', 50)")
+            .await
+            .unwrap();
+        // By a data subject, in the place it is.
+        db.define("SEAL s.t BY SUBJECT (tier)").await.unwrap();
+        db.reseal("t").await.unwrap();
+        let alice = &db.w.alice;
+        let c = db.db.client(HOME).unwrap();
+        c.grant_shred(alice, alice.id()).await.unwrap();
+        let n = Box::pin(db.db.forget(alice, "s.t", &Text("a".into())))
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(db.rows(all).await, [[Int(2)], [Int(3)], [Int(5)]]);
     });
 }

@@ -1033,6 +1033,15 @@ pub enum Alter {
     DropNotNull(String),
 }
 
+/// How a table is to be sealed from now on (D-81).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Seal {
+    /// By these columns' values, or by none: one partition for the table.
+    By(Vec<String>),
+    /// By the data subject that a column names, of a kind; or by none.
+    Subject(Option<(String, Option<String>)>),
+}
+
 /// A new table.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Schema {
@@ -1131,6 +1140,12 @@ pub enum Statement {
     /// A schema statement that does nothing if what it would create is
     /// there, or what it would remove is not: `IF [NOT] EXISTS`.
     Quietly(Box<Statement>),
+    /// Starts to reseal a table (D-81). Its rows stay where they are, and
+    /// cannot change, until they are moved and it is [`Statement::Resealed`].
+    Seal(Table, Seal),
+    /// Ends resealing a table: its rows were moved, and it is sealed as
+    /// it was to be.
+    Resealed(Table),
 }
 
 impl Statement {
@@ -1662,6 +1677,28 @@ impl Ir for Alter {
     }
 }
 
+impl Ir for Seal {
+    fn node(&self) -> Node {
+        match self {
+            Self::By(columns) => call("by", nodes(columns)),
+            Self::Subject(s) => {
+                let s = s.iter().flat_map(|(c, k)| core::iter::once(c).chain(k));
+                call("subject", s.map(Ir::node))
+            }
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        Ok(match head(n)? {
+            ("subject", []) => Self::Subject(None),
+            ("subject", [c]) => Self::Subject(Some((String::read(c)?, None))),
+            ("subject", [c, k]) => Self::Subject(Some((String::read(c)?, Some(String::read(k)?)))),
+            ("by", columns) => Self::By(all(columns)?),
+            _ => return Err(IrError::Shape),
+        })
+    }
+}
+
 impl Ir for Schema {
     fn node(&self) -> Node {
         let retention = self.retention.map(|n| Node::Int(n.into()));
@@ -1803,6 +1840,8 @@ impl Ir for Statement {
             Self::DropPolicy(name, t) => call("drop-policy", [name.node(), t.node()]),
             Self::AlterTable(t, a) => call("alter-table", [t.node(), a.node()]),
             Self::Quietly(s) => call("quietly", [s.node()]),
+            Self::Seal(t, seal) => call("seal", [t.node(), seal.node()]),
+            Self::Resealed(t) => call("resealed", [t.node()]),
         }
     }
 
@@ -1880,6 +1919,8 @@ impl Ir for Statement {
                 }
                 Self::Quietly(Box::new(s))
             }
+            ("seal", [t, seal]) => Self::Seal(Table::read(t)?, Seal::read(seal)?),
+            ("resealed", [t]) => Self::Resealed(Table::read(t)?),
             _ => return Err(IrError::Shape),
         })
     }

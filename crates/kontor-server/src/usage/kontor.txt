@@ -6,6 +6,7 @@ kontor sql     --dir <directory> [<statement>]
 kontor import  --dir <directory> <keyspace.table> < <CSV file>
 kontor import  --dir <directory> <keyspace.table> --sqlite <file> [--from <table>]
 kontor forget  --dir <directory> <kind> <data subject>
+kontor reseal  --dir <directory>
 kontor tend    --dir <directory>
 kontor recover (as init)
 kontor apply   (as init) > <application>

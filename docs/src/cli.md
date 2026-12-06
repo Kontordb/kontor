@@ -22,7 +22,8 @@ node, the witness and the log are kept there, so later commands need only
 | `sql` | Runs a statement given as an argument, or statements from standard input, each ending with a semicolon at the end of a line. `BEGIN`, `COMMIT` and `ROLLBACK` group statements into a transaction. |
 | `import` | Loads rows into a table: CSV with a header on standard input, or a table of an SQLite file. See [migrating](migration.md#load-the-rows). |
 | `forget` | Makes a data subject's rows unreadable in every table that is sealed by that kind of subject. `tend` completes it. |
-| `tend` | Housekeeping: completes erasures, drops history past its retention, and rebuilds the trees. Run it daily. |
+| `reseal` | Moves the rows of tables that `SEAL` reseals to their new partitions, then retires the old partitions. |
+| `tend` | Housekeeping: completes erasures, drops history past its retention, finishes reseals, and rebuilds the trees. Run it daily. |
 | `apply` | Writes an application to join a domain, to give to an admin. |
 | `add` | Adds an application as `admin` or `member`. Make sure who sent it: a member can read everything. |
 | `members` | Lists the members and their roles. |

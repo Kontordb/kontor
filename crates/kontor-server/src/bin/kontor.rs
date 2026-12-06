@@ -443,6 +443,7 @@ impl Device {
         let domain = c.control().domain().ok_or(KvError::Missing)?;
         let mut db = Database::new(c)?;
         Box::pin(db.forget_history(&self.me)).await?;
+        self.resealed(&mut db).await?;
         let mut c = db.detach(domain).ok_or(KvError::Missing)?;
         Box::pin(c.refresh(&self.me, DAY)).await?;
         let all: Vec<_> = c.control().partitions().map(|(p, _)| *p).collect();
@@ -452,6 +453,31 @@ impl Device {
         }
         Box::pin(c.renew_recovery(&self.me)).await?;
         self.attest(&mut c).await
+    }
+
+    /// Moves the tables that are being resealed (D-81).
+    async fn reseal(&self) -> Result<(), Failure> {
+        let c = Box::pin(self.open()).await?;
+        let domain = c.control().domain().ok_or(KvError::Missing)?;
+        let mut db = Database::new(c)?;
+        self.resealed(&mut db).await?;
+        let mut c = db.detach(domain).ok_or(KvError::Missing)?;
+        self.attest(&mut c).await
+    }
+
+    /// Says which tables are not resealed yet, and why.
+    async fn resealed(
+        &self,
+        db: &mut Database<S, Node, FileBlockStore, OsEntropy>,
+    ) -> Result<(), Failure> {
+        let failed = Box::pin(db.reseal_all(&self.me, [&self.me, &self.second])).await?;
+        for (t, e) in failed {
+            say(&format!(
+                "{}.{} is not resealed yet: {e}",
+                t.keyspace, t.name
+            ))?;
+        }
+        Ok(())
     }
 
     async fn forget(&self, kind: &str, who: &str) -> Result<(), Failure> {
@@ -773,6 +799,7 @@ async fn run(o: Options) -> Result<(), Failure> {
         (Some("members"), None) => d.members().await,
         (Some("remove"), Some(_)) => d.remove(rest).await,
         (Some("tend"), None) => d.tend().await,
+        (Some("reseal"), None) => d.reseal().await,
         (Some("forget"), Some(_)) => match rest {
             [kind, who] => d.forget(kind, who).await,
             _ => Err("use: forget <kind> <data subject>".into()),
@@ -784,7 +811,7 @@ async fn run(o: Options) -> Result<(), Failure> {
             d.import(table, sqlite).await
         }
         _ => {
-            Err("use: key, init, sql, import, forget, tend, recover, apply, add, members or remove (see --help)".into())
+            Err("use: key, init, sql, import, forget, reseal, tend, recover, apply, add, members or remove (see --help)".into())
         }
     }
 }

@@ -146,6 +146,9 @@ pub enum Body<S: CipherSuite> {
     },
     /// Sets the domain's tables.
     Schema(Schema<S::Digest>),
+    /// Retires a partition whose rows were moved elsewhere (D-81): nothing
+    /// is written there from here on, and members destroy its keys.
+    Retire(PartitionId),
 }
 
 /// Where the statements are that made the domain's tables. Everyone who can
@@ -347,6 +350,9 @@ impl<S: CipherSuite> Body<S> {
                     .put(&s.version.to_be_bytes())
                     .put(s.hash.as_ref());
             }
+            Self::Retire(p) => {
+                w.u8(23).put(&p.to_bytes());
+            }
         }
         Ok(())
     }
@@ -463,6 +469,7 @@ impl<S: CipherSuite> Body<S> {
                 hash: S::Digest::from_slice(r.take(<S::Digest as DigestBytes>::LEN)?)
                     .ok_or(KvError::Corrupt)?,
             }),
+            23 => Self::Retire(PartitionId::from_bytes(r.array()?)),
             _ => return Err(KvError::Corrupt),
         })
     }
@@ -551,6 +558,8 @@ pub struct PartitionConfig {
     pub since: LogTime,
     /// Who announced the keys of a re-key last.
     pub rekeyer: Option<AuthorId>,
+    /// Whether it was retired: nothing more is written there.
+    pub retired: bool,
 }
 
 /// The state the control log defines.
@@ -862,11 +871,12 @@ impl<S: CipherSuite> Control<S> {
             }
             Body::Rotate(p, epoch) => {
                 let c = self.partitions.get(p).ok_or(KvError::Missing)?;
-                if *epoch <= c.epoch {
+                if *epoch <= c.epoch || c.retired {
                     return Err(KvError::Corrupt);
                 }
                 true
             }
+            Body::Retire(p) => self.partitions.get(p).is_some_and(|c| !c.retired),
             Body::ShredComplete { partition, .. } | Body::Schema(Schema { partition, .. }) => {
                 self.partitions.contains_key(partition)
             }
@@ -1008,6 +1018,7 @@ impl<S: CipherSuite> Control<S> {
                         epoch: Epoch::ZERO,
                         since: e.log_time,
                         rekeyer: None,
+                        retired: false,
                     },
                 );
             }
@@ -1072,6 +1083,10 @@ impl<S: CipherSuite> Control<S> {
                 self.requests.clear();
             }
             Body::Schema(s) => self.schema = Some(*s),
+            Body::Retire(p) => {
+                let c = self.partitions.get_mut(p).ok_or(KvError::Missing)?;
+                c.retired = true;
+            }
             Body::Request(m) => {
                 self.requests.insert(e.signer, m.clone());
             }

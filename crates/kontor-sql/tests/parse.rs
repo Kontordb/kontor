@@ -178,6 +178,13 @@ const GOOD: &[(&str, &str)] = &[
         "ALTER TABLE a.b ALTER y DROP NOT NULL",
         "(alter-table a.b (drop-not-null y))",
     ),
+    ("SEAL a.b BY (x, y)", "(seal a.b (by x y))"),
+    ("SEAL a.b BY ()", "(seal a.b (by))"),
+    (
+        "SEAL a.b BY SUBJECT (who) AS person",
+        "(seal a.b (subject who person))",
+    ),
+    ("SEAL a.b BY SUBJECT ()", "(seal a.b (subject))"),
 ];
 
 #[test]
@@ -221,6 +228,8 @@ fn refuses_the_rest() {
             58,
         ),
         ("CREATE UNIQUE TABLE a.b (x INT PRIMARY KEY)", 14),
+        ("SEAL a.b BY SUBJECT (x, y)", 26),
+        ("SEAL a.b (x)", 9),
         ("SELECT current_date FROM a.b", 7),
         ("SELECT round() FROM a.b", 15),
         ("SELECT extract(1 FROM d) FROM a.b", 15),

@@ -325,11 +325,34 @@ where
     /// later re-key than the log records stay. Either that re-key never took
     /// effect and they protect nothing, or the node is hiding it and they
     /// are the ones that matter; the next re-key replaces them.
+    /// Retires a partition whose rows are elsewhere now (D-81), as an
+    /// admin: nothing is written there any more, and its keys are
+    /// destroyed, here and by each member that follows the log, and taken
+    /// out of what the domain can be recovered from.
+    pub async fn retire(&mut self, admin: &Signer<S>, p: PartitionId) -> Result<(), KvError> {
+        self.live()?;
+        if self.retired(p) {
+            return Ok(());
+        }
+        self.sign_control(admin, kontor_log::control::Body::Retire(p))
+            .await?;
+        self.clean_keys().await?;
+        self.forget_recoverable(admin).await
+    }
+
+    /// Whether a partition was retired.
+    pub fn retired(&self, p: PartitionId) -> bool {
+        let c = self.local.log.control.partition(&p);
+        c.is_some_and(|c| c.retired)
+    }
+
     pub(crate) async fn clean_keys(&mut self) -> Result<(), KvError> {
         let rekeys = |p: &PartitionId| self.local.log.parts.get(p).map_or(0, |x| x.rekeys);
         let mut doomed = Vec::new();
         for (l, _) in self.local.keys.iter() {
             match l {
+                // Nothing there is to be read any more.
+                l if self.retired(l.partition()) => doomed.push(*l),
                 LeafLabel::RekeyedEntry(p, _, m) | LeafLabel::RekeyedStructure(p, _, m)
                     if *m < rekeys(p) =>
                 {

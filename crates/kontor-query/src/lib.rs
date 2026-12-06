@@ -21,7 +21,7 @@ mod func;
 mod plan;
 mod row;
 
-pub use catalog::{Catalog, IndexInfo, Place, RefInfo, TableInfo};
+pub use catalog::{Catalog, IndexInfo, Place, RefInfo, Sealing, TableInfo};
 pub use plan::{Change, Plan, Scan, Target};
 pub use row::{index_entry, index_target, key, read_row, write_row};
 
@@ -60,6 +60,9 @@ pub enum QueryError {
     Format,
     /// Something else needs this: a view, a foreign key or an index.
     InUse(String),
+    /// The table is being resealed, so its rows and their layout cannot
+    /// change until that is done (D-81).
+    Resealing(String),
     /// A constraint would span partitions, which no transaction can check.
     Partitioned(String),
     /// A foreign key has no row to refer to, or a row that is referred to
