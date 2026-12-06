@@ -977,6 +977,90 @@ fn scalar_functions() {
 
 /// JSON, with the answers of PostgreSQL 17 for `jsonb`.
 #[test]
+fn json_paths() {
+    // Each answer is PostgreSQL 17's.
+    let mut db = Db::new(&[
+        "CREATE KEYSPACE f",
+        "CREATE TABLE f.one (id INT PRIMARY KEY)",
+        "INSERT INTO f.one (id) VALUES (1)",
+        "CREATE TABLE f.docs (id INT PRIMARY KEY, doc JSON, k TEXT)",
+        r#"INSERT INTO f.docs VALUES (1, '{"a": 1, "b": [1, 2]}', 'a'), (2, '[3, {"x": null}]', 'b'), (3, NULL, 'n'), (4, '{"a": 1.0, "b": [1, 2]}', 'c')"#,
+    ]);
+    for (sql, want) in [
+        (
+            "SELECT JSON_VALUE('{\"a\":[1,2]}', '$.a[*]'), JSON_VALUE('{\"a\":[1]}', '$.a'), JSON_VALUE('{\"a\":\"x\"}', '$.a'), JSON_VALUE('{\"a\":null}', '$.a'), JSON_VALUE('{\"a\":1}', '$.b' DEFAULT 'd' ON EMPTY) FROM f.one",
+            "NULL|NULL|x|NULL|d",
+        ),
+        (
+            "SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING int DEFAULT 7 ON ERROR), JSON_VALUE('{\"a\":\"12\"}', '$.a' RETURNING int), JSON_VALUE('{\"a\":1.5}', '$.a' RETURNING int), JSON_VALUE('{\"a\":true}', '$.a' RETURNING bool), JSON_VALUE('{\"a\":\"2024-01-02\"}', '$.a' RETURNING date) FROM f.one",
+            "7|12|NULL|true|2024-01-02",
+        ),
+        (
+            "SELECT JSON_VALUE(jsonb '{\"a\":1.50}', '$.a'), JSON_VALUE(jsonb '{\"a\":1.50}', '$.a' RETURNING jsonb), JSON_VALUE(jsonb '{\"a\":\"x\"}', '$.a' RETURNING jsonb) FROM f.one",
+            "1.50|1.50|\"x\"",
+        ),
+        (
+            "SELECT JSON_VALUE(jsonb '{\"a\":1}', 'strict $.b' DEFAULT 'm' ON EMPTY DEFAULT 'e' ON ERROR), JSON_VALUE(jsonb '{\"a\":1}', 'lax $.b' DEFAULT 'm' ON EMPTY DEFAULT 'e' ON ERROR), JSON_VALUE(jsonb '{\"a\":1}', '$.a ? (@ > $x)' PASSING 0 AS x), JSON_VALUE(jsonb '[1]', '$[$i]' PASSING 0 AS i), JSON_VALUE(jsonb '1', '$ + $x' PASSING '2' AS x DEFAULT 'err' ON ERROR), JSON_VALUE(jsonb '1', '$ + $x' PASSING 2.5 AS x) FROM f.one",
+            "e|m|1|1|err|3.5",
+        ),
+        (
+            "SELECT JSON_QUERY(jsonb '{\"a\":[1,2]}', '$.a'), JSON_QUERY(jsonb '{\"a\":[1,2]}', '$.a[*]'), JSON_QUERY(jsonb '{\"a\":[1,2]}', '$.a[*]' WITH WRAPPER), JSON_QUERY(jsonb '{\"a\":[1,2]}', '$.a' WITH CONDITIONAL WRAPPER), JSON_QUERY(jsonb '{\"a\":[1,2]}', '$.a[0]' WITH CONDITIONAL WRAPPER), JSON_QUERY(jsonb '{\"a\":[1,2]}', '$.b' WITH WRAPPER), JSON_QUERY(jsonb '{\"a\":[1,2]}', '$.b') FROM f.one",
+            "[1, 2]|NULL|[1, 2]|[1, 2]|1|NULL|NULL",
+        ),
+        (
+            "SELECT JSON_QUERY(jsonb '{\"a\":\"x\"}', '$.a'), JSON_QUERY(jsonb '{\"a\":\"x\"}', '$.a' OMIT QUOTES), JSON_QUERY(jsonb '{\"a\":\"[1, 2]\"}', '$.a' OMIT QUOTES), JSON_QUERY(jsonb '{\"a\":\"x\"}', '$.a' RETURNING text), JSON_QUERY(jsonb '{\"a\":\"x\"}', '$.a' RETURNING text OMIT QUOTES ON SCALAR STRING), JSON_QUERY(jsonb '{\"a\":\"12\"}', '$.a' RETURNING int OMIT QUOTES) FROM f.one",
+            "\"x\"|NULL|[1, 2]|\"x\"|x|12",
+        ),
+        (
+            "SELECT JSON_QUERY(jsonb '{\"a\":1}', '$.b' EMPTY ARRAY ON EMPTY), JSON_QUERY(jsonb '{\"a\":1}', '$.b' EMPTY OBJECT ON EMPTY), JSON_QUERY(jsonb '{\"a\":1}', 'strict $.b' EMPTY ON ERROR), JSON_QUERY(jsonb '{\"a\":1}', '$.a' RETURNING int), JSON_QUERY(jsonb '{\"a\":\"12\"}', '$.a' RETURNING int) FROM f.one",
+            "[]|{}|[]|1|NULL",
+        ),
+        (
+            "SELECT JSON_QUERY(jsonb '{\"a\":1}', '$.b' DEFAULT '[9]' ON EMPTY), JSON_QUERY(jsonb '{\"a\":1}', '$.a' WITH UNCONDITIONAL ARRAY WRAPPER), JSON_QUERY(jsonb '{\"a\":null}', '$.a'), JSON_QUERY(jsonb '[1,2]', '$[*] ? (@ > 5)' WITH WRAPPER) FROM f.one",
+            "[9]|[1]|null|NULL",
+        ),
+        (
+            "SELECT JSON_EXISTS(jsonb '{\"a\":1}', '$.a'), JSON_EXISTS(jsonb '{\"a\":1}', '$.b'), JSON_EXISTS(jsonb '{\"a\":1}', 'strict $.b'), JSON_EXISTS(jsonb '{\"a\":1}', 'strict $.b' TRUE ON ERROR), JSON_EXISTS(jsonb '{\"a\":1}', 'strict $.b' UNKNOWN ON ERROR), JSON_EXISTS(jsonb '{\"a\":1}', '$.a == 2'), JSON_EXISTS(NULL::jsonb, '$') FROM f.one",
+            "true|false|false|true|NULL|true|NULL",
+        ),
+        (
+            "SELECT id, JSON_VALUE(doc, '$.a' RETURNING int), JSON_QUERY(doc, '$.b[*] ? (@ > $m)' PASSING k AS m WITH WRAPPER), JSON_EXISTS(doc, 'strict $[1].x') FROM f.docs ORDER BY id",
+            "1|1|NULL|false\n2|NULL|NULL|true\n3|NULL|NULL|NULL\n4|NULL|NULL|false",
+        ),
+        (
+            "SELECT id FROM f.docs WHERE JSON_EXISTS(doc, '$ ? (@.a == 1)') ORDER BY id",
+            "1\n4",
+        ),
+    ] {
+        assert_eq!(db.show(sql).join("\n"), want, "{sql}");
+    }
+    for (sql, err) in [
+        (
+            "SELECT JSON_VALUE('{\"a\":[1,2]}', '$.a[*]' ERROR ON ERROR) FROM f.one",
+            QueryError::Shape,
+        ),
+        (
+            "SELECT JSON_VALUE('{\"a\":1}', '$.b' ERROR ON EMPTY NULL ON ERROR) FROM f.one",
+            QueryError::Shape,
+        ),
+        (
+            "SELECT JSON_VALUE('{\"a\":1.5}', '$.a' RETURNING int ERROR ON ERROR) FROM f.one",
+            QueryError::Format,
+        ),
+        (
+            "SELECT JSON_EXISTS(jsonb '{\"a\":1}', 'strict $.b' ERROR ON ERROR) FROM f.one",
+            QueryError::Shape,
+        ),
+        (
+            "SELECT JSON_VALUE('not json', '$.a') FROM f.one",
+            QueryError::Format,
+        ),
+    ] {
+        assert_eq!(db.fails(sql), err, "{sql}");
+    }
+}
+
+#[test]
 fn json_values() {
     let mut db = Db::new(&[
         "CREATE KEYSPACE f",

@@ -10,8 +10,9 @@ use core::cell::{OnceCell, RefCell};
 use core::cmp::Ordering;
 use core::mem;
 
+use kontor_ir::path::Path;
 use kontor_ir::value::{self, DAY, Decimal, Float, Interval};
-use kontor_ir::{Op, Type, Value};
+use kontor_ir::{JsonKind, Op, Type, Value};
 
 use crate::fold::{self, Agg, Win};
 use crate::{QueryError, Row};
@@ -27,6 +28,32 @@ pub(crate) enum Expr {
     Exists(Sub),
     Within(Box<Self>, Sub),
     Cast(Box<Self>, Type),
+    Json(Box<JsonCall>),
+}
+
+/// `JSON_EXISTS`, `JSON_VALUE` or `JSON_QUERY`, with names resolved.
+#[derive(Debug)]
+pub(crate) struct JsonCall {
+    pub(crate) kind: JsonKind,
+    pub(crate) of: Expr,
+    pub(crate) path: Path,
+    pub(crate) passing: Vec<(String, Expr)>,
+    pub(crate) returning: Type,
+    pub(crate) empty: Fail,
+    pub(crate) error: Fail,
+}
+
+/// What a SQL/JSON query function gives when its path finds nothing or
+/// fails.
+#[derive(Debug)]
+pub(crate) enum Fail {
+    Error,
+    Null,
+    Default(Expr),
+    EmptyArray,
+    EmptyObject,
+    True,
+    False,
 }
 
 /// Values in SQL's order, for grouping and `DISTINCT`: numbers of different
@@ -361,6 +388,7 @@ pub(crate) fn eval(e: &Expr, env: &Env<'_>) -> Result<Value, QueryError> {
             within(&v, rows.iter().map(|r| r.first().ok_or(QueryError::Shape)))
         }
         Expr::Cast(e, ty) => value::cast(eval(e, env)?, ty, true).map_err(QueryError::from),
+        Expr::Json(q) => crate::json::query(q, env),
     }
 }
 

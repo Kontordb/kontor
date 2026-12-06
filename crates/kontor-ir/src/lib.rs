@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 pub mod json;
+pub mod path;
 mod tree;
 pub mod value;
 pub use json::Json;
@@ -897,6 +898,77 @@ pub enum Expr {
     Within(Box<Self>, Box<Query>),
     /// A value converted to a type.
     Cast(Box<Self>, Type),
+    /// `JSON_EXISTS`, `JSON_VALUE` or `JSON_QUERY`.
+    Json(Box<JsonQuery>),
+}
+
+/// A SQL/JSON query function: what it applies a path to, and what it gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct JsonQuery {
+    /// Which function.
+    pub kind: JsonKind,
+    /// The JSON, or text that is JSON.
+    pub of: Expr,
+    /// The path.
+    pub path: path::Path,
+    /// The variables the path uses, with their values.
+    pub passing: Vec<Named>,
+    /// The type of the result: `bool` for `JSON_EXISTS`.
+    pub returning: Type,
+    /// What it gives when the path finds nothing. `JSON_EXISTS` never uses
+    /// it.
+    pub empty: OnFail,
+    /// What it gives on an error.
+    pub error: OnFail,
+}
+
+/// Which SQL/JSON query function.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JsonKind {
+    /// `JSON_EXISTS`: whether the path finds anything.
+    Exists,
+    /// `JSON_VALUE`: the one scalar the path finds.
+    Value,
+    /// `JSON_QUERY`: the JSON the path finds.
+    Query {
+        /// Whether the items found are put in an array.
+        wrapper: Wrapper,
+        /// Whether a string is given without its quotes.
+        omit_quotes: bool,
+    },
+}
+
+/// When `JSON_QUERY` puts what it finds in an array.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wrapper {
+    /// Never.
+    Without,
+    /// Unless it finds exactly one item.
+    Conditional,
+    /// Always.
+    Unconditional,
+}
+
+/// What a SQL/JSON query function gives when its path finds nothing or
+/// fails.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum OnFail {
+    /// The error.
+    Error,
+    /// Null.
+    Null,
+    /// The value of an expression.
+    Default(Expr),
+    /// `[]`.
+    EmptyArray,
+    /// `{}`.
+    EmptyObject,
+    /// True, for `JSON_EXISTS`.
+    True,
+    /// False, for `JSON_EXISTS`.
+    False,
+    /// Null, for `JSON_EXISTS`.
+    Unknown,
 }
 
 /// An expression and the name of its result.
@@ -1440,6 +1512,7 @@ impl Ir for Expr {
             Self::Exists(q) => call("exists", [q.node()]),
             Self::Within(e, q) => call("within", [e.node(), q.node()]),
             Self::Cast(e, t) => call("cast", [e.node(), t.node()]),
+            Self::Json(j) => j.node(),
         }
     }
 
@@ -1458,7 +1531,141 @@ impl Ir for Expr {
             ("exists", [q]) => Self::Exists(Box::new(Query::read(q)?)),
             ("within", [e, q]) => Self::Within(Box::new(Self::read(e)?), Box::new(Query::read(q)?)),
             ("cast", [e, t]) => Self::Cast(Box::new(Self::read(e)?), Type::read(t)?),
+            ("json-exists" | "json-value" | "json-query", _) => {
+                Self::Json(Box::new(JsonQuery::read(n)?))
+            }
             (op, args) => Self::Call(Op::named(op).ok_or(IrError::Shape)?, all(args)?),
+        })
+    }
+}
+
+impl Ir for OnFail {
+    fn node(&self) -> Node {
+        match self {
+            Self::Error => Node::name("error"),
+            Self::Null => Node::Null,
+            Self::Default(e) => call("default", [e.node()]),
+            Self::EmptyArray => Node::name("empty-array"),
+            Self::EmptyObject => Node::name("empty-object"),
+            Self::True => Node::Bool(true),
+            Self::False => Node::Bool(false),
+            Self::Unknown => Node::name("unknown"),
+        }
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        Ok(match n {
+            Node::Null => Self::Null,
+            Node::Bool(true) => Self::True,
+            Node::Bool(false) => Self::False,
+            Node::Name(s) => match s.as_str() {
+                "error" => Self::Error,
+                "empty-array" => Self::EmptyArray,
+                "empty-object" => Self::EmptyObject,
+                "unknown" => Self::Unknown,
+                _ => return Err(IrError::Shape),
+            },
+            n => match head(n)? {
+                ("default", [e]) => Self::Default(Expr::read(e)?),
+                _ => return Err(IrError::Shape),
+            },
+        })
+    }
+}
+
+impl Ir for JsonQuery {
+    fn node(&self) -> Node {
+        let head = match self.kind {
+            JsonKind::Exists => "json-exists",
+            JsonKind::Value => "json-value",
+            JsonKind::Query { .. } => "json-query",
+        };
+        let mut l = vec![
+            self.of.node(),
+            Node::Text(self.path.to_string()),
+            call("passing", nodes(&self.passing)),
+        ];
+        if self.kind != JsonKind::Exists {
+            l.push(self.returning.node());
+        }
+        if let JsonKind::Query {
+            wrapper,
+            omit_quotes,
+        } = self.kind
+        {
+            l.push(Node::name(match wrapper {
+                Wrapper::Without => "without",
+                Wrapper::Conditional => "conditional",
+                Wrapper::Unconditional => "unconditional",
+            }));
+            l.push(Node::name(if omit_quotes { "omit" } else { "keep" }));
+        }
+        if self.kind != JsonKind::Exists {
+            l.push(self.empty.node());
+        }
+        l.push(self.error.node());
+        call(head, l)
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        let path = |n: &Node| match n {
+            Node::Text(s) => path::Path::parse(s).map_err(|_| IrError::Shape),
+            _ => Err(IrError::Shape),
+        };
+        let passing = |n: &Node| match head(n)? {
+            ("passing", l) => all(l),
+            _ => Err(IrError::Shape),
+        };
+        let (kind, of, p, vars, rest) = match head(n)? {
+            ("json-exists", [of, p, vars, error]) => (
+                JsonKind::Exists,
+                of,
+                p,
+                vars,
+                [None, None, None, Some(error)],
+            ),
+            ("json-value", [of, p, vars, ty, empty, error]) => (
+                JsonKind::Value,
+                of,
+                p,
+                vars,
+                [Some(ty), None, Some(empty), Some(error)],
+            ),
+            ("json-query", [of, p, vars, ty, wrapper, quotes, empty, error]) => {
+                let wrapper = one_of(wrapper, |s| match s {
+                    "without" => Some(Wrapper::Without),
+                    "conditional" => Some(Wrapper::Conditional),
+                    "unconditional" => Some(Wrapper::Unconditional),
+                    _ => None,
+                })?;
+                let omit_quotes = one_of(quotes, |s| match s {
+                    "omit" => Some(true),
+                    "keep" => Some(false),
+                    _ => None,
+                })?;
+                let kind = JsonKind::Query {
+                    wrapper,
+                    omit_quotes,
+                };
+                (
+                    kind,
+                    of,
+                    p,
+                    vars,
+                    [Some(ty), None, Some(empty), Some(error)],
+                )
+            }
+            _ => return Err(IrError::Shape),
+        };
+        let [ty, _, empty, error] = rest;
+        Ok(Self {
+            kind,
+            of: Expr::read(of)?,
+            path: path(p)?,
+            passing: passing(vars)?,
+            returning: ty.map_or(Ok(Type::Bool), Type::read)?,
+            empty: empty.map_or(Ok(OnFail::Null), OnFail::read)?,
+            error: error.map_or(Ok(OnFail::Null), OnFail::read)?,
         })
     }
 }

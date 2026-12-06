@@ -5,10 +5,12 @@ use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 
 use kontor_ir::json::Json;
+use kontor_ir::path::PathError;
 use kontor_ir::value::{self, Decimal};
-use kontor_ir::{Op, Value};
+use kontor_ir::{JsonKind, Op, Type, Value, Wrapper};
 
 use crate::QueryError;
+use crate::eval::{Env, Fail, JsonCall, eval};
 
 /// A SQL value as JSON, as PostgreSQL's `to_jsonb` makes it: numbers stay
 /// numbers, JSON stays itself, arrays become arrays, and other values
@@ -171,4 +173,117 @@ fn is_json(v: &Value, kind: &Value, unique: &Value) -> Result<Value, QueryError>
         _ => return Err(QueryError::Shape),
     };
     Ok(Value::Bool(fits && (once || !flag(unique)?)))
+}
+
+impl From<PathError> for QueryError {
+    fn from(e: PathError) -> Self {
+        match e {
+            PathError::Variable(name) => Self::Unknown(name),
+            PathError::Structural => Self::Shape,
+            PathError::Type => Self::Type,
+            PathError::Range => Self::Range,
+            PathError::Format => Self::Format,
+        }
+    }
+}
+
+/// What a path found, before `ON EMPTY` and `ON ERROR` are applied.
+enum Found {
+    Value(Value),
+    Nothing,
+}
+
+/// `JSON_EXISTS`, `JSON_VALUE` or `JSON_QUERY`.
+pub(crate) fn query(q: &JsonCall, env: &Env<'_>) -> Result<Value, QueryError> {
+    // Text that is not JSON is an error whatever `ON ERROR` says, as in
+    // PostgreSQL.
+    let doc = match eval(&q.of, env)? {
+        Value::Null => return Ok(Value::Null),
+        Value::Json(j) => j,
+        Value::Text(s) => Json::parse(&s)?,
+        _ => return Err(QueryError::Type),
+    };
+    let mut vars = Vec::new();
+    for (name, e) in &q.passing {
+        vars.push((name.clone(), to_json(&eval(e, env)?)?));
+    }
+    let found = (|| {
+        if q.kind == JsonKind::Exists {
+            return Ok(Found::Value(Value::Bool(q.path.exists(&doc, &vars)?)));
+        }
+        let items = q.path.eval(&doc, &vars)?;
+        Ok(match q.kind {
+            _ if items.is_empty() => Found::Nothing,
+            JsonKind::Value | JsonKind::Exists => match items.as_slice() {
+                [j] => Found::Value(scalar(j, &q.returning)?),
+                _ => return Err(QueryError::Shape),
+            },
+            JsonKind::Query {
+                wrapper,
+                omit_quotes,
+            } => {
+                let wrap = match wrapper {
+                    Wrapper::Without => false,
+                    Wrapper::Conditional => items.len() > 1,
+                    Wrapper::Unconditional => true,
+                };
+                let j = if wrap {
+                    Json::Array(items)
+                } else {
+                    let [j] = <[Json; 1]>::try_from(items).map_err(|_| QueryError::Shape)?;
+                    j
+                };
+                Found::Value(as_type(j, omit_quotes, &q.returning)?)
+            }
+        })
+    })();
+    match found {
+        Ok(Found::Value(v)) => Ok(v),
+        Ok(Found::Nothing) => fail(q, &q.empty, QueryError::Shape, env),
+        Err(e) => fail(q, &q.error, e, env),
+    }
+}
+
+fn fail(q: &JsonCall, f: &Fail, error: QueryError, env: &Env<'_>) -> Result<Value, QueryError> {
+    match f {
+        Fail::Error => Err(error),
+        Fail::Null => Ok(Value::Null),
+        Fail::True => Ok(Value::Bool(true)),
+        Fail::False => Ok(Value::Bool(false)),
+        Fail::Default(e) => match eval(e, env)? {
+            Value::Null => Ok(Value::Null),
+            v => value::cast(v, &q.returning, true).map_err(QueryError::from),
+        },
+        Fail::EmptyArray => as_type(Json::Array(Vec::new()), false, &q.returning),
+        Fail::EmptyObject => as_type(Json::Object(Vec::new()), false, &q.returning),
+    }
+}
+
+/// The scalar `JSON_VALUE` finds, as its type: JSON null is null, and
+/// other types read the scalar's text, as PostgreSQL's do.
+fn scalar(j: &Json, ty: &Type) -> Result<Value, QueryError> {
+    let text = match j {
+        Json::Null => return Ok(Value::Null),
+        Json::Array(_) | Json::Object(_) => return Err(QueryError::Shape),
+        _ if *ty == Type::Json => return Ok(Value::Json(j.clone())),
+        Json::String(s) => s.clone(),
+        Json::Number(n) => n.to_string(),
+        // PostgreSQL gives `t` and `f`, as `boolean` prints them.
+        Json::Bool(b) => (if *b { "t" } else { "f" }).into(),
+    };
+    value::cast(Value::Text(text), ty, true).map_err(QueryError::from)
+}
+
+/// The JSON `JSON_QUERY` finds, as its type: other types than JSON read
+/// its text, or with `OMIT QUOTES` a string's text without its quotes.
+fn as_type(j: Json, omit_quotes: bool, ty: &Type) -> Result<Value, QueryError> {
+    let text = match j {
+        Json::String(s) if omit_quotes => s,
+        j if *ty == Type::Json => return Ok(Value::Json(j)),
+        j => j.to_string(),
+    };
+    if *ty == Type::Json {
+        return Ok(Value::Json(Json::parse(&text)?));
+    }
+    value::cast(Value::Text(text), ty, true).map_err(QueryError::from)
 }

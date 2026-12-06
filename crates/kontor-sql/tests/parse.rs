@@ -217,6 +217,22 @@ const GOOD: &[(&str, &str)] = &[
         "SELECT CAST(x AS JSON), x::jsonb FROM a.b",
         "(select (scan a.b b) (project (column1 (cast x json)) (column2 (cast x json))))",
     ),
+    (
+        "SELECT JSON_EXISTS(j, 'strict $.a[*] ? (@ > $x)' PASSING 1 AS x UNKNOWN ON ERROR) FROM a.b",
+        "(select (scan a.b b) (project (column1 (json-exists j \"strict $.\\\"a\\\"[*]?(@ > $\\\"x\\\")\" (passing (x 1)) unknown))))",
+    ),
+    (
+        "SELECT JSON_VALUE(j, '$.a' RETURNING INT DEFAULT 0 ON EMPTY ERROR ON ERROR) FROM a.b",
+        "(select (scan a.b b) (project (column1 (json-value j \"$.\\\"a\\\"\" (passing) int (default 0) error))))",
+    ),
+    (
+        "SELECT JSON_QUERY(j, 'lax $.a' WITH CONDITIONAL ARRAY WRAPPER EMPTY OBJECT ON EMPTY) FROM a.b",
+        "(select (scan a.b b) (project (column1 (json-query j \"$.\\\"a\\\"\" (passing) json conditional keep empty-object null))))",
+    ),
+    (
+        "SELECT JSON_QUERY(j, '$.a' RETURNING TEXT OMIT QUOTES ON SCALAR STRING NULL ON ERROR), jsonb '[1]' FROM a.b",
+        "(select (scan a.b b) (project (column1 (json-query j \"$.\\\"a\\\"\" (passing) text without omit null null)) (column2 (json \"[1]\"))))",
+    ),
 ];
 
 #[test]

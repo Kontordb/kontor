@@ -122,7 +122,16 @@ expr = value
      / [h<"exists">, query]
      / [h<"within">, expr, query]
      / [h<"cast">, expr, type]
+     / [h<"json-exists">, expr, path, passing, on-fail]
+     / [h<"json-value">, expr, path, passing, type, on-fail, on-fail]
+     / [h<"json-query">, expr, path, passing, type, wrapper,
+        h<"keep"> / h<"omit">, on-fail, on-fail]  ; quotes, on empty, on error
      / [op, * expr]
+path    = tstr                      ; SQL/JSON path, as PostgreSQL prints it
+passing = [h<"passing">, * named]
+wrapper = h<"without"> / h<"conditional"> / h<"unconditional">
+on-fail = h<"error"> / null / [h<"default">, expr] / h<"empty-array">
+        / h<"empty-object"> / true / false / h<"unknown">
 op   = h<"="> / h<"<>"> / h<"<"> / h<"<="> / h<">"> / h<">="> / h<"+"> / h<"-">
      / h<"*"> / h<"/"> / h<"%"> / h<"and"> / h<"or"> / h<"not"> / h<"is-null">
      / h<"in"> / h<"concat"> / h<"like"> / h<"ilike"> / h<"is-distinct">

@@ -12,11 +12,13 @@ use core::cell::{OnceCell, RefCell};
 use core::mem;
 
 use kontor_ir::{
-    Action, Aggregate, Bound, Expr as Ir, Frame, Join, Op, Order, Query, Statement, Step as IrStep,
-    Table, Type, Unit, Value, Window,
+    Action, Aggregate, Bound, Expr as Ir, Frame, Join, OnFail, Op, Order, Query, Statement,
+    Step as IrStep, Table, Type, Unit, Value, Window,
 };
 
-use crate::eval::{Env, Expr, Sorted, Step, Sub, Work, eval, holds, parts, run, truth};
+use crate::eval::{
+    Env, Expr, Fail, JsonCall, Sorted, Step, Sub, Work, eval, holds, parts, run, truth,
+};
 use crate::fold::{Agg, Edge, Win};
 use crate::row::{fit, key, write};
 use crate::{Catalog, QueryError, Row, TableInfo};
@@ -1186,6 +1188,34 @@ impl Planner<'_> {
                     Expr::Within(e, p.sub(q, scope, Some(1))?)
                 }
                 Ir::Cast(e, ty) => Expr::Cast(Box::new(p.expr(e, scope)?), ty.clone()),
+                Ir::Json(j) => {
+                    let mut fail = |f: &OnFail| -> Result<Fail, QueryError> {
+                        Ok(match f {
+                            OnFail::Error => Fail::Error,
+                            OnFail::Null | OnFail::Unknown => Fail::Null,
+                            OnFail::Default(e) => Fail::Default(p.expr(e, scope)?),
+                            OnFail::EmptyArray => Fail::EmptyArray,
+                            OnFail::EmptyObject => Fail::EmptyObject,
+                            OnFail::True => Fail::True,
+                            OnFail::False => Fail::False,
+                        })
+                    };
+                    let (empty, error) = (fail(&j.empty)?, fail(&j.error)?);
+                    let passing = j
+                        .passing
+                        .iter()
+                        .map(|(n, e)| Ok((n.clone(), p.expr(e, scope)?)))
+                        .collect::<Result<_, QueryError>>()?;
+                    Expr::Json(Box::new(JsonCall {
+                        kind: j.kind,
+                        of: p.expr(&j.of, scope)?,
+                        path: j.path.clone(),
+                        passing,
+                        returning: j.returning.clone(),
+                        empty,
+                        error,
+                    }))
+                }
             })
         })
     }

@@ -18,6 +18,12 @@ Decision IDs (`D-n`) refer to the specification,
   `IS JSON`, `JSON()`, `JSON_SCALAR`, `JSON_SERIALIZE`, `JSON_OBJECT`,
   `JSON_ARRAY`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, and PostgreSQL's `->` and
   `->>`. The differential tests generate JSON for PostgreSQL too.
+- SQL/JSON path queries: `JSON_EXISTS`, `JSON_VALUE` and `JSON_QUERY`, with
+  `PASSING`, `RETURNING`, wrappers, quotes, `ON EMPTY` and `ON ERROR`, over
+  the SQL/JSON path language in lax and strict modes, with filters,
+  arithmetic and the item methods of SQL:2023 other than those of dates and
+  times. Paths are read and printed as PostgreSQL 17 reads and prints them,
+  and the differential tests generate them.
 - Resealing (D-81): `SEAL table BY (columns)` and `SEAL table BY SUBJECT
   (column)` change how a table with rows is sealed. `kontor reseal`, or
   `kontor tend`, moves its rows to their new partitions, then retires the

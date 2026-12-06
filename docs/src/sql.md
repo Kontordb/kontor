@@ -404,11 +404,64 @@ equal whatever their scale, so `DISTINCT` and `GROUP BY` keep one of
 data subject or an index, since equal values can be written more than one
 way.
 
+### Path queries
+
+`JSON_EXISTS`, `JSON_VALUE` and `JSON_QUERY` follow a path into JSON, in
+the SQL/JSON path language. The path is text in quotes; it is read when the
+statement is, so a mistake in it is an error before anything runs.
+
+```sql
+SELECT JSON_VALUE(body, '$.items[0].sku'),
+       JSON_QUERY(body, '$.items[*] ? (@.n > $least)' PASSING 1 AS least WITH WRAPPER)
+FROM shop.events
+WHERE JSON_EXISTS(body, 'strict $.kind');
+```
+
+| Form | What it gives |
+|---|---|
+| `JSON_EXISTS(j, path [PASSING v AS name, ...] [{TRUE \| FALSE \| UNKNOWN \| ERROR} ON ERROR])` | Whether the path finds anything. On an error it gives false unless told otherwise. |
+| `JSON_VALUE(j, path [PASSING ...] [RETURNING type] [{ERROR \| NULL \| DEFAULT e} ON EMPTY] [{ERROR \| NULL \| DEFAULT e} ON ERROR])` | The one scalar the path finds, as `type`, text by default. JSON null is null; an array, an object or more than one item is an error. |
+| `JSON_QUERY(j, path [PASSING ...] [RETURNING type] [WITH [CONDITIONAL \| UNCONDITIONAL] [ARRAY] WRAPPER \| WITHOUT [ARRAY] WRAPPER] [{KEEP \| OMIT} QUOTES [ON SCALAR STRING]] [{ERROR \| NULL \| EMPTY [ARRAY] \| EMPTY OBJECT \| DEFAULT e} ON EMPTY] [... ON ERROR])` | The JSON the path finds. With a wrapper, the items go in an array: always, or with `CONDITIONAL` when there is more than one. Without one, more than one item is an error. `OMIT QUOTES` gives a string's text. |
+
+`j` is JSON or text that is JSON; text that is not is an error whatever
+`ON ERROR` says. A null `j` gives null. `ON EMPTY` applies when the path
+finds nothing, and is null by default; `ERROR ON EMPTY` is an error whatever
+`ON ERROR` says. `ON ERROR` applies to errors in the path, to too many
+items, and to a result that does not convert to `type`; it is null by
+default. A type other than JSON reads the item's text, as PostgreSQL's
+input functions do: `JSON_VALUE` of `1.5` returning `INT` is an error, and
+of `true` gives the text `t`.
+
+A path starts with `lax` (the default) or `strict`, then one expression:
+
+| Part | Meaning |
+|---|---|
+| `$`, `$name` | The JSON, or a value passed with `PASSING v AS name`. |
+| `.key`, `."key"`, `.*` | A member of an object, or all of their values. |
+| `[i]`, `[i to j]`, `[i, j]`, `[*]`, `last` | Elements of an array, from 0; `last` is the last index. |
+| `? (predicate)` | The items for which the predicate is true; `@` is the item. |
+| `+ - * / %`, unary `-` and `+` | Arithmetic on single numbers. |
+| `== != <> < <= > >=`, `&&`, `\|\|`, `!(...)`, `(...) is unknown`, `exists (...)`, `starts with` | Predicates: true, false or unknown. |
+| `.type()`, `.size()`, `.double()`, `.ceiling()`, `.floor()`, `.abs()`, `.keyvalue()` | Methods of SQL:2016. |
+| `.string()`, `.boolean()`, `.bigint()`, `.integer()`, `.number()`, `.decimal([p[, s]])` | Methods of SQL:2023, as PostgreSQL 17 has them. |
+
+In lax mode an array is taken apart where an accessor needs its elements,
+a single item counts as an array of one, and a missing member or element
+is no item rather than an error. Strict mode makes these errors. A
+comparison is true if any pair of items compares true; items of different
+kinds do not compare, which makes it unknown. Errors inside a filter make
+its predicate unknown. In lax mode, `JSON_EXISTS` and `exists` stop at the
+first item, so an error after it does not count, as in PostgreSQL.
+
 **Where it differs.** A JSON number has at most 38 digits, as a decimal
 does; PostgreSQL keeps more. Text cannot hold `\u0000`, and arrays and
 objects nest at most 256 deep. `JSON_SERIALIZE` and `JSON(text)` give the
 text as `jsonb` prints it, where PostgreSQL's `json` keeps the text as it
-was written.
+was written. In paths, `like_regex` is refused, since Kontor has no
+regular expressions, and so are PostgreSQL's `.**` accessor and the date and
+time methods (`.datetime()`, `.date()` and the like) for now; the `id`
+that `.keyvalue()` gives numbers the objects it is applied to from 0, where
+PostgreSQL gives a position in its storage.
 
 ## SELECT
 
@@ -863,9 +916,8 @@ Each of these is refused by the parser or the planner:
   `percentile_cont`.
 - Functions other than those listed, such as `overlay`, `format`, `to_char`,
   `age`, `generate_series` and `now()`.
-- SQL/JSON path queries: `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS` and
-  `JSON_TABLE`; `JSON_ARRAY` of a query; `FORMAT JSON`; PostgreSQL's other
-  JSON operators and functions, such as `@>`, `?` and `jsonb_set`.
+- `JSON_TABLE`; `JSON_ARRAY` of a query; `FORMAT JSON`; PostgreSQL's
+  other JSON operators and functions, such as `@>`, `?` and `jsonb_set`.
 - Graph (SQL/PGQ), time-series and vector queries
   ([D-59](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
 - `SIMILAR TO`, regular expressions; `SELECT ... FOR UPDATE`;

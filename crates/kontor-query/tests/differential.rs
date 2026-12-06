@@ -362,7 +362,20 @@ impl Gen<'_> {
         // replacement is.
         let n = if self.fit.sqlite { 6 } else { 10 };
         match self.rng.below(n) {
-            9 => match self.rng.below(2) {
+            9 => match self.rng.below(3) {
+                2 => {
+                    let (path, passing) = self.path_call();
+                    let fail = *self.rng.pick(&[
+                        "",
+                        " NULL ON ERROR",
+                        " ERROR ON ERROR",
+                        " DEFAULT 'e' ON EMPTY",
+                    ]);
+                    format!(
+                        "JSON_VALUE(coalesce({}, '{{}}'::jsonb), '{path}'{passing}{fail})",
+                        self.json(d)
+                    )
+                }
                 0 => format!(
                     "({} ->> '{}')",
                     self.json(d),
@@ -550,6 +563,17 @@ impl Gen<'_> {
         let d = depth - 1;
         let cmp = *self.rng.pick(&["=", "<>", "<", "<=", ">", ">="]);
         match self.rng.below(if self.fit.sqlite { 14 } else { 16 }) {
+            14 if self.rng.chance(50) => {
+                let (path, passing) = self.path_call();
+                let fail =
+                    *self
+                        .rng
+                        .pick(&["", " TRUE ON ERROR", " UNKNOWN ON ERROR", " ERROR ON ERROR"]);
+                format!(
+                    "JSON_EXISTS(coalesce({}, '{{}}'::jsonb), '{path}'{passing}{fail})",
+                    self.json(d)
+                )
+            }
             14 => format!("({} {cmp} {})", self.json(d), self.json(d)),
             15 => {
                 let kind = *self
@@ -637,6 +661,126 @@ impl Gen<'_> {
         }
     }
 
+    // PostgreSQL 17.11 gives a null input the result `ON EMPTY` or `ON
+    // ERROR` gave the row before, so the functions below never see null.
+
+    /// A path for `JSON_QUERY` and the like, and maybe a `PASSING` clause
+    /// for its variable.
+    fn path_call(&mut self) -> (String, String) {
+        let mode = *self.rng.pick(&["", "", "strict ", "lax "]);
+        let passing = self.rng.chance(30);
+        let path = if self.rng.chance(15) {
+            self.path_pred(1, false, passing)
+        } else {
+            self.path(2, false, passing)
+        };
+        let clause = if passing {
+            format!(" PASSING {} AS v", self.int(0))
+        } else {
+            String::new()
+        };
+        (format!("{mode}{path}"), clause)
+    }
+
+    /// A path expression; `@` only in a filter, `$v` only if it is passed.
+    fn path(&mut self, depth: u32, filter: bool, var: bool) -> String {
+        let mut p = if filter && self.rng.chance(60) {
+            "@".to_owned()
+        } else {
+            "$".to_owned()
+        };
+        for _ in 0..self.rng.int(0, 3) {
+            let step = match self.rng.below(22) {
+                0..=3 => format!(".{}", self.rng.pick(&["a", "b", "n", "x", "c"])),
+                4 => ".*".to_owned(),
+                5 | 6 => "[*]".to_owned(),
+                7 => format!(
+                    "[{}]",
+                    self.rng.pick(&[
+                        "0",
+                        "1",
+                        "last",
+                        "-1",
+                        "0 to 1",
+                        "1 to last",
+                        "last - 1",
+                        "0, 2",
+                        "5",
+                        "1.5"
+                    ])
+                ),
+                8 | 9 if depth > 0 => format!(" ? ({})", self.path_pred(depth - 1, true, var)),
+                10 => ".type()".to_owned(),
+                11 => ".size()".to_owned(),
+                12 => format!(
+                    ".{}()",
+                    self.rng.pick(&[
+                        "double", "abs", "floor", "ceiling", "string", "number", "bigint",
+                        "integer", "boolean"
+                    ])
+                ),
+                13 => ".decimal(4, 1)".to_owned(),
+                14 => format!(".keyvalue().{}", self.rng.pick(&["key", "value"])),
+                _ => continue,
+            };
+            p.push_str(&step);
+        }
+        if depth > 0 && self.rng.chance(15) {
+            let op = *self.rng.pick(&["+", "-", "*", "/", "%"]);
+            let other = self.path_operand(var);
+            p = format!("{p} {op} {other}");
+        } else if depth > 0 && self.rng.chance(5) {
+            p = format!("-{p}");
+        }
+        p
+    }
+
+    fn path_operand(&mut self, var: bool) -> String {
+        match self.rng.below(if var { 6 } else { 5 }) {
+            0 => "1".to_owned(),
+            1 => "2.5".to_owned(),
+            2 => "0".to_owned(),
+            3 => "\"a\"".to_owned(),
+            4 => "$.a".to_owned(),
+            _ => "$v".to_owned(),
+        }
+    }
+
+    /// A predicate, for a filter or a whole path.
+    fn path_pred(&mut self, depth: u32, filter: bool, var: bool) -> String {
+        match self.rng.below(if depth > 0 { 8 } else { 4 }) {
+            0..=2 => {
+                let cmp = *self.rng.pick(&["==", "!=", "<", "<=", ">", ">=", "<>"]);
+                let lit = *self.rng.pick(&[
+                    "1", "2.5", "0", "\"a\"", "\"x\"", "true", "null", "$.a", "@",
+                ]);
+                let lit = if lit == "@" && !filter { "1" } else { lit };
+                let lit = if var && self.rng.chance(20) {
+                    "$v"
+                } else {
+                    lit
+                };
+                format!("{} {cmp} {lit}", self.path(0, filter, var))
+            }
+            3 => format!("exists ({})", self.path(depth, filter, var)),
+            4 => format!(
+                "{} starts with \"{}\"",
+                self.path(0, filter, var),
+                self.rng.pick(&["a", "x", ""])
+            ),
+            5 => {
+                let op = *self.rng.pick(&["&&", "||"]);
+                format!(
+                    "({}) {op} ({})",
+                    self.path_pred(depth - 1, filter, var),
+                    self.path_pred(depth - 1, filter, var)
+                )
+            }
+            6 => format!("!({})", self.path_pred(depth - 1, filter, var)),
+            _ => format!("({}) is unknown", self.path_pred(depth - 1, filter, var)),
+        }
+    }
+
     /// A value that is not a float.
     fn exact(&mut self, depth: u32) -> String {
         match self.rng.below(4) {
@@ -658,7 +802,26 @@ impl Gen<'_> {
         }
         let d = depth - 1;
         let nulls = *self.rng.pick(&["", " NULL ON NULL", " ABSENT ON NULL"]);
-        match self.rng.below(6) {
+        match self.rng.below(7) {
+            6 => {
+                let (path, passing) = self.path_call();
+                let wrapper = *self.rng.pick(&[
+                    " WITH WRAPPER",
+                    " WITH CONDITIONAL WRAPPER",
+                    " WITHOUT WRAPPER",
+                    "",
+                ]);
+                let fail = *self.rng.pick(&[
+                    "",
+                    " NULL ON ERROR",
+                    " ERROR ON ERROR",
+                    " EMPTY ARRAY ON EMPTY",
+                ]);
+                format!(
+                    "JSON_QUERY(coalesce({}, '{{}}'::jsonb), '{path}'{passing} RETURNING jsonb{wrapper}{fail})",
+                    self.json(d)
+                )
+            }
             0 => format!(
                 "({} -> '{}')",
                 self.json(d),

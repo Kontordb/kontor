@@ -7,11 +7,12 @@ use alloc::vec::Vec;
 use alloc::{borrow::ToOwned as _, vec};
 use core::mem;
 
+use kontor_ir::path::Path;
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
     Action, Aggregate, Alter, Bound, Column, Conflict, Enforced, Expr, Fold, Frame, Index, Ir as _,
-    Join, Named, Node, Op, Order, Policy, Query, Recursive, RefAction, Reference, Schema, Seal,
-    Statement, Step, Table, Type, Unit, Value, View, Window,
+    Join, JsonKind, JsonQuery, Named, Node, OnFail, Op, Order, Policy, Query, Recursive, RefAction,
+    Reference, Schema, Seal, Statement, Step, Table, Type, Unit, Value, View, Window, Wrapper,
 };
 
 use crate::SqlError;
@@ -1591,7 +1592,10 @@ impl Parser {
                     Value::Bytes(id)
                 }
                 ("case", _) => return self.case(),
-                ("date" | "time" | "timestamp" | "timestamptz" | "interval", Token::Text(_)) => {
+                (
+                    "date" | "time" | "timestamp" | "timestamptz" | "interval" | "json" | "jsonb",
+                    Token::Text(_),
+                ) => {
                     return self.typed();
                 }
                 ("timestamp", Token::Word(with)) if with == "with" => return self.typed(),
@@ -2021,8 +2025,143 @@ impl Parser {
                 args.extend(items);
                 call(Op::JsonArray, args)
             }
+            "json_exists" => self.json_query(JsonKind::Exists).map(Some),
+            "json_value" => self.json_query(JsonKind::Value).map(Some),
+            "json_query" => {
+                let kind = JsonKind::Query {
+                    wrapper: Wrapper::Without,
+                    omit_quotes: false,
+                };
+                self.json_query(kind).map(Some)
+            }
             _ => Ok(None),
         }
+    }
+
+    /// The rest of `JSON_EXISTS`, `JSON_VALUE` or `JSON_QUERY`: the JSON, a
+    /// path in quotes, `PASSING` values for its variables, and the clauses
+    /// that say what the result is.
+    fn json_query(&mut self, kind: JsonKind) -> Result<Expr, SqlError> {
+        let mut kind = kind;
+        let of = self.expr(0)?;
+        self.expect(",")?;
+        let e = self.error("a JSON path");
+        let Token::Text(text) = self.peek().clone() else {
+            return Err(e);
+        };
+        let path = Path::parse(&text).map_err(|_| e)?;
+        self.skip();
+        let passing = if self.word("passing") {
+            self.list(|p| {
+                let v = p.expr(0)?;
+                p.need("as")?;
+                Ok((p.name()?, v))
+            })?
+        } else {
+            Vec::new()
+        };
+        let mut returning = match kind {
+            JsonKind::Exists => Type::Bool,
+            JsonKind::Value => Type::Text,
+            JsonKind::Query { .. } => Type::Json,
+        };
+        if kind != JsonKind::Exists && self.word("returning") {
+            returning = self.ty()?;
+        }
+        if let JsonKind::Query {
+            wrapper,
+            omit_quotes,
+        } = &mut kind
+        {
+            let next = |p: &Self| matches!(p.ahead(1), Token::Word(w) if ["array", "wrapper", "conditional", "unconditional"].contains(&w.as_str()));
+            if self.is("without") && next(self) {
+                self.skip();
+                let _ = self.word("array");
+                self.need("wrapper")?;
+            } else if self.is("with") && next(self) {
+                self.skip();
+                *wrapper = if self.word("conditional") {
+                    Wrapper::Conditional
+                } else {
+                    let _ = self.word("unconditional");
+                    Wrapper::Unconditional
+                };
+                let _ = self.word("array");
+                self.need("wrapper")?;
+            }
+            if self.is("keep") || self.is("omit") {
+                if *wrapper != Wrapper::Without {
+                    return Err(self.error("no QUOTES with a wrapper"));
+                }
+                *omit_quotes = self.word("omit");
+                let _ = self.word("keep");
+                self.need("quotes")?;
+                if self.word("on") {
+                    self.need("scalar")?;
+                    self.need("string")?;
+                }
+            }
+        }
+        let mut empty = None;
+        let mut error = None;
+        const WORDS: &[&str] = &[
+            "error", "null", "default", "empty", "true", "false", "unknown",
+        ];
+        while let Token::Word(w) = self.peek()
+            && WORDS.contains(&w.as_str())
+        {
+            let e = self.error("ERROR, NULL or DEFAULT");
+            let fail = if self.word("error") {
+                OnFail::Error
+            } else if self.word("null") {
+                OnFail::Null
+            } else if kind != JsonKind::Exists && self.word("default") {
+                OnFail::Default(self.expr(0)?)
+            } else if matches!(kind, JsonKind::Query { .. }) && self.word("empty") {
+                if self.word("object") {
+                    OnFail::EmptyObject
+                } else {
+                    let _ = self.word("array");
+                    OnFail::EmptyArray
+                }
+            } else if kind == JsonKind::Exists && self.word("true") {
+                OnFail::True
+            } else if kind == JsonKind::Exists && self.word("false") {
+                OnFail::False
+            } else if kind == JsonKind::Exists && self.word("unknown") {
+                OnFail::Unknown
+            } else {
+                return Err(e);
+            };
+            if kind == JsonKind::Exists && fail == OnFail::Null {
+                return Err(e);
+            }
+            self.need("on")?;
+            if kind != JsonKind::Exists && empty.is_none() && error.is_none() && self.word("empty")
+            {
+                empty = Some(fail);
+            } else if error.is_none() {
+                self.need("error")?;
+                error = Some(fail);
+            } else {
+                return Err(self.error(")"));
+            }
+        }
+        self.expect(")")?;
+        let error = error.unwrap_or(if kind == JsonKind::Exists {
+            OnFail::False
+        } else {
+            OnFail::Null
+        });
+        Ok(Expr::Json(Box::new(JsonQuery {
+            kind,
+            of,
+            path,
+            passing,
+            returning,
+            empty: empty.unwrap_or(OnFail::Null),
+            error,
+        })))
     }
 
     /// `WITH UNIQUE [KEYS]` or `WITHOUT UNIQUE [KEYS]`, if there: whether
@@ -2256,6 +2395,15 @@ fn replace(e: &mut Expr, keys: &[Named]) {
     match e {
         Expr::Call(_, args) => args.iter_mut().for_each(|e| replace(e, keys)),
         Expr::Within(e, _) | Expr::Cast(e, _) => replace(e, keys),
+        Expr::Json(j) => {
+            replace(&mut j.of, keys);
+            j.passing.iter_mut().for_each(|(_, e)| replace(e, keys));
+            for fail in [&mut j.empty, &mut j.error] {
+                if let OnFail::Default(e) = fail {
+                    replace(e, keys);
+                }
+            }
+        }
         Expr::Value(_) | Expr::Param(_) | Expr::Column(_) | Expr::Scalar(_) | Expr::Exists(_) => {}
     }
 }
