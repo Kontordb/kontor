@@ -46,10 +46,11 @@ use std::io::{BufRead, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use kontor_caps::{Entropy as _, IoError, PeerIdentity, SecretStore as _};
+use kontor_caps::{Entropy as _, IoError, PeerIdentity, SecretStore as _, WallClock as _};
 use kontor_client::database::{Answer, Database};
 use kontor_client::group::sign_application;
 use kontor_client::keytree::Custody;
+use kontor_client::offline::{Outcome, Resolution, WINDOW};
 use kontor_client::{Client, Opening, Signer};
 use kontor_crypto::sig::VerifyingKey;
 use kontor_crypto::{HolderKey, V1Aes, kem};
@@ -68,7 +69,7 @@ use kontor_mls::MlsMember;
 use kontor_server::import::{self, Csv};
 use kontor_server::{hex, key_bytes};
 use kontor_types::{DomainId, PageSize};
-use kontor_wire::{Dialed, Kept, Remote, RemoteWitness};
+use kontor_wire::{Dialed, Kept, Remote, RemoteWitness, Transport};
 use kontor_witness::anchor::{Anchors, Signers};
 use kontor_witness::note::{NoteKey, Verifier};
 use kontor_witness::tiles::{Reader as TileReader, Tiles};
@@ -76,7 +77,26 @@ use kontor_witness::{Cosigner, Response};
 use zeroize::Zeroizing;
 
 type S = V1Aes;
-type Node = Remote<S, Kept<S, Dialed<TlsDialer>, FileBlockStore>>;
+type Node = Remote<S, Kept<S, Probe, FileBlockStore>>;
+
+/// The link to the node. Once the node cannot be reached, it is not tried
+/// again in this run, so that working offline does not wait for it at
+/// every request.
+struct Probe {
+    link: Dialed<TlsDialer>,
+    down: bool,
+}
+
+impl Transport for Probe {
+    async fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, KvError> {
+        if self.down {
+            return Err(KvError::Io(IoError::Device));
+        }
+        let answer = self.link.call(request).await;
+        self.down = matches!(answer, Err(KvError::Io(_)));
+        answer
+    }
+}
 type Me = Client<S, Node, FileBlockStore, OsEntropy>;
 
 /// Pages per segment file.
@@ -209,6 +229,8 @@ struct Device {
     /// The tiled log that heads are anchored in, its URL, and the witness
     /// that must cosign its checkpoints, if one must.
     anchor: Option<(Verifier, String, Option<Verifier>)>,
+    /// Whether the node could be reached when the client was opened.
+    online: core::cell::Cell<bool>,
 }
 
 #[expect(
@@ -295,6 +317,7 @@ impl Device {
             node: node.transpose()?,
             witness,
             anchor,
+            online: core::cell::Cell::new(true),
         })
     }
 
@@ -312,11 +335,16 @@ impl Device {
     async fn parts(&self) -> Result<(Node, Vec<FileBlockStore>, Custody<S>), Failure> {
         let to = self.node.ok_or("--node is required")?;
         let copy = FileBlockStore::open(&self.dir.join("log"), PageSize::MIN, SLOTS)?;
-        let link = Kept::open(self.dial(to)?, vec![copy], PageSize::MIN).await;
+        let probe = Probe {
+            link: self.dial(to)?,
+            down: false,
+        };
+        let link = Kept::open(probe, vec![copy], PageSize::MIN).await;
         let link = link.map_err(|e| match e {
             KvError::Rollback => "the node lacks commits that this device has seen".into(),
             e => Failure::from(e),
         })?;
+        let link = link.with_pages();
         let node = Remote::connect(link).await?;
         let home = FileBlockStore::open(&self.dir.join("data"), node.page_size(), SLOTS)?;
         let roots = FileSecrets::new(self.dir.join("roots"));
@@ -332,6 +360,9 @@ impl Device {
 
     /// Checks with the witness that the node hides nothing.
     async fn attest(&self, c: &mut Me) -> Result<(), Failure> {
+        if !self.online.get() {
+            return Ok(());
+        }
         if let Some((known, at)) = &self.witness {
             let mut w = self.ask(at)?;
             let r = Box::pin(c.attest(&mut w, known, &self.log)).await;
@@ -344,7 +375,12 @@ impl Device {
         &self,
         o: &mut Opening<S, Node, FileBlockStore, OsEntropy>,
     ) -> Result<(), Failure> {
-        Box::pin(o.catch_up()).await?;
+        let online = Box::pin(o.catch_up_or_offline()).await?;
+        self.online.set(online);
+        if !online {
+            warn("the node cannot be reached: reading what this device kept, and queueing writes");
+            return Ok(o.check(None)?);
+        }
         if let Some((known, at)) = &self.witness {
             let mut w = self.ask(at)?;
             let r = Box::pin(o.attest(&mut w, known, &self.log)).await;
@@ -362,7 +398,68 @@ impl Device {
         self.check(&mut o).await?;
         let mut c = Box::pin(o.finish()).await?;
         c.set_clock(Rc::new(SystemWallClock));
+        if self.online.get() {
+            self.send_queued(&mut c).await?;
+        }
         Ok(c)
+    }
+
+    /// Sends the writes queued while offline, and says what became of them.
+    async fn send_queued(&self, c: &mut Me) -> Result<(), Failure> {
+        let report = Box::pin(c.submit_tentative(&self.me, now()?, WINDOW)).await;
+        for (t, outcome) in &report.settled {
+            match outcome {
+                Outcome::Committed(_) => warn(&format!("queued write {} committed", t.id())),
+                Outcome::Aborted(e) => warn(&format!("queued write {} was refused: {e}", t.id())),
+                Outcome::Discarded => {}
+            }
+        }
+        for id in &report.expired {
+            warn(&format!(
+                "queued write {id} is older than 7 days: run `kontor resolve {id} submit` or `discard`"
+            ));
+        }
+        match report.stopped {
+            Some(KvError::Io(_)) => {
+                self.online.set(false);
+                warn("the node cannot be reached: queued writes stay queued");
+                Ok(())
+            }
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Lists the writes queued while offline.
+    async fn queued(&self) -> Result<(), Failure> {
+        let c = Box::pin(self.open()).await?;
+        let now = now()?;
+        say("id\tage\twrites")?;
+        for t in c.tentative() {
+            let hours = now.saturating_sub(t.queued()) / 3_600_000;
+            say(&format!("{}\t{hours} h\t{}", t.id(), t.writes().count()))?;
+        }
+        Ok(())
+    }
+
+    /// Sends or drops a queued write, as its owner decides.
+    async fn resolve(&self, id: &str, how: &str) -> Result<(), Failure> {
+        let id: u64 = id.parse().map_err(|_| "use: resolve <id> submit|discard")?;
+        let how = match how {
+            "submit" => Resolution::Submit,
+            "discard" => Resolution::Discard,
+            _ => return Err("use: resolve <id> submit|discard".into()),
+        };
+        let mut c = Box::pin(self.open()).await?;
+        if !self.online.get() && how == Resolution::Submit {
+            return Err("the node cannot be reached".into());
+        }
+        let r = Box::pin(c.resolve_tentative(id, how, &self.me)).await?;
+        match r.ok_or("there is no queued write with that number")?.1 {
+            Outcome::Committed(_) => say(&format!("queued write {id} committed")),
+            Outcome::Aborted(e) => say(&format!("queued write {id} was refused: {e}")),
+            Outcome::Discarded => say(&format!("queued write {id} dropped")),
+        }
     }
 
     async fn init(&self) -> Result<(), Failure> {
@@ -691,6 +788,9 @@ impl Device {
         let c = Box::pin(self.open()).await?;
         let domain = c.control().domain().ok_or(KvError::Missing)?;
         let mut db = Database::new(c)?;
+        if !self.online.get() {
+            db.work_offline(Some(now()?));
+        }
         if let Some(s) = given {
             self.execute(&mut db, s).await?;
         } else {
@@ -704,7 +804,9 @@ impl Device {
                     // This is only for speed, and another device may have been
                     // faster.
                     let both = [&self.me, &self.second];
-                    let _ = Box::pin(db.client(domain)?.rebuild_all(both, BEHIND)).await;
+                    if self.online.get() {
+                        let _ = Box::pin(db.client(domain)?.rebuild_all(both, BEHIND)).await;
+                    }
                 }
             }
             if !s.trim().is_empty() {
@@ -735,7 +837,13 @@ impl Device {
             | Statement::Insert(..)
             | Statement::Update(..)
             | Statement::Delete(..)
-            | Statement::Returning(..) => print(&Box::pin(db.run(&self.me, &s, &[])).await?),
+            | Statement::Returning(..) => {
+                let answer = Box::pin(db.run(&self.me, &s, &[])).await?;
+                if db.offline() && !matches!(s, Statement::Select(_)) {
+                    warn("queued: sent when the node can be reached");
+                }
+                print(&answer)
+            }
             _ => Ok(Box::pin(db.define(&self.me, [&self.me, &self.second], &s)).await?),
         }
     }
@@ -823,6 +931,23 @@ fn say(line: &str) -> Result<(), Failure> {
     Ok(writeln!(std::io::stdout(), "{line}")?)
 }
 
+/// Tells the person something beside the output.
+#[expect(
+    clippy::print_stderr,
+    reason = "the composition root talks to its user"
+)]
+fn warn(line: &str) {
+    eprintln!("kontor: {line}");
+}
+
+/// The device's time, in milliseconds since the Unix epoch.
+fn now() -> Result<u64, Failure> {
+    let t = SystemWallClock
+        .now()
+        .map_err(|_| "the device's clock cannot be read")?;
+    Ok(t.to_millis())
+}
+
 /// Prints columns separated by tabs.
 fn print(a: &Answer) -> Result<(), Failure> {
     if a.columns.is_empty() {
@@ -884,13 +1009,18 @@ async fn run(o: Options) -> Result<(), Failure> {
             _ => Err("use: forget <kind> <data subject>".into()),
         },
         (Some("sql"), s) => d.sql(s).await,
+        (Some("queued"), None) => d.queued().await,
+        (Some("resolve"), Some(id)) => match rest {
+            [_, how] => d.resolve(id, how).await,
+            _ => Err("use: resolve <id> submit|discard".into()),
+        },
         (Some("import"), Some(table)) if rest.len() == 1 => {
             let from = o.import.get("from").map_or(table, String::as_str);
             let sqlite = o.import.get("sqlite").map(|file| (file.as_str(), from));
             d.import(table, sqlite).await
         }
         _ => {
-            Err("use: key, init, sql, import, forget, reseal, tend, recover, apply, add, members or remove (see --help)".into())
+            Err("use: key, init, sql, import, queued, resolve, forget, reseal, tend, recover, apply, add, members or remove (see --help)".into())
         }
     }
 }

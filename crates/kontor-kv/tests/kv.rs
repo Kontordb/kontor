@@ -823,3 +823,116 @@ fn futures_stay_small() {
         }
     });
 }
+
+/// Writes queued while offline outlive a restart, are re-encrypted under
+/// the current epoch, and are checked against what was written since: one
+/// whose reads changed aborts, one queued too long waits for the
+/// application, and one by a device revoked since is refused.
+#[test]
+fn queued_writes_are_revalidated() {
+    let mut sim = Sim::new(41);
+    // A crash loses every page not synced.
+    let faults = DiskFaults {
+        lost_on_crash: kontor_sim::PerMillion::ALWAYS,
+        ..DiskFaults::NONE
+    };
+    let world = World::new(&mut sim, faults);
+    sim.run(Box::pin(queued_writes(world)))
+        .unwrap()
+        .completed()
+        .unwrap();
+}
+
+async fn queued_writes(mut w: World) {
+    use kontor_kv::offline::{Outcome, Resolution, WINDOW};
+    {
+        const NOW: u64 = 1_800_000_000_000;
+        let mut kv = w.create().await;
+        let p = kv
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"x", b"0");
+        kv.commit(t, &w.alice).await.unwrap();
+
+        // Reads x, which changes before it is sent.
+        let mut t = kv.begin(p).unwrap();
+        assert_eq!(kv.txn_get(&mut t, b"x").await.unwrap(), bytes(b"0"));
+        t.put(b"y", b"1");
+        assert_eq!(kv.queue(t, &w.dave, NOW).await.unwrap(), 0);
+        // Reads z, which does not.
+        let mut t = kv.begin(p).unwrap();
+        assert_eq!(kv.txn_get(&mut t, b"z").await.unwrap(), None);
+        t.put(b"z", b"2");
+        assert_eq!(kv.queue(t, &w.dave, NOW).await.unwrap(), 1);
+        // Queued eight days before.
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"old", b"3");
+        let eight_days = NOW - WINDOW - 86_400_000;
+        assert_eq!(kv.queue(t, &w.dave, eight_days).await.unwrap(), 2);
+        // Power fails: only what was synced is left.
+        use kontor_caps::Share as _;
+        let cp = kv.checkpoint();
+        drop(kv);
+        w.home.iter().for_each(SimDisk::crash);
+        let e = w.take_entropy();
+        let stores = w.stores();
+        let opened = Kv::open(stores, SIZE, w.clocks(), e, w.custody.share(), Some(&cp)).await;
+        let mut kv = opened.unwrap().0;
+        assert_eq!(kv.tentative().count(), 3);
+
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"x", b"changed");
+        kv.commit(t, &w.alice).await.unwrap();
+        kv.rotate_epoch(&w.alice, p).await.unwrap();
+        let mut kv = w.reopen(kv).await.unwrap();
+        assert_eq!(kv.tentative().count(), 3);
+        // The queued writes keep their sequence numbers.
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"live", b"4");
+        kv.commit(t, &w.dave).await.unwrap();
+
+        let report = kv.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(report.stopped.is_none());
+        assert_eq!(report.expired, [2]);
+        let outcomes: Vec<_> = report.settled.iter().map(|(t, o)| (t.id(), o)).collect();
+        assert!(matches!(
+            outcomes.as_slice(),
+            [
+                (0, Outcome::Aborted(KvError::Conflict)),
+                (1, Outcome::Committed(_))
+            ]
+        ));
+        assert_eq!(kv.get(p, b"y", None).await.unwrap(), None);
+        assert_eq!(kv.get(p, b"z", None).await.unwrap(), bytes(b"2"));
+        assert_eq!(kv.get(p, b"live", None).await.unwrap(), bytes(b"4"));
+        assert_eq!(kv.tentative().map(|t| t.id()).collect::<Vec<_>>(), [2]);
+
+        // The application decides about the old one.
+        let r = kv.resolve_tentative(2, Resolution::Submit, &w.dave).await;
+        assert!(matches!(r.unwrap(), Some((_, Outcome::Committed(_)))));
+        assert_eq!(kv.get(p, b"old", None).await.unwrap(), bytes(b"3"));
+
+        // A device revoked while its write was queued.
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"revoked", b"5");
+        assert_eq!(kv.queue(t, &w.dave, NOW).await.unwrap(), 3);
+        let mut t = kv.begin(p).unwrap();
+        t.put(b"dropped", b"6");
+        assert_eq!(kv.queue(t, &w.dave, NOW).await.unwrap(), 4);
+        let r = kv.resolve_tentative(4, Resolution::Discard, &w.dave).await;
+        assert!(matches!(r.unwrap(), Some((_, Outcome::Discarded))));
+        kv.revoke(&w.alice, w.dave.id()).await.unwrap();
+        let mut kv = w.reopen(kv).await.unwrap();
+        let report = kv.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(matches!(
+            report.settled.as_slice(),
+            [(_, Outcome::Aborted(KvError::Unauthorized))]
+        ));
+        assert_eq!(kv.get(p, b"revoked", None).await.unwrap(), None);
+        assert_eq!(kv.get(p, b"dropped", None).await.unwrap(), None);
+        let kv = w.reopen(kv).await.unwrap();
+        assert_eq!(kv.tentative().count(), 0);
+    }
+}

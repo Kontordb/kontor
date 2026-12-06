@@ -1922,3 +1922,57 @@ fn heads_are_anchored() {
         assert_eq!(r.unwrap_err(), KvError::Unauthorized);
     });
 }
+
+/// Offline, a statement's writes are queued as one tentative write, with
+/// the index entries that go with them; back online, they commit unless
+/// what they read changed meanwhile.
+#[test]
+fn statements_are_queued_offline() {
+    use kontor_kv::offline::{Outcome, WINDOW};
+    run(39, |w| async move {
+        const NOW: u64 = 1_800_000_000_000;
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.t (id INT PRIMARY KEY, name TEXT UNIQUE)")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t VALUES (1, 'a')").await.unwrap();
+        db.db.work_offline(Some(NOW));
+        db.run("INSERT INTO s.t VALUES (2, 'b'), (3, 'c')")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t VALUES (4, 'd')").await.unwrap();
+        // A tentative write is not read until it commits.
+        assert_eq!(db.rows("SELECT id FROM s.t").await.len(), 1);
+        // A unique name is checked against what the device saw.
+        let r = db.run("INSERT INTO s.t VALUES (5, 'a')").await;
+        assert!(r.is_err());
+        assert_eq!(db.db.client(HOME).unwrap().tentative().count(), 2);
+
+        // Meanwhile another device takes the name 'd'.
+        db.db.work_offline(None);
+        db.run("INSERT INTO s.t VALUES (9, 'd')").await.unwrap();
+        let dave = &db.w.dave;
+        let c = db.db.client(HOME).unwrap();
+        let report = Box::pin(c.submit_tentative(dave, NOW, WINDOW)).await;
+        assert!(report.stopped.is_none());
+        assert!(matches!(
+            report.settled.as_slice(),
+            [
+                (_, Outcome::Committed(_)),
+                (_, Outcome::Aborted(KvError::Conflict))
+            ]
+        ));
+        let ids: Vec<Vec<Value>> = db.rows("SELECT id FROM s.t ORDER BY id").await;
+        let ids: Vec<i64> = ids
+            .iter()
+            .map(|r| match r[..] {
+                [Value::Int(n)] => n,
+                _ => panic!("{r:?}"),
+            })
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 9]);
+        let r = db.rows("SELECT id FROM s.t WHERE name = 'd'").await;
+        assert_eq!(r, [[Value::Int(9)]]);
+    });
+}

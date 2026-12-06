@@ -103,6 +103,8 @@ pub struct Database<S: CipherSuite, N, B, E> {
     made: Vec<Made>,
     from: Option<Schema<S::Digest>>,
     open: Option<Open>,
+    /// While offline, the device's time: writes are queued (D-12).
+    offline: Option<u64>,
 }
 
 /// A schema statement as it is stored: random bytes that hide it from the
@@ -264,7 +266,23 @@ where
             made: Vec::new(),
             from: None,
             open: None,
+            offline: None,
         })
+    }
+
+    /// Works offline, with the device's time `now` in milliseconds since
+    /// the Unix epoch, or online again with `None`. Offline, statements
+    /// read what the clients kept when they last followed the logs, and
+    /// each transaction that writes is queued as a tentative write
+    /// ([`Client::queue`]) when it commits, for
+    /// [`Client::submit_tentative`] to send; reads do not see it until then.
+    pub const fn work_offline(&mut self, now: Option<u64>) {
+        self.offline = now;
+    }
+
+    /// Whether it works offline.
+    pub const fn offline(&self) -> bool {
+        self.offline.is_some()
     }
 
     /// The tables as of the last statement.
@@ -295,7 +313,9 @@ where
     /// Catches up with the log, and with changes to the tables.
     pub async fn refresh(&mut self) -> Result<(), DbError> {
         for c in self.clients.values_mut() {
-            Box::pin(c.catch_up()).await?;
+            if self.offline.is_none() {
+                Box::pin(c.catch_up()).await?;
+            }
         }
         let home = self.home;
         let now = self.client(home)?.control().schema().copied();
@@ -955,7 +975,12 @@ where
     pub async fn commit(&mut self, who: &Signer<S>) -> Result<(), DbError> {
         match self.open.take().ok_or(DbError::Transaction)? {
             Open::In(place, txn) if !txn.ops.is_empty() => {
-                Box::pin(self.client(place.domain)?.commit(txn, who)).await?;
+                let offline = self.offline;
+                let c = self.client(place.domain)?;
+                match offline {
+                    None => _ = Box::pin(c.commit(txn, who)).await?,
+                    Some(now) => _ = Box::pin(c.queue(txn, who, now)).await?,
+                }
             }
             Open::In(..) | Open::Empty => {}
         }

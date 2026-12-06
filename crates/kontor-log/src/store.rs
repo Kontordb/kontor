@@ -49,6 +49,16 @@ pub const F_CHECKPOINT: u8 = 9;
 pub const F_RECEIPTS: u8 = 10;
 /// Part of a client's copy of the log, on its own mirrors.
 pub const F_COPY: u8 = 11;
+/// A write a client queued while offline, on its own mirrors (D-56).
+pub const F_TENTATIVE: u8 = 12;
+/// The number of a queued write that is settled, on a client's own
+/// mirrors.
+pub const F_SETTLED: u8 = 13;
+/// A page a client kept for reading offline, on its own mirrors.
+pub const F_PAGE: u8 = 14;
+/// A node's answer to a client's greeting, kept for when it cannot be
+/// reached, on the client's own mirrors.
+pub const F_HELLO: u8 = 15;
 
 /// A frame read back during recovery.
 pub struct Frame {
@@ -571,6 +581,11 @@ impl<S: CipherSuite, B: BlockStore> Store<S, B> {
     /// Writes a frame to every mirror. It is durable after the next sync.
     pub async fn put_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), KvError> {
         self.append_frame(kind, payload).await.map(|_| ())
+    }
+
+    /// [`Self::put_frame`], returning the frame's id.
+    pub async fn add_frame(&mut self, kind: u8, payload: &[u8]) -> Result<u64, KvError> {
+        self.append_frame(kind, payload).await
     }
 
     /// Appends a frame whose payload holds pages: each `(hash, offset,

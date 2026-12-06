@@ -143,6 +143,16 @@ pub struct Prepared<S: CipherSuite> {
     pub(crate) records: Vec<(Record, Option<SubjectRef>, [u8; 32])>,
 }
 
+impl<S: CipherSuite> Clone for Prepared<S> {
+    fn clone(&self) -> Self {
+        Self {
+            partition: self.partition,
+            envelope: self.envelope.clone(),
+            records: self.records.clone(),
+        }
+    }
+}
+
 impl<S: CipherSuite> Prepared<S> {
     /// The author.
     pub fn author(&self) -> AuthorId {
@@ -248,6 +258,8 @@ pub(crate) struct Local<S: CipherSuite, B, E> {
     /// page's hash, as `Page::is_root_of` and `Page::is_child_of` require;
     /// a hit is still checked against where it is used.
     pub(crate) opened: crate::lru::Lru<crate::tree::CacheKey<S::Digest>, crate::tree::Shared<S>>,
+    /// Writes queued while offline.
+    pub(crate) queue: crate::offline::Queue<S>,
 }
 
 /// What a partition's shreds retired, as a key holder reads it from the
@@ -325,6 +337,7 @@ impl<S: CipherSuite, B, E> Local<S, B, E> {
             subjects: BTreeMap::new(),
             caches: BTreeMap::new(),
             opened: crate::lru::Lru::new(OPENED_PAGES),
+            queue: crate::offline::Queue::default(),
         }
     }
 
@@ -1789,11 +1802,12 @@ where
             .rfind(|f| f.kind == F_CHECKPOINT)
             .map(|f| Checkpoint::decode(&f.payload))
             .transpose()?;
+        let (queue, seqs) = crate::offline::Queue::read(&kept.frames)?;
+        let mut local = Local::new(home, entropy, custody, keys);
+        local.queue = queue;
+        local.next_seq = seqs;
         Ok(Self {
-            client: Client {
-                node,
-                local: Local::new(home, entropy, custody, keys),
-            },
+            client: Client { node, local },
             checkpoint,
             unusable: kept
                 .max_id
@@ -1825,6 +1839,20 @@ where
     /// Follows a remote node's whole log.
     pub async fn catch_up(&mut self) -> Result<(), KvError> {
         self.client.read_log().await
+    }
+
+    /// Follows a remote node's whole log, or, if the node cannot be reached,
+    /// as much of it as this client's transport kept: then the client reads
+    /// what it saw last, and queues writes ([`Client::queue`]). `false`:
+    /// the node could not be reached.
+    pub async fn catch_up_or_offline(&mut self) -> Result<bool, KvError> {
+        match self.client.read_log().await {
+            Ok(()) => Ok(true),
+            // Each frame is followed whole or not at all, so the client is
+            // as it was after the last one that came.
+            Err(KvError::Io(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// What the group stored when this client was last open, if it was in

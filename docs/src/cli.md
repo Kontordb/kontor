@@ -20,6 +20,8 @@ node, the witness and the log are kept there, so later commands need only
 | `init` | Creates the domain and prints its recovery code. Whoever has the code can read everything. |
 | `recover` | Reads the recovery code on standard input and brings the domain back on a new device, made with `key` and the same log name. |
 | `sql` | Runs a statement given as an argument, or statements from standard input, each ending with a semicolon at the end of a line. `BEGIN`, `COMMIT` and `ROLLBACK` group statements into a transaction. |
+| `queued` | Lists the writes queued while the node could not be reached: their number, age, and how many rows each writes. |
+| `resolve` | Sends (`submit`) or drops (`discard`) a queued write. Writes queued more than 7 days ago are not sent on their own. |
 | `import` | Loads rows into a table: CSV with a header on standard input, or a table of an SQLite file. See [migrating](migration.md#load-the-rows). |
 | `forget` | Makes a data subject's rows unreadable in every table that is sealed by that kind of subject. `tend` completes it. |
 | `reseal` | Moves the rows of tables that `SEAL` reseals to their new partitions, then retires the old partitions. |
@@ -28,6 +30,23 @@ node, the witness and the log are kept there, so later commands need only
 | `add` | Adds an application as `admin` or `member`. Make sure who sent it: a member can read everything. |
 | `members` | Lists the members and their roles. |
 | `remove` | Removes members, by the names `add` printed. New data uses keys they do not have. |
+
+### Working offline
+
+When the node cannot be reached, `kontor` says so on standard error and
+keeps working with what the device kept of the log and of the pages it
+read: queries answer as of the last time the device reached the node, and
+each transaction that writes is signed and queued on the device as a
+*tentative* write. Reads do not see queued writes. Schema changes,
+`forget`, `reseal` and `tend` need the node.
+
+The next command that reaches the node first checks that its log still
+continues what the device kept, then sends the queued writes, oldest
+first, under the current keys. Each is checked like any other write: one
+whose reads changed meanwhile, such as a unique value that another device
+took, is refused and dropped, and `kontor` says which. A write queued more
+than 7 days ago waits for `kontor resolve` (D-56). A device removed while
+offline cannot send its queued writes.
 
 ### Options
 

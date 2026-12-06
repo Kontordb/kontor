@@ -153,6 +153,19 @@ each declared write set matches the rows actually written; a mismatch is a
 no-op, attributed to its author (D-185). In M1 a transaction uses one
 partition (D-241).
 
+**Offline writes (D-12, D-56, D-170).** A client that cannot reach its node
+reads what it kept: its copy of the log, and the pages it read before,
+which it checks as it would the node's. A write transaction is prepared as
+usual, signed by its author against the version the client saw, and queued
+on the device's own storage. On reconnect the client first checks that
+the node's log continues its copy, then encrypts each queued write under
+the current epoch, signs it again as its submitter, and sends it. The node
+orders it like any other, so it aborts if anything it read was written
+since: strict serializability holds for everything that commits. Writes
+queued longer than 7 days wait for the application, and a device removed
+meanwhile no longer holds the keys to send them. Mergeable keyspaces, whose
+offline writes always merge, come with the cluster release (D-40).
+
 ## Pages and encryption
 
 Pages have a fixed size, a power of two from 4 KiB to 64 KiB, so the node

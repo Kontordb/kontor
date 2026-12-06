@@ -18,6 +18,7 @@ pub mod group;
 mod keys;
 pub mod keytree;
 mod lru;
+pub mod offline;
 mod rebuild;
 mod recovery;
 mod rekey;

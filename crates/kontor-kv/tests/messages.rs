@@ -142,7 +142,8 @@ impl Transport for Wire {
             return Ok(vec![0]);
         }
         self.link.trip().await.map_err(KvError::Io)?;
-        let mut node = self.node.take().unwrap();
+        // No node: it cannot be reached.
+        let mut node = self.node.take().ok_or(KvError::Io(IoError::Device))?;
         let mut answer = serve::<S, _>(&mut node, self.device.get(), request).await;
         self.node.set(Some(node));
         self.damage(&mut answer);
@@ -1738,5 +1739,103 @@ fn a_lost_old_tree_is_not_missed() {
             assert_eq!(a.get(p, k, None).await, Ok(want));
         }
         put(&mut a, p, &w.dave, b"d", b"d").await;
+    });
+}
+
+/// Offline, a client reads what its copy kept and queues writes; back
+/// online, the node first shows that its log continues the copy, then the
+/// queued write is ordered.
+#[test]
+fn an_offline_client_reads_and_queues() {
+    use kontor_client::offline::{Outcome, WINDOW};
+    run(42, |mut w| async move {
+        const NOW: u64 = 1_800_000_000_000;
+        let copy = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(8));
+        let kept = Kept::<S, _, _>::open(w.wire.share(), vec![copy.store()], SIZE);
+        let kept = kept.await.unwrap().with_pages();
+        let mut c = Client::create(
+            Remote::connect(kept).await.unwrap(),
+            vec![w.home.store()],
+            w.entropy.pop().unwrap(),
+            w.custody.share(),
+            DomainId::from_bytes([7; 16]),
+            &[&w.alice, &w.bob],
+            2,
+        )
+        .await
+        .unwrap();
+        c.add_principal(&w.alice, w.dave.verifying_key(), Role::Member)
+            .await
+            .unwrap();
+        c.set_policy(&w.alice, Policy::default()).await.unwrap();
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        for (k, v) in [(b"a", b"1"), (b"b", b"2")] {
+            let mut t = c.begin(p).unwrap();
+            t.put(k, v);
+            c.commit(t, &w.dave).await.unwrap();
+        }
+        // Rows in a tree, and one in the log after it.
+        let a = c.rebuild(p, &w.alice).await.unwrap();
+        let b = c.rebuild(p, &w.bob).await.unwrap();
+        c.accept(p, a, b).await.unwrap();
+        let earlier = w.restarted().await;
+        let mut t = c.begin(p).unwrap();
+        t.put(b"c", b"3");
+        c.commit(t, &w.dave).await.unwrap();
+        for k in [b"a", b"b", b"c"] {
+            c.get(p, k, None).await.unwrap().unwrap();
+        }
+        let cp = c.checkpoint();
+        drop(c);
+
+        let server = w.wire.node.take().unwrap();
+        let kept = Kept::<S, _, _>::open(w.wire.share(), vec![copy.store()], SIZE);
+        let kept = kept.await.unwrap().with_pages();
+        let mut o = Opening::new(
+            Remote::connect(kept).await.unwrap(),
+            vec![w.home.store()],
+            w.entropy.pop().unwrap(),
+            w.custody.share(),
+        )
+        .await
+        .unwrap();
+        assert!(!o.catch_up_or_offline().await.unwrap());
+        o.check(Some(&cp)).unwrap();
+        let mut c = o.finish().await.unwrap();
+        let rows = c.scan(p, b"", None, None).await.unwrap();
+        let rows: Vec<_> = rows.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(rows, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        let mut t = c.begin(p).unwrap();
+        assert!(c.txn_get(&mut t, b"a").await.unwrap().is_some());
+        t.put(b"d", b"4");
+        assert_eq!(c.queue(t, &w.dave, NOW).await.unwrap(), 0);
+        let mut t = c.begin(p).unwrap();
+        t.put(b"e", b"5");
+        assert!(matches!(c.commit(t, &w.dave).await, Err(KvError::Io(_))));
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(matches!(report.stopped, Some(KvError::Io(_))));
+        assert_eq!(c.tentative().count(), 1);
+
+        // A node that lost what the copy has is refused before anything
+        // is sent.
+        w.wire.node.set(Some(earlier));
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert_eq!(report.stopped, Some(KvError::Rollback));
+        assert_eq!(c.tentative().count(), 1);
+        w.wire.node.set(Some(server));
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(report.stopped.is_none());
+        assert!(matches!(
+            report.settled.as_slice(),
+            [(_, Outcome::Committed(_))]
+        ));
+        assert_eq!(
+            c.get(p, b"d", None).await.unwrap(),
+            Some(Value::Bytes(b"4".to_vec()))
+        );
     });
 }

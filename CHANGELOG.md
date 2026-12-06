@@ -56,6 +56,13 @@ Decision IDs (`D-n`) refer to the specification,
   shreds them. `kontor tend` packs the rows of closed chunks into compressed
   column pages (deltas of deltas, XOR floats, dictionaries, bitmaps), which
   reads and writes see through.
+- Offline writes (W8, D-12, D-56, D-170): a client that cannot reach its
+  node reads its kept copy of the log and pages, and queues write
+  transactions as tentative, signed and stored on the device;
+  `Client::submit_tentative` sends them on reconnect under the current
+  epoch, where they commit or abort like any late write; a 7-day window
+  and `Client::resolve_tentative` for older ones; `Database::work_offline`
+  for SQL; `kontor` works offline on its own, with `queued` and `resolve`.
 - Anchoring in tiled transparency logs (W11, D-16, D-54): `kontor-server
   --anchor` runs a C2SP tlog-tiles log with witness cosigning; `kontor
   tend --anchor` publishes the domain's head there and checks inclusion and

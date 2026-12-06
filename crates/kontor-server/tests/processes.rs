@@ -612,3 +612,50 @@ fn heads_are_anchored_in_a_tiled_log() {
     let said = kontor(&device, &["tend", "--anchor", &a], "").unwrap_err();
     assert!(said.contains("forked"), "{said}");
 }
+
+#[test]
+fn writes_are_queued_while_the_node_is_away() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor-offline");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let device = dir.join("device");
+    let (id, _) = new_device(&device);
+    let server = node(&dir, "127.0.0.1:0", &[id]);
+    let address = server.address.to_string();
+    kontor(
+        &device,
+        &["init", "--node", &at(&server), "--no-witness"],
+        "",
+    )
+    .unwrap();
+    let sql = "CREATE KEYSPACE app;
+        CREATE TABLE app.t (id INT PRIMARY KEY, name TEXT UNIQUE);
+        INSERT INTO app.t VALUES (1, 'a');";
+    kontor(&device, &["sql"], sql).unwrap();
+
+    drop(server);
+    let all = ["sql", "SELECT id, name FROM app.t ORDER BY id"];
+    assert_eq!(kontor(&device, &all, "").unwrap(), "id\tname\n1\ta\n");
+    let said = kontor(&device, &["sql", "INSERT INTO app.t VALUES (2, 'b')"], "");
+    assert_eq!(said.unwrap(), "1 changed\n");
+    kontor(&device, &["sql", "INSERT INTO app.t VALUES (3, 'c')"], "").unwrap();
+    let queued = kontor(&device, &["queued"], "").unwrap();
+    assert_eq!(queued.lines().count(), 3, "{queued}");
+    kontor(&device, &["resolve", "1", "discard"], "").unwrap();
+    let said = kontor(
+        &device,
+        &["sql", "CREATE TABLE app.u (id INT PRIMARY KEY)"],
+        "",
+    );
+    assert!(said.is_err());
+
+    // The node comes back where it was.
+    let server = node(&dir, &address, &[id]);
+    assert_eq!(server.address.to_string(), address);
+    let said = kontor(&device, &all, "").unwrap();
+    assert_eq!(said, "id\tname\n1\ta\n2\tb\n");
+    assert_eq!(
+        kontor(&device, &["queued"], "").unwrap(),
+        "id\tage\twrites\n"
+    );
+}
