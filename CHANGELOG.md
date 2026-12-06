@@ -18,8 +18,8 @@ Decision IDs (`D-n`) refer to the specification,
   overview. The CI builds it and the API reference, with warnings as errors.
 - A first brand in `brand/`: a logo (a merchant's mark shaped like a K, and a
   wax seal), colours, type and voice, two alternative logo concepts, two
-  mascot sketches with a brief for an illustrator, and `make.py`, which draws
-  them all. The docs book and the README use the logo.
+  mascot sketches with a brief for an illustrator, a one-page product sheet,
+  and `make.py`, which draws them all. The docs book and the README use the logo.
 
 ### Fixed
 

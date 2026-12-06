@@ -126,6 +126,13 @@ Two sketches, in `mascot/`. Neither is final art: see
 - **The harbour seal** balances a wax seal on its nose: a pun on sealed
   data, and a nod to the Hanseatic harbours.
 
+## Product sheet
+
+`product-sheet.html` is a one-page sheet for prospects and partners: the
+tagline, the three parties, four guarantees, a code sample, honest status and
+the roadmap. It is self-contained apart from Google Fonts, prints on one page
+or two, and has a placeholder for contact details.
+
 ## Before using any of this in public
 
 - **Trademarks.** "Kontor" is a common word in German and the Scandinavian
