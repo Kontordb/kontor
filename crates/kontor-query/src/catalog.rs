@@ -121,7 +121,11 @@ fn chunks(s: &Schema, key: &[usize]) -> Result<Option<Chunks>, QueryError> {
     let every = match (ty, &ts.every) {
         (Type::SmallInt | Type::Int, Value::Int(n)) if *n > 0 => *n,
         (Type::SmallInt | Type::Int, Value::Int(_)) => return Err(QueryError::Range),
-        (Type::Date | Type::Timestamp | Type::TimestampTz, v) => length(v)?,
+        // A date's chunks are whole days.
+        (Type::Date, v) => Some(length(v)?)
+            .filter(|n| n.checked_rem(kontor_ir::value::DAY) == Some(0))
+            .ok_or(QueryError::Range)?,
+        (Type::Timestamp | Type::TimestampTz, v) => length(v)?,
         _ => return Err(QueryError::Type),
     };
     let keep = match &ts.keep {

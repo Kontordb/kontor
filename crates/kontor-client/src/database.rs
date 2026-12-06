@@ -414,6 +414,11 @@ where
         let lo = key(t, []);
         let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
         let mut rows = Vec::new();
+        // Pages in a place the table stays in: their rows are written again
+        // as rows, sealed anew, and then the pages go. Elsewhere the old
+        // places go with their pages.
+        let mut pages: BTreeMap<Place, Vec<Op>> = BTreeMap::new();
+        let staying: BTreeSet<Place> = moved.places.values().copied().collect();
         for p in t.places.values() {
             if !self.clients.contains_key(&p.domain) {
                 return Err(DbError::NoPlace);
@@ -421,6 +426,17 @@ where
             let table = &t.schema.table;
             for (k, v) in self.stored(table, *p, &lo, Some(&hi), true).await? {
                 rows.push(read_row(t, &k, &v)?);
+            }
+            if t.chunks.is_some() && staying.contains(p) {
+                for k in self.raw(*p, &lo, Some(&hi), true).await?.into_keys() {
+                    if let Some((chunk, true)) = page::chunk_of(t, &k) {
+                        let subject = page_subject(t, chunk);
+                        pages
+                            .entry(*p)
+                            .or_default()
+                            .push(Op::Delete { key: k, subject });
+                    }
+                }
             }
         }
         let mut ops: BTreeMap<Place, BTreeMap<Vec<u8>, Op>> = BTreeMap::new();
@@ -461,6 +477,16 @@ where
         for (q, ops) in ops {
             let c = self.clients.get_mut(&q.domain).ok_or(DbError::NoPlace)?;
             let ops: Vec<Op> = ops.into_values().collect();
+            for chunk in ops.chunks(FILL) {
+                let mut txn = c.begin(q.partition)?;
+                for op in chunk {
+                    txn.write(op.clone());
+                }
+                Box::pin(c.commit(txn, admin)).await?;
+            }
+        }
+        for (q, ops) in pages {
+            let c = self.clients.get_mut(&q.domain).ok_or(DbError::NoPlace)?;
             for chunk in ops.chunks(FILL) {
                 let mut txn = c.begin(q.partition)?;
                 for op in chunk {
@@ -513,14 +539,28 @@ where
             let Stored::Bytes(v) = v else {
                 return Err(KvError::Corrupt.into());
             };
-            let row = read_row(&t, &k, &v)?;
-            let subject = sealed_for(&t, kept, &row);
-            for ix in &t.indexes {
-                let (key, _) = index_entry(&t, ix, &row)?;
-                let subject = subject.clone();
-                ops.push(Op::Delete { key, subject });
+            // A page goes with its rows' index entries.
+            let (rows, subject) = match page::chunk_of(&t, &k) {
+                Some((chunk, true)) => (page::unpack(&t, &v)?, page_subject(&t, chunk)),
+                _ => (vec![(k.clone(), v)], None),
+            };
+            let mut whole = subject.clone();
+            for (rk, rv) in rows {
+                let row = read_row(&t, &rk, &rv)?;
+                let subject = sealed_for(&t, kept, &row);
+                for ix in &t.indexes {
+                    let (key, _) = index_entry(&t, ix, &row)?;
+                    let subject = subject.clone();
+                    ops.push(Op::Delete { key, subject });
+                }
+                if whole.is_none() && rk == k {
+                    whole = subject;
+                }
             }
-            ops.push(Op::Delete { key: k, subject });
+            ops.push(Op::Delete {
+                key: k,
+                subject: whole,
+            });
         }
         let lo = roster(t.id);
         let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
@@ -1534,7 +1574,13 @@ where
         let tables: Vec<Table> = self
             .catalog
             .tables()
-            .filter(|t| t.chunks.is_some() && t.subject.is_none() && t.schema.retention.is_none())
+            .filter(|t| {
+                // Not while a reseal may change how rows are sealed.
+                t.chunks.is_some()
+                    && t.subject.is_none()
+                    && t.schema.retention.is_none()
+                    && t.writable().is_ok()
+            })
             .map(|t| t.schema.table.clone())
             .collect();
         for table in &tables {
@@ -1596,28 +1642,36 @@ where
                 let mut n = next.get(chunk).copied().unwrap_or(0);
                 for batch in rows.chunks(page::PAGE_ROWS) {
                     let t = self.catalog.table(table)?;
-                    let (Some(packed), Some(k)) =
-                        (page::pack(t, batch), page::page_key(t, *chunk, n))
-                    else {
+                    let Some(k) = page::page_key(t, *chunk, n) else {
                         break;
                     };
                     let c = self.client(place.domain)?;
                     let mut txn = c.begin(place.partition)?;
-                    // Reading the rows makes the commit fail if one changed.
+                    // The page holds the rows as the transaction reads them,
+                    // so the commit fails if one changes before it.
                     let (Some((first, _)), Some((last, _))) = (batch.first(), batch.last()) else {
                         break;
                     };
                     let end: Vec<u8> = last.iter().copied().chain([0]).collect();
                     let there = c.txn_scan(&mut txn, first, Some(&end)).await?;
                     let t = self.catalog.table(table)?;
-                    let rows = there
-                        .iter()
-                        .filter(|(k, _)| page::chunk_of(t, k).is_some_and(|(_, p)| !p));
-                    if rows.count() != batch.len() {
-                        break;
+                    let mut fresh: Vec<page::Stored> = Vec::new();
+                    for (k, v) in there {
+                        if page::chunk_of(t, &k).is_some_and(|(_, p)| !p) {
+                            let Stored::Bytes(v) = v else {
+                                return Err(KvError::Corrupt.into());
+                            };
+                            fresh.push((k, v));
+                        }
                     }
+                    let same = fresh.len() == batch.len()
+                        && fresh.iter().zip(batch).all(|((a, _), (b, _))| a == b);
+                    let packed = page::pack(t, &fresh);
+                    let (true, Some(packed)) = (same, packed) else {
+                        break;
+                    };
                     let c = self.client(place.domain)?;
-                    for (key, _) in batch {
+                    for (key, _) in &fresh {
                         txn.write(Op::Delete {
                             key: key.clone(),
                             subject: subject.clone(),

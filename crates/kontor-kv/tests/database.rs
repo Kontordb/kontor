@@ -1393,3 +1393,186 @@ fn time_series_chunks_compress() {
         assert_eq!(n, [[Int(20)]]);
     });
 }
+
+fn table_named(name: &str) -> Table {
+    Table {
+        keyspace: "s".into(),
+        name: name.into(),
+    }
+}
+
+/// A time series of 60 rows, its closed chunks in pages.
+async fn compressed(db: &mut Db) {
+    db.define("CREATE KEYSPACE s").await.unwrap();
+    db.define(
+        "CREATE TABLE s.m (at INT, dev TEXT NOT NULL, v INT, PRIMARY KEY (at, dev)) \
+         TIME SERIES (at) EVERY 10",
+    )
+    .await
+    .unwrap();
+    for at in 0..30 {
+        for dev in ["a", "b"] {
+            db.run(&format!("INSERT INTO s.m VALUES ({at}, '{dev}', {at})"))
+                .await
+                .unwrap();
+        }
+    }
+    Box::pin(db.db.compress(&db.w.alice)).await.unwrap();
+    let info = db.db.catalog().table(&table_named("m")).unwrap().clone();
+    let p = info.place(&[]).unwrap().partition;
+    let c = db.db.client(HOME).unwrap();
+    let all = c.scan(p, &[], None, None).await.unwrap();
+    let pages = all
+        .iter()
+        .filter(|(k, _)| kontor_query::page::chunk_of(&info, k).is_some_and(|(_, p)| p))
+        .count();
+    assert!(pages >= 2, "pages {pages}");
+}
+
+/// Resealing a compressed time series to partitions of its own clears its
+/// pages from the partition it shared, with their rows' index entries.
+#[test]
+fn compressed_series_reseals_elsewhere() {
+    run(31, |w| async move {
+        let mut db = Db::new(w).await;
+        compressed(&mut db).await;
+        db.define("CREATE INDEX m_v ON s.m (v)").await.unwrap();
+        let info = db.db.catalog().table(&table_named("m")).unwrap().clone();
+        let before = info.place(&[]).unwrap().partition;
+        db.define("SEAL s.m BY (dev)").await.unwrap();
+        for d in ["a", "b"] {
+            db.define(&format!("CREATE PARTITION OF s.m FOR ('{d}')"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(db.reseal("m").await, Ok(()));
+        assert_eq!(db.rows("SELECT count(*) FROM s.m").await, [[Int(60)]]);
+        assert_eq!(
+            db.rows("SELECT count(*) FROM s.m WHERE v = 3").await,
+            [[Int(2)]]
+        );
+        // Nothing of the table is left where it was.
+        let mut prefixes = vec![kontor_query::key(&info, [])];
+        prefixes.extend(info.indexes.iter().map(|ix| ix.id.to_be_bytes().to_vec()));
+        assert_eq!(prefixes.len(), 2);
+        let c = db.db.client(HOME).unwrap();
+        let left = c.scan(before, &[], None, None).await.unwrap();
+        let left = left
+            .iter()
+            .filter(|(k, _)| prefixes.iter().any(|p| k.starts_with(p)));
+        assert_eq!(left.count(), 0);
+    });
+}
+
+/// Resealing a compressed time series by subject in place seals its rows
+/// for their subjects, pages and all, so forgetting one forgets them all.
+#[test]
+fn forgotten_subject_stays_gone_after_compress() {
+    run(32, |w| async move {
+        let mut db = Db::new(w).await;
+        compressed(&mut db).await;
+        db.define("SEAL s.m BY SUBJECT (dev)").await.unwrap();
+        db.reseal("m").await.unwrap();
+        let alice = &db.w.alice;
+        let c = db.db.client(HOME).unwrap();
+        c.grant_shred(alice, alice.id()).await.unwrap();
+        let n = Box::pin(db.db.forget(alice, "s.m", &Text("a".into())))
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let left = db.rows("SELECT count(*) FROM s.m WHERE dev = 'a'").await;
+        assert_eq!(left, [[Int(0)]]);
+        let left = db.rows("SELECT count(*) FROM s.m WHERE dev = 'b'").await;
+        assert_eq!(left, [[Int(30)]]);
+    });
+}
+
+/// A DATE time series is in chunks of whole days.
+#[test]
+fn date_chunks_are_whole_days() {
+    run(33, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        let r = db
+            .define(
+                "CREATE TABLE s.d (at DATE, dev TEXT, v INT, PRIMARY KEY (at, dev)) \
+                 TIME SERIES (at) EVERY INTERVAL '36 hours' KEEP INTERVAL '2 days'",
+            )
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        db.define(
+            "CREATE TABLE s.d (at DATE, dev TEXT, v INT, PRIMARY KEY (at, dev)) \
+             TIME SERIES (at) EVERY INTERVAL '2 days' KEEP INTERVAL '2 days'",
+        )
+        .await
+        .unwrap();
+    });
+}
+
+type Holds = fn(i64, i64) -> bool;
+type DevHolds = fn(&str) -> bool;
+
+/// Ranges over compressed chunks of several widths, with negative times,
+/// read what they would without pages.
+#[test]
+fn compressed_ranges_match() {
+    run(34, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        for (name, every) in [("p", 10), ("p1", 1), ("p7", 7)] {
+            db.define(&format!(
+                "CREATE TABLE s.{name} (at SMALLINT, dev TEXT NOT NULL, v INT, \
+                 PRIMARY KEY (at, dev)) TIME SERIES (at) EVERY {every}"
+            ))
+            .await
+            .unwrap();
+            for at in -25..25 {
+                for dev in ["a", "b", "c"] {
+                    db.run(&format!(
+                        "INSERT INTO s.{name} VALUES ({at}, '{dev}', {at})"
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+        Box::pin(db.db.compress(&db.w.alice)).await.unwrap();
+        let mut bad = Vec::new();
+        let ops: [(&str, Holds); 5] = [
+            ("=", |a, x| a == x),
+            ("<", |a, x| a < x),
+            ("<=", |a, x| a <= x),
+            (">", |a, x| a > x),
+            (">=", |a, x| a >= x),
+        ];
+        let devs: [(&str, DevHolds); 3] = [
+            ("", |_| true),
+            (" AND dev = 'b'", |d| d == "b"),
+            (" AND dev > 'a'", |d| d > "a"),
+        ];
+        for name in ["p", "p1", "p7"] {
+            for x in [-25i64, -21, -20, -19, -10, -9, -1, 0, 1, 9, 10, 11, 20, 24] {
+                for (op, holds) in &ops {
+                    for (extra, dev_holds) in &devs {
+                        let sql = format!(
+                            "SELECT at, dev FROM s.{name} WHERE at {op} {x}{extra} ORDER BY at, dev"
+                        );
+                        let got = db.rows(&sql).await;
+                        let mut want = Vec::new();
+                        for at in -25i64..25 {
+                            for dev in ["a", "b", "c"] {
+                                if holds(at, x) && dev_holds(dev) {
+                                    want.push(vec![Int(at), Text(dev.into())]);
+                                }
+                            }
+                        }
+                        if got != want {
+                            bad.push(sql);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    });
+}
