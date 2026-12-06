@@ -443,6 +443,7 @@ impl Device {
         let domain = c.control().domain().ok_or(KvError::Missing)?;
         let mut db = Database::new(c)?;
         Box::pin(db.forget_history(&self.me)).await?;
+        Box::pin(db.compress(&self.me)).await?;
         self.resealed(&mut db).await?;
         let mut c = db.detach(domain).ok_or(KvError::Missing)?;
         Box::pin(c.refresh(&self.me, DAY)).await?;

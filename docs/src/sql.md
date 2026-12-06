@@ -908,6 +908,16 @@ After the parentheses come options, in any order:
   entries, and shreds the chunks. Such a table has no other subject or
   retention, and no foreign key may refer to it.
 
+  `kontor tend` also packs the rows of each closed chunk (one the node's
+  time is past; for an integer time, one before the latest with rows) into
+  compressed column pages of up to 1024 rows: times and integers as deltas
+  of deltas, floats as XOR with the one before (as Gorilla does), repeated
+  texts in a dictionary, booleans and nulls as bits. A page is sealed and
+  stored as one value, and reads, indexes, keys and writes see its rows as
+  rows; a row that changes leaves its page, and the next `tend` packs it
+  again. Tables sealed by subject or with a `NONCRITICAL RETENTION` are not
+  packed.
+
 Sealed and subject columns must be `NOT NULL` or part of the primary key,
 because they decide where a row is kept.
 

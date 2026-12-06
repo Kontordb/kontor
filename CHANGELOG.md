@@ -53,7 +53,9 @@ Decision IDs (`D-n`) refer to the specification,
   [KEEP length]` keeps rows in chunks of time, by the first key column. With
   `KEEP`, each chunk is sealed for itself, and `kontor tend` deletes the
   chunks that are older than the table keeps, with their index entries, and
-  shreds them.
+  shreds them. `kontor tend` packs the rows of closed chunks into compressed
+  column pages (deltas of deltas, XOR floats, dictionaries, bitmaps), which
+  reads and writes see through.
 - A scan narrows by what the query says of a column equal to it in the same
   conjunction (`a.id = b.id AND a.id = 3` narrows both), and a query that
   reads one range of a table twice loads it once.

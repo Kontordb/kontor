@@ -183,7 +183,7 @@ fn read_decimal(r: &mut &[u8]) -> Option<Decimal> {
     (start.get(..used) == Some(again.as_slice())).then_some(d)
 }
 
-fn read(r: &mut &[u8]) -> Option<Value> {
+pub(crate) fn read(r: &mut &[u8]) -> Option<Value> {
     let [tag] = chunk(r)?;
     let mut bytes = || {
         let mut out = Vec::new();

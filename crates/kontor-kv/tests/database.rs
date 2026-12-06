@@ -1172,6 +1172,16 @@ fn time_series_forget_old_chunks() {
             c.grant_shred(alice, alice.id()).await.unwrap();
             let then = c.head(p).unwrap();
             let before = c.scan(p, &[], None, Some(then)).await.unwrap().len();
+            // Old chunks in pages are forgotten as well.
+            Box::pin(db.db.compress(alice)).await.unwrap();
+            let info = db.db.catalog().table(&table).unwrap().clone();
+            let c = db.db.client(HOME).unwrap();
+            let pages = c.scan(p, &[], None, None).await.unwrap();
+            let pages = pages.iter().filter(|(k, _)| {
+                kontor_query::page::chunk_of(&info, k).is_some_and(|(_, page)| page)
+            });
+            // Each closed chunk's row is in a page.
+            assert_eq!(pages.count(), 5);
             Box::pin(db.db.forget_history(alice)).await.unwrap();
             let c = db.db.client(HOME).unwrap();
             c.rebuild_all(both, 0).await.unwrap();
@@ -1212,5 +1222,174 @@ fn time_series_forget_old_chunks() {
             db.rows("SELECT v FROM s.m ORDER BY v").await.len(),
             kept.len()
         );
+    });
+}
+
+/// Closed chunks of a time series pack into compressed column pages, which
+/// reads, indexes, keys and writes see through.
+#[test]
+fn time_series_chunks_compress() {
+    run(19, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define(
+            "CREATE TABLE s.m (at TIMESTAMP, dev TEXT, v INT, f DOUBLE PRECISION, PRIMARY KEY (at, dev)) \
+             TIME SERIES (at) EVERY INTERVAL '1 hour'",
+        )
+        .await
+        .unwrap();
+        db.define("CREATE INDEX m_v ON s.m (v)").await.unwrap();
+        // The nodes' clocks start 8 hours into a day.
+        let now: i64 = 1_800_000_000_000 * 1000;
+        const MINUTE: i64 = 60_000_000;
+        let insert = kontor_sql::parse("INSERT INTO s.m VALUES ($1, $2, $3, $4)").unwrap();
+        let mut want = Vec::new();
+        // Five hours before now, one row a minute for each of two devices,
+        // and a few in the open chunk.
+        for m in (-300..0).chain(0..3) {
+            for (d, dev) in ["a", "b"].iter().enumerate() {
+                let at = now + m * MINUTE;
+                let v = m * 2 + i64::try_from(d).unwrap();
+                let f = 20.0 + f64::from(i32::try_from(m % 7).unwrap()) / 4.0;
+                let params = [
+                    Value::Timestamp(at),
+                    Text((*dev).into()),
+                    Int(v),
+                    Value::Float(kontor_ir::Float::new(f)),
+                ];
+                Box::pin(db.db.run(&db.w.dave, &insert, &params))
+                    .await
+                    .unwrap();
+                want.push(vec![Int(v)]);
+            }
+        }
+        let table = Table {
+            keyspace: "s".into(),
+            name: "m".into(),
+        };
+        let p = db
+            .db
+            .catalog()
+            .table(&table)
+            .unwrap()
+            .place(&[])
+            .unwrap()
+            .partition;
+        let size = |rows: &[(Vec<u8>, kontor_client::Value)]| -> usize {
+            rows.iter()
+                .map(|(k, v)| {
+                    k.len()
+                        + match v {
+                            kontor_client::Value::Bytes(b) => b.len(),
+                            kontor_client::Value::Counter(_) => 8,
+                        }
+                })
+                .sum()
+        };
+        let c = db.db.client(HOME).unwrap();
+        let before = c.scan(p, &[], None, None).await.unwrap();
+        Box::pin(db.db.compress(&db.w.alice)).await.unwrap();
+        let c = db.db.client(HOME).unwrap();
+        let after = c.scan(p, &[], None, None).await.unwrap();
+        // Index entries stay; 600 rows become a few pages.
+        assert!(
+            after.len() < before.len() - 590,
+            "{} {}",
+            before.len(),
+            after.len()
+        );
+        assert!(
+            size(&after) * 10 < size(&before) * 7,
+            "{} {}",
+            size(&before),
+            size(&after)
+        );
+        // Compressing again changes nothing.
+        Box::pin(db.db.compress(&db.w.alice)).await.unwrap();
+        let c = db.db.client(HOME).unwrap();
+        assert_eq!(c.scan(p, &[], None, None).await.unwrap().len(), after.len());
+
+        want.sort();
+        let all = db.rows("SELECT v FROM s.m ORDER BY v").await;
+        assert_eq!(all, want);
+        let t = |m: i64| Value::Timestamp(now + m * MINUTE);
+        let select =
+            kontor_sql::parse("SELECT v FROM s.m WHERE at >= $1 AND at < $2 ORDER BY v").unwrap();
+        // A range inside a chunk, across chunks, and from a chunk's start.
+        for (lo, hi) in [
+            (-250, -245),
+            (-185, -170),
+            (-240, -239),
+            (-60, 2),
+            (-301, -299),
+        ] {
+            let got = Box::pin(db.db.run(&db.w.dave, &select, &[t(lo), t(hi)]))
+                .await
+                .unwrap()
+                .rows;
+            let want: Vec<Vec<Value>> = (lo.max(-300)..hi.min(3))
+                .flat_map(|m| [vec![Int(m * 2)], vec![Int(m * 2 + 1)]])
+                .collect();
+            assert_eq!(got, want, "{lo} {hi}");
+        }
+        // A key, and an index.
+        let point = kontor_sql::parse("SELECT v FROM s.m WHERE at = $1 AND dev = 'b'").unwrap();
+        let got = Box::pin(db.db.run(&db.w.dave, &point, &[t(-200)]))
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(got, [[Int(-399)]]);
+        assert_eq!(
+            db.rows("SELECT dev FROM s.m WHERE v = -500").await,
+            [[Text("a".into())]]
+        );
+        // A key that is in a page is taken.
+        let dup = Box::pin(db.db.run(
+            &db.w.dave,
+            &insert,
+            &[t(-200), Text("b".into()), Int(0), Null],
+        ))
+        .await;
+        assert_eq!(dup.map(|_| ()), Err(DbError::Duplicate));
+        // Changes to rows in pages.
+        db.run("UPDATE s.m SET v = v + 10000 WHERE v < -580")
+            .await
+            .unwrap();
+        db.run("DELETE FROM s.m WHERE v >= -100 AND v < -90")
+            .await
+            .unwrap();
+        let ins = Box::pin(db.db.run(
+            &db.w.dave,
+            &insert,
+            &[
+                Value::Timestamp(now - 299 * MINUTE + 1),
+                Text("c".into()),
+                Int(7777),
+                Null,
+            ],
+        ))
+        .await;
+        ins.unwrap();
+        let mut want: Vec<Vec<Value>> = want
+            .into_iter()
+            .filter_map(|r| match r.first().cloned().unwrap() {
+                Int(v) if v < -580 => Some(vec![Int(v + 10000)]),
+                Int(v) if (-100..-90).contains(&v) => None,
+                _ => Some(r),
+            })
+            .collect();
+        want.push(vec![Int(7777)]);
+        want.sort();
+        assert_eq!(db.rows("SELECT v FROM s.m ORDER BY v").await, want);
+        assert_eq!(db.rows("SELECT v FROM s.m WHERE v = -95").await.len(), 0);
+        assert_eq!(
+            db.rows("SELECT v FROM s.m WHERE v = 9401").await,
+            [[Int(9401)]]
+        );
+        // Packing again keeps them.
+        Box::pin(db.db.compress(&db.w.alice)).await.unwrap();
+        assert_eq!(db.rows("SELECT v FROM s.m ORDER BY v").await, want);
+        let n = db.rows("SELECT count(*) FROM s.m WHERE v > 9000").await;
+        assert_eq!(n, [[Int(20)]]);
     });
 }

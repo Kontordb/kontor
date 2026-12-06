@@ -17,6 +17,7 @@ use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Mode, Schema};
 use kontor_log::log::NodeApi;
+use kontor_query::page;
 use kontor_query::{
     Catalog, Change, Chunks, Place, Plan, QueryError, Row, Scan, TableInfo, Target,
 };
@@ -220,6 +221,14 @@ fn sealed_for(t: &TableInfo, period: Option<u64>, row: &Row) -> Option<Vec<u8>> 
     }
 }
 
+/// What a chunk's pages are sealed for: what its rows are, in a table whose
+/// pages hold them.
+fn page_subject(t: &TableInfo, c: i64) -> Option<Vec<u8>> {
+    t.chunks
+        .is_some_and(|c| c.keep.is_some())
+        .then(|| chunk(t.id, c))
+}
+
 /// Adds what the transaction wrote to what it read.
 fn overlay(txn: &Txn, lo: &[u8], hi: Option<&[u8]>, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>) {
     let within = |k: &[u8]| hi.map_or(k == lo, |hi| lo <= k && k < hi);
@@ -406,11 +415,11 @@ where
         let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
         let mut rows = Vec::new();
         for p in t.places.values() {
-            let c = self.clients.get_mut(&p.domain).ok_or(DbError::NoPlace)?;
-            for (k, v) in c.scan(p.partition, &lo, Some(&hi), None).await? {
-                let Stored::Bytes(v) = v else {
-                    return Err(KvError::Corrupt.into());
-                };
+            if !self.clients.contains_key(&p.domain) {
+                return Err(DbError::NoPlace);
+            }
+            let table = &t.schema.table;
+            for (k, v) in self.stored(table, *p, &lo, Some(&hi), true).await? {
                 rows.push(read_row(t, &k, &v)?);
             }
         }
@@ -746,15 +755,11 @@ where
             };
             let t = self.catalog.table(table)?;
             let (lo, hi) = (key(t, []), key(t, [&bound]));
-            let c = self.client(place.domain)?;
-            let found = c.scan(place.partition, &lo, Some(&hi), None).await?;
+            let found = self.stored(table, place, &lo, Some(&hi), true).await?;
             let t = self.catalog.table(table)?;
             let mut rows = Vec::new();
             let mut chunks = BTreeSet::new();
             for (k, v) in found {
-                let Stored::Bytes(v) = v else {
-                    return Err(KvError::Corrupt.into());
-                };
                 let row = read_row(t, &k, &v)?;
                 let n = row.get(column).and_then(|v| t.chunks?.of(v));
                 chunks.insert(n.ok_or(KvError::Corrupt)?);
@@ -956,7 +961,11 @@ where
         place: Place,
         key: &[u8],
     ) -> Result<Option<Row>, DbError> {
-        let Some(v) = self.get_in(place, key).await? else {
+        let Some(v) = self
+            .stored(table, place, key, None, false)
+            .await?
+            .remove(key)
+        else {
             return Ok(None);
         };
         Ok(Some(read_row(self.catalog.table(table)?, key, &v)?))
@@ -1071,16 +1080,7 @@ where
         let t = self.catalog.table(table)?;
         let lo = key(t, []);
         let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
-        let (c, txn) = self.enter(place)?;
-        let found = c.txn_scan(txn, &lo, Some(&hi)).await?;
-        let mut rows = BTreeMap::new();
-        for (k, v) in found {
-            let Stored::Bytes(v) = v else {
-                return Err(KvError::Corrupt.into());
-            };
-            rows.insert(k, v);
-        }
-        overlay(txn, &lo, Some(&hi), &mut rows);
+        let rows = self.stored(table, place, &lo, Some(&hi), false).await?;
         let t = self.catalog.table(table)?;
         let mut out = Vec::new();
         for (k, v) in &rows {
@@ -1214,6 +1214,115 @@ where
         }
     }
 
+    /// What is stored in `p` in `[lo, hi)`, or at `lo` when `hi` is none:
+    /// as it is now if `reads`, else in the transaction.
+    async fn raw(
+        &mut self,
+        p: Place,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        reads: bool,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, DbError> {
+        let found = if reads {
+            let c = self.client(p.domain)?;
+            match hi {
+                Some(_) => c.scan(p.partition, lo, hi, None).await?,
+                None => {
+                    let v = c.get(p.partition, lo, None).await?;
+                    v.map(|v| (lo.to_vec(), v)).into_iter().collect()
+                }
+            }
+        } else {
+            let (c, txn) = self.enter(p)?;
+            match hi {
+                Some(_) => c.txn_scan(txn, lo, hi).await?,
+                None => {
+                    let v = c.txn_get(txn, lo).await?;
+                    v.map(|v| (lo.to_vec(), v)).into_iter().collect()
+                }
+            }
+        };
+        let mut rows = BTreeMap::new();
+        for (k, v) in found {
+            let Stored::Bytes(v) = v else {
+                return Err(KvError::Corrupt.into());
+            };
+            rows.insert(k, v);
+        }
+        if !reads {
+            overlay(self.enter(p)?.1, lo, hi, &mut rows);
+        }
+        Ok(rows)
+    }
+
+    /// The pages of a chunk of a time series, in the transaction.
+    async fn chunk_pages(
+        &mut self,
+        table: &Table,
+        p: Place,
+        chunk: i64,
+        reads: bool,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, DbError> {
+        let t = self.catalog.table(table)?;
+        let Some(lo) = page::pages(t, chunk) else {
+            return Ok(BTreeMap::new());
+        };
+        let hi: Vec<u8> = lo.iter().copied().chain([0xff; 3]).collect();
+        self.raw(p, &lo, Some(&hi), reads).await
+    }
+
+    /// The rows of `table` stored in `p` in `[lo, hi)`, or at `lo` when `hi`
+    /// is none, as [`raw`](Self::raw) reads them; those in a time series'
+    /// pages too.
+    async fn stored(
+        &mut self,
+        table: &Table,
+        p: Place,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        reads: bool,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, DbError> {
+        let t = self.catalog.table(table)?;
+        if t.chunks.is_none() {
+            return self.raw(p, lo, hi, reads).await;
+        }
+        // The pages of the chunks at the ends, which sort after some of
+        // their rows: outside the range, or after its end.
+        let ends: BTreeSet<i64> = [Some(lo), hi]
+            .into_iter()
+            .flatten()
+            .filter_map(|k| Some(page::chunk_of(t, k)?.0))
+            .collect();
+        let mut found = self.raw(p, lo, hi, reads).await?;
+        for c in ends {
+            found.extend(self.chunk_pages(table, p, c, reads).await?);
+        }
+        let t = self.catalog.table(table)?;
+        let within = |k: &[u8]| match hi {
+            Some(hi) => lo <= k && k < hi,
+            None => k == lo,
+        };
+        let mut out = BTreeMap::new();
+        let mut paged = Vec::new();
+        for (k, v) in found {
+            match page::chunk_of(t, &k) {
+                Some((_, true)) => paged.extend(page::unpack(t, &v)?),
+                _ if within(&k) => {
+                    out.insert(k, v);
+                }
+                _ => {}
+            }
+        }
+        // A row is in a page or not, never both; if it were, the loose one
+        // would be the newer.
+        for (k, v) in paged {
+            if within(&k) {
+                out.entry(k).or_insert(v);
+            }
+        }
+        Ok(out)
+    }
+
     async fn load(&mut self, s: &Scan, reads: bool) -> Result<Vec<Row>, DbError> {
         let t = self.catalog.table(&s.table)?;
         let matches = |values: &Row| {
@@ -1243,35 +1352,7 @@ where
                 out.extend(self.load_via(s, p, ix, reads).await?);
                 continue;
             }
-            let found = if reads {
-                let c = self.client(p.domain)?;
-                match hi {
-                    Some(_) => c.scan(p.partition, &s.lo, hi, None).await?,
-                    None => {
-                        let v = c.get(p.partition, &s.lo, None).await?;
-                        v.map(|v| (s.lo.clone(), v)).into_iter().collect()
-                    }
-                }
-            } else {
-                let (c, txn) = self.enter(p)?;
-                match hi {
-                    Some(_) => c.txn_scan(txn, &s.lo, hi).await?,
-                    None => {
-                        let v = c.txn_get(txn, &s.lo).await?;
-                        v.map(|v| (s.lo.clone(), v)).into_iter().collect()
-                    }
-                }
-            };
-            let mut rows = BTreeMap::new();
-            for (k, v) in found {
-                let Stored::Bytes(v) = v else {
-                    return Err(KvError::Corrupt.into());
-                };
-                rows.insert(k, v);
-            }
-            if !reads {
-                overlay(self.enter(p)?.1, &s.lo, hi, &mut rows);
-            }
+            let rows = self.stored(&s.table, p, &s.lo, hi, reads).await?;
             let t = self.catalog.table(&s.table)?;
             for (k, v) in &rows {
                 out.push(read_row(t, k, v)?);
@@ -1317,26 +1398,12 @@ where
         }
         let mut out = Vec::new();
         for key in keys {
-            let value = if reads {
-                self.client(p.domain)?.get(p.partition, &key, None).await?
-            } else {
-                let (c, txn) = self.enter(p)?;
-                let v = c.txn_get(txn, &key).await?;
-                let mut rows = BTreeMap::new();
-                if let Some(Stored::Bytes(v)) = v {
-                    rows.insert(key.clone(), v);
-                }
-                overlay(txn, &key, None, &mut rows);
-                rows.remove(&key).map(Stored::Bytes)
-            };
-            match value {
-                Some(Stored::Bytes(v)) => {
-                    let t = self.catalog.table(&s.table)?;
-                    out.push(read_row(t, &key, &v)?);
-                }
-                Some(Stored::Counter(_)) => return Err(KvError::Corrupt.into()),
-                // The row went since: honest clients remove entries with rows.
-                None => {}
+            let found = self.stored(&s.table, p, &key, None, reads).await?;
+            // None if the row went since: honest clients remove entries with
+            // rows.
+            if let Some(v) = found.get(&key) {
+                let t = self.catalog.table(&s.table)?;
+                out.push(read_row(t, &key, v)?);
             }
         }
         Ok(out)
@@ -1345,8 +1412,6 @@ where
     /// Adds entries for the rows a new index is over. Later writes keep them.
     async fn fill(&mut self, admin: &Signer<S>, index: &kontor_ir::Index) -> Result<(), DbError> {
         let t = self.catalog.table(&index.table)?;
-        let ix = t.indexes.iter().find(|i| i.name == index.name);
-        let ix = ix.ok_or(KvError::Corrupt)?;
         let places: Vec<Place> = t.places.values().copied().collect();
         let lo = key(t, []);
         let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
@@ -1359,14 +1424,16 @@ where
                 Some(days) => Some(period(c.time().await?, days)),
                 None => None,
             };
+            let rows = self.stored(&index.table, p, &lo, Some(&hi), true).await?;
+            let Some(c) = self.clients.get_mut(&p.domain) else {
+                continue;
+            };
             let t = self.catalog.table(&index.table)?;
-            let rows = c.scan(p.partition, &lo, Some(&hi), None).await?;
+            let ix = t.indexes.iter().find(|i| i.name == index.name);
+            let ix = ix.ok_or(KvError::Corrupt)?;
             let mut ops = Vec::new();
             let mut seen = BTreeSet::new();
             for (k, v) in rows {
-                let Stored::Bytes(v) = v else {
-                    return Err(KvError::Corrupt.into());
-                };
                 let row = read_row(t, &k, &v)?;
                 let sealed = sealed_for(t, now, &row);
                 if let (Some(now), Some(who), Some(sealed)) = (now, whose(t, &row), &sealed) {
@@ -1394,6 +1461,180 @@ where
                     txn.write(op.clone());
                 }
                 Box::pin(c.commit(txn, admin)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes rows out of the pages of a chunk that hold them, in the
+    /// transaction.
+    async fn unpage(
+        &mut self,
+        table: &Table,
+        place: Place,
+        chunk: i64,
+        keys: &BTreeSet<Vec<u8>>,
+    ) -> Result<(), DbError> {
+        let pages = self.chunk_pages(table, place, chunk, false).await?;
+        let t = self.catalog.table(table)?;
+        let subject = page_subject(t, chunk);
+        let mut ops = Vec::new();
+        for (k, v) in pages {
+            let rows = page::unpack(t, &v)?;
+            let left: Vec<page::Stored> = rows
+                .iter()
+                .filter(|(r, _)| !keys.contains(r))
+                .cloned()
+                .collect();
+            if left.len() == rows.len() {
+                continue;
+            }
+            match page::pack(t, &left) {
+                Some(packed) if !left.is_empty() => ops.push(Op::Put {
+                    key: k,
+                    value: packed,
+                    subject: subject.clone(),
+                }),
+                packed => {
+                    ops.push(Op::Delete {
+                        key: k,
+                        subject: subject.clone(),
+                    });
+                    // What cannot be packed again stays loose.
+                    if packed.is_none() {
+                        for (key, value) in left {
+                            let subject = subject.clone();
+                            ops.push(Op::Put {
+                                key,
+                                value,
+                                subject,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let txn = self.enter(place)?.1;
+        for op in ops {
+            txn.write(op);
+        }
+        Ok(())
+    }
+
+    /// Packs the rows of a time series' closed chunks into compressed
+    /// column pages, where its rows are sealed for nothing or for their
+    /// chunk. A chunk is closed when the node's time is past it; for an
+    /// integer time, when a later chunk has rows. Rows that change later
+    /// leave their pages.
+    pub async fn compress(&mut self, admin: &Signer<S>) -> Result<(), DbError> {
+        if self.open.is_some() {
+            return Err(DbError::Transaction);
+        }
+        self.refresh().await?;
+        let tables: Vec<Table> = self
+            .catalog
+            .tables()
+            .filter(|t| t.chunks.is_some() && t.subject.is_none() && t.schema.retention.is_none())
+            .map(|t| t.schema.table.clone())
+            .collect();
+        for table in &tables {
+            Box::pin(self.compress_table(admin, table)).await?;
+        }
+        Ok(())
+    }
+
+    async fn compress_table(&mut self, admin: &Signer<S>, table: &Table) -> Result<(), DbError> {
+        let t = self.catalog.table(table)?;
+        let Some(chunks) = t.chunks else {
+            return Ok(());
+        };
+        let timed = !matches!(
+            t.schema.columns.get(chunks.column).map(|c| &c.ty),
+            Some(Type::SmallInt | Type::Int)
+        );
+        let places: Vec<Place> = t.places.values().copied().collect();
+        let (lo, hi) = (
+            key(t, []),
+            key(t, []).into_iter().chain([0xff]).collect::<Vec<u8>>(),
+        );
+        for place in places {
+            if !self.clients.contains_key(&place.domain) {
+                continue;
+            }
+            let found = self.raw(place, &lo, Some(&hi), true).await?;
+            let t = self.catalog.table(table)?;
+            // Loose rows and the next page's number, by chunk.
+            let mut loose: BTreeMap<i64, Vec<page::Stored>> = BTreeMap::new();
+            let mut next: BTreeMap<i64, u16> = BTreeMap::new();
+            for (k, v) in found {
+                match page::chunk_of(t, &k) {
+                    Some((c, true)) => {
+                        let n = page::page_number(&k).ok_or(KvError::Corrupt)?;
+                        let after = n.checked_add(1).ok_or(KvError::TooLarge)?;
+                        let e = next.entry(c).or_default();
+                        *e = (*e).max(after);
+                    }
+                    Some((c, false)) => loose.entry(c).or_default().push((k, v)),
+                    None => return Err(KvError::Corrupt.into()),
+                }
+            }
+            let open = if timed {
+                let c = self.client(place.domain)?;
+                let now = i64::try_from(c.time().await?.to_u64()).map_err(|_| KvError::Corrupt)?;
+                now.saturating_mul(1000).div_euclid(chunks.every)
+            } else {
+                loose
+                    .keys()
+                    .chain(next.keys())
+                    .copied()
+                    .max()
+                    .unwrap_or(i64::MIN)
+            };
+            for (chunk, rows) in loose.range(..open) {
+                let t = self.catalog.table(table)?;
+                let subject = page_subject(t, *chunk);
+                let mut n = next.get(chunk).copied().unwrap_or(0);
+                for batch in rows.chunks(page::PAGE_ROWS) {
+                    let t = self.catalog.table(table)?;
+                    let (Some(packed), Some(k)) =
+                        (page::pack(t, batch), page::page_key(t, *chunk, n))
+                    else {
+                        break;
+                    };
+                    let c = self.client(place.domain)?;
+                    let mut txn = c.begin(place.partition)?;
+                    // Reading the rows makes the commit fail if one changed.
+                    let (Some((first, _)), Some((last, _))) = (batch.first(), batch.last()) else {
+                        break;
+                    };
+                    let end: Vec<u8> = last.iter().copied().chain([0]).collect();
+                    let there = c.txn_scan(&mut txn, first, Some(&end)).await?;
+                    let t = self.catalog.table(table)?;
+                    let rows = there
+                        .iter()
+                        .filter(|(k, _)| page::chunk_of(t, k).is_some_and(|(_, p)| !p));
+                    if rows.count() != batch.len() {
+                        break;
+                    }
+                    let c = self.client(place.domain)?;
+                    for (key, _) in batch {
+                        txn.write(Op::Delete {
+                            key: key.clone(),
+                            subject: subject.clone(),
+                        });
+                    }
+                    txn.write(Op::Put {
+                        key: k,
+                        value: packed,
+                        subject: subject.clone(),
+                    });
+                    match Box::pin(c.commit(txn, admin)).await {
+                        Ok(_) => n = n.checked_add(1).ok_or(KvError::TooLarge)?,
+                        // Someone wrote to the chunk: the next upkeep packs it.
+                        Err(KvError::Conflict) => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
             }
         }
         Ok(())
@@ -1485,22 +1726,37 @@ where
                 }
             }
         }
+        // Rows in a time series' pages leave them before they change.
+        let mut paged: BTreeMap<(Place, i64), BTreeSet<Vec<u8>>> = BTreeMap::new();
+        if t.chunks.is_some() {
+            for old in changes.iter().filter_map(|c| c.old.as_ref()) {
+                let place = t.place(old).ok_or(DbError::NoPlace)?;
+                let key = write_row(t, old).0;
+                if let Some((chunk, false)) = page::chunk_of(t, &key) {
+                    paged.entry((place, chunk)).or_default().insert(key);
+                }
+            }
+        }
+        let row_prefix = t.id.to_be_bytes();
+        for ((place, chunk), keys) in paged {
+            Box::pin(self.unpage(table, place, chunk, &keys)).await?;
+        }
         for (place, op) in deletes {
             self.enter(place.ok_or(DbError::NoPlace)?)?.1.write(op);
         }
         for (place, key, stays, op) in puts {
-            let (c, txn) = self.enter(place.ok_or(DbError::NoPlace)?)?;
+            let place = place.ok_or(DbError::NoPlace)?;
             if !stays {
-                let mut there = BTreeMap::new();
-                if c.txn_get(txn, &key).await?.is_some() {
-                    there.insert(key.clone(), Vec::new());
-                }
-                overlay(txn, &key, None, &mut there);
+                let there = if key.starts_with(&row_prefix) {
+                    self.stored(table, place, &key, None, false).await?
+                } else {
+                    self.raw(place, &key, None, false).await?
+                };
                 if !there.is_empty() {
                     return Err(DbError::Duplicate);
                 }
             }
-            txn.write(op);
+            self.enter(place)?.1.write(op);
         }
         for (place, table, now, who, sealed) in rostered {
             let place = place.ok_or(DbError::NoPlace)?;

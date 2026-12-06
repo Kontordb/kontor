@@ -20,6 +20,7 @@ mod fold;
 mod func;
 mod graph;
 mod json;
+pub mod page;
 mod plan;
 mod row;
 
