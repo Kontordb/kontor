@@ -25,9 +25,10 @@ mod plan;
 mod row;
 
 pub use catalog::{
-    Catalog, Chunks, IndexInfo, IndexKey, Place, RefInfo, Sealing, TableInfo, instant,
+    Catalog, Chunks, IndexInfo, IndexKey, Place, RefInfo, Sealing, TableInfo, VectorIndex, instant,
 };
-pub use plan::{Change, Plan, Scan, Target};
+pub use func::measure;
+pub use plan::{Change, Near, Plan, Scan, Target};
 pub use row::{index_entry, index_key, index_target, index_values, key, read_row, write_row};
 
 /// A row's values.

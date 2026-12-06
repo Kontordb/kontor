@@ -1511,6 +1511,117 @@ pub struct Index {
     pub keys: Vec<Expr>,
     /// Whether no two rows have the same values there, but for nulls.
     pub unique: bool,
+    /// A graph for finding near vectors, instead of an order of values.
+    pub using: Option<Hnsw>,
+}
+
+/// How near two vectors are, as an index of them measures it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Metric {
+    /// Euclidean distance, `<->`.
+    L2,
+    /// The inner product, negated, `<#>`.
+    InnerProduct,
+    /// Cosine distance, `<=>`.
+    Cosine,
+    /// Taxicab distance, `<+>`.
+    L1,
+}
+
+impl Metric {
+    /// Each metric, with pgvector's name for its operator class.
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::L2, "vector_l2_ops"),
+        (Self::InnerProduct, "vector_ip_ops"),
+        (Self::Cosine, "vector_cosine_ops"),
+        (Self::L1, "vector_l1_ops"),
+    ];
+
+    /// The operator that measures it.
+    pub const fn op(self) -> Op {
+        match self {
+            Self::L2 => Op::L2Distance,
+            Self::InnerProduct => Op::NegativeInnerProduct,
+            Self::Cosine => Op::CosineDistance,
+            Self::L1 => Op::L1Distance,
+        }
+    }
+
+    /// pgvector's name for its operator class.
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(m, _)| *m == self)
+            .map_or("", |(_, n)| n)
+    }
+
+    /// The metric of an operator class's name.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, n)| *n == name).map(|(m, _)| *m)
+    }
+}
+
+/// A hierarchical navigable small world graph of a vector column: each
+/// vector links to `m` near ones on each of its levels, twice that on the
+/// lowest, found among `ef_construction` candidates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hnsw {
+    /// How near is measured.
+    pub metric: Metric,
+    /// Links on each level but the lowest: 2 to 100.
+    pub m: u16,
+    /// Candidates looked at when a vector is added: 4 to 1000, and at least
+    /// twice `m`.
+    pub ef_construction: u16,
+}
+
+impl Hnsw {
+    /// pgvector's defaults.
+    pub const fn new(metric: Metric) -> Self {
+        Self {
+            metric,
+            m: 16,
+            ef_construction: 64,
+        }
+    }
+
+    /// Whether its sizes are in range.
+    pub fn valid(&self) -> bool {
+        (2..=100).contains(&self.m)
+            && (4..=1000).contains(&self.ef_construction)
+            && u32::from(self.ef_construction) >= u32::from(self.m).saturating_mul(2)
+    }
+}
+
+impl Ir for Hnsw {
+    fn node(&self) -> Node {
+        call(
+            "hnsw",
+            [
+                Node::name(self.metric.name()),
+                Node::Int(self.m.into()),
+                Node::Int(self.ef_construction.into()),
+            ],
+        )
+    }
+
+    fn read(n: &Node) -> Result<Self, IrError> {
+        match head(n)? {
+            ("hnsw", [Node::Name(metric), Node::Int(m), Node::Int(ef)]) => {
+                let h = Self {
+                    metric: Metric::named(metric).ok_or(IrError::Shape)?,
+                    m: u16::try_from(*m).map_err(|_| IrError::Shape)?,
+                    ef_construction: u16::try_from(*ef).map_err(|_| IrError::Shape)?,
+                };
+                if h.valid() {
+                    Ok(h)
+                } else {
+                    Err(IrError::Shape)
+                }
+            }
+            _ => Err(IrError::Shape),
+        }
+    }
 }
 
 /// Something to run.
@@ -2807,8 +2918,9 @@ impl Ir for Statement {
             Self::CreatePolicy(p) => p.node(),
             Self::CreateIndex(i) => {
                 let unique = i.unique.then(|| Node::name("unique"));
+                let using = i.using.as_ref().map(Ir::node);
                 let parts = [i.name.node(), i.table.node(), list(nodes(&i.keys))];
-                call("create-index", parts.into_iter().chain(unique))
+                call("create-index", parts.into_iter().chain(unique).chain(using))
             }
             Self::Returning(s, items) => call("returning", [s.node(), list(nodes(items))]),
             Self::CreateView(v) => call(
@@ -2856,16 +2968,21 @@ impl Ir for Statement {
                 Self::CreatePartition(Table::read(t)?, all(items(values)?)?, Some(domain))
             }
             ("create-policy", _) => Self::CreatePolicy(Policy::read(n)?),
-            ("create-index", [name, t, columns, unique @ ..]) => Self::CreateIndex(Index {
-                name: String::read(name)?,
-                table: Table::read(t)?,
-                keys: all(items(columns)?)?,
-                unique: match unique {
-                    [] => false,
-                    [Node::Name(u)] if u == "unique" => true,
+            ("create-index", [name, t, columns, rest @ ..]) => {
+                let (unique, using) = match rest {
+                    [] => (false, None),
+                    [Node::Name(u)] if u == "unique" => (true, None),
+                    [h] => (false, Some(Hnsw::read(h)?)),
                     _ => return Err(IrError::Shape),
-                },
-            }),
+                };
+                Self::CreateIndex(Index {
+                    name: String::read(name)?,
+                    table: Table::read(t)?,
+                    keys: all(items(columns)?)?,
+                    unique,
+                    using,
+                })
+            }
             ("returning", [s, list]) => {
                 let s = Self::read(s)?;
                 if !matches!(s, Self::Insert(..) | Self::Update(..) | Self::Delete(..)) {

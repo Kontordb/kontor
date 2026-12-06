@@ -56,6 +56,11 @@ Decision IDs (`D-n`) refer to the specification,
   shreds them. `kontor tend` packs the rows of closed chunks into compressed
   column pages (deltas of deltas, XOR floats, dictionaries, bitmaps), which
   reads and writes see through.
+- HNSW indexes of vectors (W6): `CREATE INDEX ... USING hnsw (v
+  vector_l2_ops)` with pgvector's operator classes and `m` and
+  `ef_construction`, a graph stored in the table's partition. A query of
+  one table that orders by the index's distance with a `LIMIT` sorts the
+  graph's candidates exactly instead of reading every row.
 - Vectors (W6): `VECTOR(n)` of 32-bit floats as pgvector has them, with
   the distance operators `<->`, `<=>`, `<#>` and `<+>`, their functions,
   `vector_dims`, `vector_norm`, `l2_normalize` and element-wise arithmetic.

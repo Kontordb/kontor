@@ -59,7 +59,10 @@ reference        = [h<"references">, [+ name], table, [* name],
                     ref-action, ref-action]          ; on delete, on update
 ref-action       = h<"no-action"> / h<"cascade"> / h<"set-null">
 ; Columns, or expressions over the row's columns.
-create-index     = [h<"create-index">, name, table, [+ expr], ? h<"unique">]
+create-index     = [h<"create-index">, name, table, [+ expr], ? (h<"unique"> / hnsw)]
+hnsw             = [h<"hnsw">, metric, 2..100, 4..1000]  ; links, candidates
+metric           = h<"vector_l2_ops"> / h<"vector_ip_ops"> / h<"vector_cosine_ops">
+                 / h<"vector_l1_ops">
 create-view      = [h<"create-view">, table, [* name], query]
 ; A property graph (SQL/PGQ): its vertex tables, then its edge tables.
 create-graph     = [h<"create-graph">, table, [+ vertex-table], [* edge-table]]

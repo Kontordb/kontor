@@ -62,6 +62,21 @@ pub struct TableInfo {
     pub former: Vec<(Place, Sealing)>,
     /// Its chunks of time, if it is a time series.
     pub chunks: Option<Chunks>,
+    /// Its indexes of near vectors, which are graphs, not orders.
+    pub vectors: Vec<VectorIndex>,
+}
+
+/// An index of a vector column for finding the rows nearest a vector.
+#[derive(Clone, Debug)]
+pub struct VectorIndex {
+    /// Its name, unique in its keyspace.
+    pub name: String,
+    /// Its number, never used again, from the same series as tables'.
+    pub id: u32,
+    /// Where the column is.
+    pub column: usize,
+    /// How its graph is made.
+    pub hnsw: kontor_ir::Hnsw,
 }
 
 /// How a time series is in chunks.
@@ -300,6 +315,7 @@ impl TableInfo {
         self.sealed.iter_mut().for_each(down);
         self.subject.iter_mut().for_each(down);
         self.chunks.iter_mut().for_each(|c| down(&mut c.column));
+        self.vectors.iter_mut().for_each(|v| down(&mut v.column));
         for ix in &mut self.indexes {
             for k in &mut ix.keys {
                 if let IndexKey::Column(i) = k {
@@ -433,12 +449,16 @@ impl Catalog {
         self.tables.contains_key(t) || self.views.contains_key(t) || self.graphs.contains_key(t)
     }
 
-    /// The table and index with this name in a keyspace.
-    fn index(&self, keyspace: &str, name: &str) -> Option<(&Table, &IndexInfo)> {
+    /// The table and the number of the index with this name in a keyspace.
+    fn index(&self, keyspace: &str, name: &str) -> Option<(&Table, u32)> {
         self.tables
             .iter()
             .filter(|(t, _)| t.keyspace == keyspace)
-            .find_map(|(t, info)| Some((t, info.indexes.iter().find(|i| i.name == name)?)))
+            .find_map(|(t, info)| {
+                let ix = info.indexes.iter().find(|i| i.name == name).map(|i| i.id);
+                let v = info.vectors.iter().find(|i| i.name == name).map(|i| i.id);
+                Some((t, ix.or(v)?))
+            })
     }
 
     /// Adds the result of a schema statement. New keyspaces and partitions
@@ -563,7 +583,10 @@ impl Catalog {
             }
             Statement::CreateIndex(ix) => {
                 self.table(&ix.table)?.writable()?;
-                self.add_index(&ix.table, &ix.name, &ix.keys, ix.unique)?;
+                match ix.using {
+                    Some(h) => self.add_vector_index(ix, h)?,
+                    None => self.add_index(&ix.table, &ix.name, &ix.keys, ix.unique)?,
+                }
             }
             Statement::CreateView(v) => {
                 if self.taken(&v.table) {
@@ -622,7 +645,7 @@ impl Catalog {
                 let (table, ix) = self
                     .index(&name.keyspace, &name.name)
                     .ok_or_else(|| QueryError::Unknown(name.name.clone()))?;
-                let (table, id) = (table.clone(), ix.id);
+                let (table, id) = (table.clone(), ix);
                 let needs = self.tables.iter().find(|(_, info)| {
                     info.references
                         .iter()
@@ -633,6 +656,7 @@ impl Catalog {
                 }
                 if let Some(t) = self.tables.get_mut(&table) {
                     t.indexes.retain(|i| i.id != id);
+                    t.vectors.retain(|i| i.id != id);
                 }
                 self.number()?;
             }
@@ -655,6 +679,10 @@ impl Catalog {
             }
             Statement::Seal(table, seal) => {
                 let t = self.table(table)?;
+                // A graph of vectors is not moved from partition to partition.
+                if let Some(v) = t.vectors.first() {
+                    return Err(QueryError::InUse(v.name.clone()));
+                }
                 let next = self.sealing(t, seal)?;
                 let info = self.tables.get_mut(table).ok_or(QueryError::Corrupt)?;
                 match info.next.take() {
@@ -830,6 +858,47 @@ impl Catalog {
         Ok(())
     }
 
+    fn add_vector_index(
+        &mut self,
+        ix: &kontor_ir::Index,
+        h: kontor_ir::Hnsw,
+    ) -> Result<(), QueryError> {
+        plain(&ix.name)?;
+        if self.index(&ix.table.keyspace, &ix.name).is_some() {
+            return Err(QueryError::Exists(ix.name.clone()));
+        }
+        let t = self.table(&ix.table)?;
+        let [Expr::Column(c)] = ix.keys.as_slice() else {
+            return Err(QueryError::Shape);
+        };
+        let column = t.column(c)?;
+        if !h.valid() || ix.unique {
+            return Err(QueryError::Shape);
+        }
+        // pgvector's graphs need the number of dimensions.
+        if !matches!(
+            t.schema.columns.get(column).map(|c| &c.ty),
+            Some(Type::Vector(Some(_)))
+        ) {
+            return Err(QueryError::Type);
+        }
+        // Its nodes hold the vectors, sealed for nothing, so no table whose
+        // rows are forgotten has one.
+        if t.subject.is_some() || t.schema.retention.is_some() || t.chunks.is_some() {
+            return Err(QueryError::Shape);
+        }
+        let id = self.number()?;
+        if let Some(t) = self.tables.get_mut(&ix.table) {
+            t.vectors.push(VectorIndex {
+                name: ix.name.clone(),
+                id,
+                column,
+                hnsw: h,
+            });
+        }
+        Ok(())
+    }
+
     fn add_reference(&mut self, table: &Table, r: &kontor_ir::Reference) -> Result<(), QueryError> {
         let child = self.table(table)?;
         let parent = self.table(&r.table)?;
@@ -960,6 +1029,7 @@ impl Catalog {
                     || t.indexes
                         .iter()
                         .any(|ix| ix.keys.contains(&IndexKey::Column(i)))
+                    || t.vectors.iter().any(|v| v.column == i)
                     || t.references.iter().any(|r| r.columns.contains(&i))
                     || self.tables.values().any(|other| {
                         other
@@ -1146,6 +1216,7 @@ impl Catalog {
             next: None,
             former: Vec::new(),
             chunks,
+            vectors: Vec::new(),
             schema,
         })
     }

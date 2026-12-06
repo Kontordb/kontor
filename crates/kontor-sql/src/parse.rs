@@ -11,10 +11,11 @@ use kontor_ir::path::Path;
 use kontor_ir::value::{self, Decimal, Float};
 use kontor_ir::{
     Action, Aggregate, Alter, Bound, Column, Conflict, Direction, ElementPattern, ElementTable,
-    End, Enforced, Expr, Fold, Frame, GapFill, Graph, GraphTable, Index, Ir as _, Join, JsonKind,
-    JsonQuery, JsonSpec, JsonTable, Label, LabelExpr, MAX_REPEAT, Named, Node, OnFail, Op, Order,
-    PathMode, PathPattern, Policy, Query, Recursive, RefAction, Reference, Schema, Seal, Statement,
-    Step, Table, TableColumn, TimeSeries, Type, Unit, Value, View, Window, Wrapper,
+    End, Enforced, Expr, Fold, Frame, GapFill, Graph, GraphTable, Hnsw, Index, Ir as _, Join,
+    JsonKind, JsonQuery, JsonSpec, JsonTable, Label, LabelExpr, MAX_REPEAT, Metric, Named, Node,
+    OnFail, Op, Order, PathMode, PathPattern, Policy, Query, Recursive, RefAction, Reference,
+    Schema, Seal, Statement, Step, Table, TableColumn, TimeSeries, Type, Unit, Value, View, Window,
+    Wrapper,
 };
 
 use crate::SqlError;
@@ -331,16 +332,58 @@ impl Parser {
             let name = self.name()?;
             self.need("on")?;
             let table = self.table()?;
+            let graph = if self.word("using") {
+                match self.name()?.as_str() {
+                    "btree" => false,
+                    "hnsw" if !unique => true,
+                    _ => return Err(self.error("btree or hnsw")),
+                }
+            } else {
+                false
+            };
             // Columns, or expressions, which PostgreSQL has in parentheses
             // unless they are calls.
             self.expect("(")?;
-            let keys = self.list(|p| p.expr(0))?;
-            self.expect(")")?;
+            let (keys, using) = if graph {
+                // One vector column and how it is measured.
+                let column = Expr::Column(self.name()?);
+                let class = self.name()?;
+                let metric =
+                    Metric::named(&class).ok_or_else(|| self.error("an operator class"))?;
+                self.expect(")")?;
+                let mut h = Hnsw::new(metric);
+                if self.word("with") {
+                    self.expect("(")?;
+                    self.list(|p| {
+                        let option = p.name()?;
+                        p.expect("=")?;
+                        let n = u16::try_from(p.count()?).map_err(|_| p.error("a size"))?;
+                        match option.as_str() {
+                            "m" => h.m = n,
+                            "ef_construction" => h.ef_construction = n,
+                            _ => return Err(p.error("m or ef_construction")),
+                        }
+                        Ok(())
+                    })?;
+                    self.expect(")")?;
+                }
+                if !h.valid() {
+                    return Err(self.error(
+                        "m from 2 to 100, ef_construction from 4 to 1000 and at least twice m",
+                    ));
+                }
+                (vec![column], Some(h))
+            } else {
+                let keys = self.list(|p| p.expr(0))?;
+                self.expect(")")?;
+                (keys, None)
+            };
             let s = Statement::CreateIndex(Index {
                 name,
                 table,
                 keys,
                 unique,
+                using,
             });
             return Ok(quiet(quietly, s));
         }

@@ -5,6 +5,10 @@
     reason = "test-only crate: a panic is a test failure (D-76)"
 )]
 
+extern crate alloc;
+
+use alloc::collections::{BTreeMap, BTreeSet};
+
 use kontor_caps::{MonoDuration, MonotonicClock as _};
 use kontor_client::database::{Answer, Database, DbError, subject};
 use kontor_client::keytree::Custody;
@@ -1574,5 +1578,220 @@ fn compressed_ranges_match() {
             }
         }
         assert!(bad.is_empty(), "{bad:?}");
+    });
+}
+
+/// A vector of `n` numbers from -1 to 1, from a seed.
+fn vector_of(seed: u64, n: usize) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let unit = u16::try_from(x >> 48).unwrap();
+            f32::from(unit) / 32768.0 - 1.0
+        })
+        .collect()
+}
+
+fn vector_text(v: &[f32]) -> String {
+    let items: Vec<String> = v.iter().map(ToString::to_string).collect();
+    format!("[{}]", items.join(","))
+}
+
+/// The plan's scan finds candidates through a vector index.
+fn finds_near(db: &Db, sql: &str) -> bool {
+    let s = kontor_sql::parse(sql).unwrap();
+    let plan = Plan::new(db.db.catalog(), &s, &[], &[]).unwrap();
+    plan.scans.iter().any(|s| s.near.is_some())
+}
+
+/// An HNSW index finds nearly all of the nearest rows, as an exact search
+/// does, as rows come, change and go, for each metric.
+#[test]
+fn vector_index_recall() {
+    run(35, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        let metrics = [
+            ("vector_l2_ops", "<->", kontor_ir::Op::L2Distance),
+            ("vector_cosine_ops", "<=>", kontor_ir::Op::CosineDistance),
+            ("vector_ip_ops", "<#>", kontor_ir::Op::NegativeInnerProduct),
+            ("vector_l1_ops", "<+>", kontor_ir::Op::L1Distance),
+        ];
+        let dims = 8;
+        for (i, (class, op, measure)) in metrics.iter().enumerate() {
+            let name = format!("e{i}");
+            db.define(&format!(
+                "CREATE TABLE s.{name} (id INT PRIMARY KEY, v VECTOR({dims}) NOT NULL, w VECTOR({dims}))"
+            ))
+            .await
+            .unwrap();
+            let insert =
+                kontor_sql::parse(&format!("INSERT INTO s.{name} VALUES ($1, $2, $2)")).unwrap();
+            let mut rows: BTreeMap<i64, Vec<f32>> = BTreeMap::new();
+            let add = async |db: &mut Db, id: i64, v: Vec<f32>| {
+                let params = [Int(id), Text(vector_text(&v))];
+                Box::pin(db.db.run(&db.w.dave, &insert, &params))
+                    .await
+                    .unwrap();
+                v
+            };
+            // Half before the index, which fills it, and half after.
+            for id in 0..80 {
+                let v = vector_of(u64::try_from(id).unwrap(), dims);
+                rows.insert(id, add(&mut db, id, v).await);
+            }
+            db.define(&format!(
+                "CREATE INDEX {name}_v ON s.{name} USING hnsw (v {class}) WITH (m = 8, ef_construction = 32)"
+            ))
+            .await
+            .unwrap();
+            for id in 80..160 {
+                let v = vector_of(u64::try_from(id).unwrap(), dims);
+                rows.insert(id, add(&mut db, id, v).await);
+            }
+            db.run(&format!("DELETE FROM s.{name} WHERE id % 7 = 3"))
+                .await
+                .unwrap();
+            rows.retain(|id, _| id % 7 != 3);
+            for id in (0..160).filter(|id| id % 11 == 5 && id % 7 != 3) {
+                let v = vector_of(u64::try_from(id).unwrap() + 1000, dims);
+                let params = [Text(vector_text(&v)), Int(id)];
+                let update =
+                    kontor_sql::parse(&format!("UPDATE s.{name} SET v = $1 WHERE id = $2"))
+                        .unwrap();
+                Box::pin(db.db.run(&db.w.dave, &update, &params))
+                    .await
+                    .unwrap();
+                rows.insert(id, v);
+            }
+            let (mut hits, mut wanted) = (0usize, 0usize);
+            for q in 0..20u64 {
+                let q = vector_of(q + 5000, dims);
+                let sql = format!(
+                    "SELECT id FROM s.{name} ORDER BY v {op} '{}' LIMIT 10",
+                    vector_text(&q)
+                );
+                assert!(finds_near(&db, &sql), "{sql}");
+                let got: BTreeSet<i64> = db
+                    .rows(&sql)
+                    .await
+                    .into_iter()
+                    .map(|r| match r.first() {
+                        Some(Int(id)) => *id,
+                        other => panic!("{other:?}"),
+                    })
+                    .collect();
+                let mut exact: Vec<(f64, i64)> = rows
+                    .iter()
+                    .map(|(id, v)| (kontor_query::measure(*measure, &q, v).unwrap(), *id))
+                    .collect();
+                exact.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                let best: Vec<i64> = exact.iter().take(10).map(|(_, id)| *id).collect();
+                hits += best.iter().filter(|id| got.contains(id)).count();
+                wanted += best.len();
+            }
+            let recall =
+                f64::from(u32::try_from(hits).unwrap()) / f64::from(u32::try_from(wanted).unwrap());
+            assert!(recall >= 0.9, "{class}: recall {recall}");
+            // Nulls come first unless they cannot be there, so an index of
+            // a nullable column needs NULLS LAST; and only its own metric.
+            let q = vector_text(&vector_of(1, dims));
+            assert!(!finds_near(
+                &db,
+                &format!("SELECT id FROM s.{name} ORDER BY w {op} '{q}' LIMIT 3")
+            ));
+            let other = if *op == "<->" { "<+>" } else { "<->" };
+            assert!(!finds_near(
+                &db,
+                &format!("SELECT id FROM s.{name} ORDER BY v {other} '{q}' LIMIT 3")
+            ));
+            assert!(!finds_near(
+                &db,
+                &format!("SELECT id FROM s.{name} ORDER BY v {op} '{q}'")
+            ));
+        }
+    });
+}
+
+/// What vector indexes refuse.
+#[test]
+fn vector_index_limits() {
+    run(36, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.a (id INT PRIMARY KEY, v VECTOR(3), u VECTOR, d TEXT NOT NULL)")
+            .await
+            .unwrap();
+        db.define("CREATE TABLE s.p (id INT PRIMARY KEY, who TEXT NOT NULL, v VECTOR(3)) SEALED BY SUBJECT (who)")
+            .await
+            .unwrap();
+        for bad in [
+            // No dimensions, not a vector, a subject's table.
+            "CREATE INDEX x ON s.a USING hnsw (u vector_l2_ops)",
+            "CREATE INDEX x ON s.a USING hnsw (d vector_l2_ops)",
+            "CREATE INDEX x ON s.p USING hnsw (v vector_l2_ops)",
+        ] {
+            assert!(db.define(bad).await.is_err(), "{bad}");
+        }
+        for bad in [
+            "CREATE INDEX x ON s.a USING hnsw (v vector_l2_ops) WITH (m = 1)",
+            "CREATE INDEX x ON s.a USING hnsw (v vector_l2_ops) WITH (m = 40, ef_construction = 64)",
+            "CREATE INDEX x ON s.a USING hnsw (v text_ops)",
+            "CREATE UNIQUE INDEX x ON s.a USING hnsw (v vector_l2_ops)",
+        ] {
+            assert!(kontor_sql::parse(bad).is_err(), "{bad}");
+        }
+        db.define("CREATE INDEX a_v ON s.a USING hnsw (v vector_cosine_ops)")
+            .await
+            .unwrap();
+        assert!(db.define("ALTER TABLE s.a DROP COLUMN v").await.is_err());
+        assert!(db.define("SEAL s.a BY (d)").await.is_err());
+        db.define("DROP INDEX s.a_v").await.unwrap();
+        db.define("ALTER TABLE s.a DROP COLUMN v").await.unwrap();
+    });
+}
+
+/// A graph keeps finding rows as each goes, its start among them, and
+/// starts again when it is empty.
+#[test]
+fn vector_index_survives_deletes() {
+    run(37, |w| async move {
+        let mut db = Db::new(w).await;
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.g (id INT PRIMARY KEY, v VECTOR(4) NOT NULL)")
+            .await
+            .unwrap();
+        db.define("CREATE INDEX g_v ON s.g USING hnsw (v vector_l2_ops) WITH (m = 2, ef_construction = 4)")
+            .await
+            .unwrap();
+        let insert = kontor_sql::parse("INSERT INTO s.g VALUES ($1, $2)").unwrap();
+        for round in 0..2 {
+            for id in 0..30 {
+                let params = [
+                    Int(id),
+                    Text(vector_text(&vector_of(u64::try_from(id).unwrap(), 4))),
+                ];
+                Box::pin(db.db.run(&db.w.dave, &insert, &params))
+                    .await
+                    .unwrap();
+            }
+            let q = vector_text(&vector_of(99, 4));
+            let sql = format!("SELECT id FROM s.g ORDER BY v <-> '{q}' LIMIT 5");
+            for id in 0..30 {
+                db.run(&format!("DELETE FROM s.g WHERE id = {id}"))
+                    .await
+                    .unwrap();
+                let left = 29 - id;
+                let found = db.rows(&sql).await.len();
+                assert_eq!(
+                    found,
+                    usize::try_from(left.min(5)).unwrap(),
+                    "round {round}, after {id}"
+                );
+            }
+        }
     });
 }

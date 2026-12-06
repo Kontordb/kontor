@@ -28,6 +28,8 @@ use crate::client::Value as Stored;
 use crate::retention::{chunk, name, over, pair, period, roster, roster_entry};
 use crate::{Client, Op, Signer, Txn};
 
+mod hnsw;
+
 /// How much of a statement is in one row. Rows have to fit into a page.
 const CHUNK: usize = 1024;
 
@@ -835,6 +837,62 @@ where
         Ok(())
     }
 
+    /// Adds the rows a table has to a new vector index's graph, a few in each
+    /// transaction. Rows that writers added meanwhile are there already.
+    async fn fill_vectors(
+        &mut self,
+        admin: &Signer<S>,
+        index: &kontor_ir::Index,
+    ) -> Result<(), DbError> {
+        /// Rows added in one transaction.
+        const BATCH: usize = 64;
+        /// Tries at a batch that others' writes conflict with.
+        const TRIES: usize = 8;
+        let t = self.catalog.table(&index.table)?.clone();
+        let v = t.vectors.iter().find(|v| v.name == index.name);
+        let v = v.ok_or(KvError::Corrupt)?.clone();
+        let places: Vec<Place> = t.places.values().copied().collect();
+        let lo = key(&t, []);
+        let hi = lo.clone().into_iter().chain([0xff]).collect::<Vec<u8>>();
+        for p in places {
+            if !self.clients.contains_key(&p.domain) {
+                continue;
+            }
+            let rows = self.stored(&index.table, p, &lo, Some(&hi), true).await?;
+            let mut vectors = Vec::new();
+            for (k, value) in &rows {
+                let row = read_row(&t, k, value)?;
+                vectors.extend(hnsw::indexed(&t, &v, &row));
+            }
+            for batch in vectors.chunks(BATCH) {
+                let mut tries = 0;
+                loop {
+                    self.open = Some(Open::Empty);
+                    let mut g = hnsw::Graph::new(&v, p, false);
+                    let mut added = Ok(());
+                    for (row, vector) in batch {
+                        added = Box::pin(self.add_vector(&mut g, row, vector.clone())).await;
+                        if added.is_err() {
+                            break;
+                        }
+                    }
+                    let done = match added.and_then(|()| self.store_graph(g)) {
+                        Ok(()) => self.commit(admin).await,
+                        Err(e) => Err(e),
+                    };
+                    self.open = None;
+                    match done {
+                        Err(DbError::Kv(KvError::Conflict)) if tries < TRIES => {
+                            tries = tries.saturating_add(1);
+                        }
+                        other => break other?,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Erases data subject `who` of `kind` (D-247) from every table that names
     /// that kind, in every partition where `admin` may shred.
     /// [`Client::complete_shreds`] makes it final. Returns how many of its
@@ -1386,6 +1444,24 @@ where
             None => None,
         };
         let mut out = Vec::new();
+        if let Some(near) = &s.near {
+            let v = t.vectors.iter().find(|v| v.id == near.index);
+            let v = v.ok_or(KvError::Corrupt)?.clone();
+            let prefix = t.id.to_be_bytes();
+            for p in places {
+                let mut g = hnsw::Graph::new(&v, p, reads);
+                let rows = Box::pin(self.nearest(&mut g, near.to.get(), near.count)).await?;
+                for rest in rows {
+                    let key: Vec<u8> = prefix.iter().copied().chain(rest).collect();
+                    let found = self.stored(&s.table, p, &key, None, reads).await?;
+                    let t = self.catalog.table(&s.table)?;
+                    for (k, v) in &found {
+                        out.push(read_row(t, k, v)?);
+                    }
+                }
+            }
+            return Ok(out);
+        }
         for p in places {
             let hi = s.hi.as_deref();
             if let Some(ix) = via {
@@ -1451,6 +1527,9 @@ where
 
     /// Adds entries for the rows a new index is over. Later writes keep them.
     async fn fill(&mut self, admin: &Signer<S>, index: &kontor_ir::Index) -> Result<(), DbError> {
+        if index.using.is_some() {
+            return Box::pin(self.fill_vectors(admin, index)).await;
+        }
         let t = self.catalog.table(&index.table)?;
         let places: Vec<Place> = t.places.values().copied().collect();
         let lo = key(t, []);
@@ -1821,6 +1900,46 @@ where
                 value: who,
                 subject: Some(sealed),
             });
+        }
+        Box::pin(self.write_vectors(table, changes)).await
+    }
+
+    /// Changes the graphs of a table's vector indexes as its rows change.
+    async fn write_vectors(&mut self, table: &Table, changes: &[Change]) -> Result<(), DbError> {
+        let t = self.catalog.table(table)?.clone();
+        for v in &t.vectors {
+            let mut graphs: BTreeMap<Place, hnsw::Graph> = BTreeMap::new();
+            for c in changes {
+                let side = |row: &Option<Row>| {
+                    let row = row.as_ref()?;
+                    Some((t.place(row)?, hnsw::indexed(&t, v, row)?))
+                };
+                let (old, new) = (side(&c.old), side(&c.new));
+                if old == new {
+                    continue;
+                }
+                if let Some((place, (key, _))) = old {
+                    let g = graphs
+                        .entry(place)
+                        .or_insert_with(|| hnsw::Graph::new(v, place, false));
+                    let mut g = core::mem::replace(g, hnsw::Graph::new(v, place, false));
+                    let done = Box::pin(self.remove_vector(&mut g, &key)).await;
+                    graphs.insert(place, g);
+                    done?;
+                }
+                if let Some((place, (key, vector))) = new {
+                    let g = graphs
+                        .entry(place)
+                        .or_insert_with(|| hnsw::Graph::new(v, place, false));
+                    let mut g = core::mem::replace(g, hnsw::Graph::new(v, place, false));
+                    let done = Box::pin(self.add_vector(&mut g, &key, vector)).await;
+                    graphs.insert(place, g);
+                    done?;
+                }
+            }
+            for (_, g) in graphs {
+                self.store_graph(g)?;
+            }
         }
         Ok(())
     }

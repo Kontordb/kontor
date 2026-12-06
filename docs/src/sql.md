@@ -582,7 +582,8 @@ each way of picking a table for each element; one that would need more than
 
 `VECTOR(n)` holds vectors of `n` 32-bit floats, written `'[1, 2.5, -3]'`, or
 cast from an array of numbers. They print as pgvector prints them, with the
-fewest digits that read back. A vector cannot be a key or in an index yet.
+fewest digits that read back. A vector cannot be a key, or in an index
+but the graphs below.
 
 | Operator or function | Result |
 |---|---|
@@ -598,7 +599,37 @@ Vectors of different lengths are refused. Distances are summed in single
 precision, in order; pgvector lets its compiler reorder and fuse the sums,
 so the last digits can differ from it. The differential tests compare
 generated vector queries with pgvector to within that rounding.
-`ORDER BY v <-> '[...]' LIMIT k` finds the nearest rows exactly.
+`ORDER BY v <-> '[...]' LIMIT k` finds the nearest rows exactly, reading
+every row, unless an index finds them.
+
+**Indexes of near vectors.** An HNSW index, as pgvector has, is a graph of
+a `VECTOR(n)` column's vectors in which each links to near ones:
+
+```sql
+CREATE INDEX items_embedding ON shop.items USING hnsw (embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+SELECT id FROM shop.items ORDER BY embedding <=> '[0.1, 0.2, 0.3]' NULLS LAST LIMIT 10;
+```
+
+The operator classes are `vector_l2_ops` (`<->`), `vector_ip_ops` (`<#>`),
+`vector_cosine_ops` (`<=>`) and `vector_l1_ops` (`<+>`). `m`, from 2 to 100,
+is how many links each vector keeps (twice that on the lowest level), and
+`ef_construction`, from 4 to 1000 and at least twice `m`, how many
+candidates adding one looks at. A query of one table that orders by the
+index's operator between its column and a vector, ascending, with a `LIMIT`,
+reads the graph instead of the table: at least 40 candidates (pgvector's
+`hnsw.ef_search`) or as many as it wants, four times that when it has a
+`WHERE`, in each partition. The candidates are sorted by their exact
+distances, so the answer is right for them, but a row the graph misses is
+missed, as with pgvector; and a `WHERE` can leave fewer rows than the limit.
+Null sorts first here, so the index is used only for a `NOT NULL` column or
+with `NULLS LAST`. Nulls, and for cosine distance vectors of zeros, are not in
+the graph.
+
+A graph's nodes hold their vectors and are stored, encrypted, in the table's
+partition. A row's level in the graph comes from a hash of its key. A table
+whose rows are sealed for a data subject, are kept for a time, or are a time
+series cannot have one, and a table with one cannot be resealed.
 
 ## Gap filling
 
@@ -1180,7 +1211,8 @@ Each of these is refused by the parser or the planner:
 - `JSON_ARRAY` of a query; `FORMAT JSON` outside the columns of
   `JSON_TABLE`; `JSON_TABLE`'s `PLAN` clauses; PostgreSQL's
   other JSON operators and functions, such as `@>`, `?` and `jsonb_set`.
-- Vector indexes; `halfvec`, `sparsevec` and `bit` vectors; `avg` and `sum`
+- IVFFlat indexes, `hnsw.ef_search` and iterative index scans; `halfvec`,
+  `sparsevec` and `bit` vectors; `avg` and `sum`
   of vectors; `subvector` and casts from vectors but to `real[]`.
 - In graphs: `ALTER PROPERTY GRAPH`; unbounded quantifiers (`*`, `+`,
   `{m,}`); quantified and parenthesized path patterns other than single

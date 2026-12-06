@@ -45,7 +45,26 @@ pub struct Scan {
     /// Columns, and values indexes compute, that are compared with values:
     /// by their slots.
     bounds: Vec<(usize, Op, Value)>,
+    /// When the query wants only the rows nearest a vector, the index that
+    /// finds candidates for them, in place of `lo` and `hi`.
+    pub near: Option<Near>,
 }
+
+/// Rows whose vectors an index finds near another: candidates, which the
+/// query then sorts by their exact distances.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Near {
+    /// The vector index.
+    pub index: u32,
+    /// The vector they are near.
+    pub to: kontor_ir::Vector,
+    /// How many candidates to look at in each partition.
+    pub count: usize,
+}
+
+/// How many candidates a search for near vectors looks at, at least:
+/// pgvector's `hnsw.ef_search`.
+pub const EF_SEARCH: usize = 40;
 
 /// A changed row.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -179,6 +198,7 @@ impl Plan {
                         && u.lo == s.lo
                         && u.hi == s.hi
                         && u.via == s.via
+                        && u.near == s.near
                 };
                 if let Some(i) = unique.iter().position(same) {
                     shared.push(i);
@@ -732,6 +752,7 @@ impl Planner<'_> {
             hi: None,
             via: None,
             bounds: Vec::new(),
+            near: None,
         });
         let mut out = Planned {
             steps: vec![Step::Scan(i)],
@@ -902,8 +923,81 @@ impl Planner<'_> {
             for step in rest {
                 p.step(step, &mut out, outer)?;
             }
+            p.nearest(&out.steps)?;
             Ok(out)
         })
+    }
+
+    /// Lets an index of vectors find the candidates for a query of one table
+    /// that wants the rows nearest a vector: `ORDER BY v <-> '[...]' LIMIT
+    /// k`, where `<->` is what the index measures.
+    fn nearest(&mut self, steps: &[Step]) -> Result<(), QueryError> {
+        let Some((Step::Scan(i), rest)) = steps.split_first() else {
+            return Ok(());
+        };
+        let mut sort = None;
+        let mut limit = None;
+        let mut filtered = false;
+        for s in rest {
+            match s {
+                Step::Filter(_) => filtered = true,
+                Step::Sort(by) if sort.is_none() && limit.is_none() => sort = by.first(),
+                Step::Project(_) => {}
+                Step::Limit(n, skip) if sort.is_some() && limit.is_none() && *n < usize::MAX => {
+                    limit = n.checked_add(*skip);
+                }
+                _ => return Ok(()),
+            }
+        }
+        let (Some(by), Some(limit)) = (sort, limit) else {
+            return Ok(());
+        };
+        let Expr::Call(op, args) = &by.by else {
+            return Ok(());
+        };
+        let (column, to) = match args.as_slice() {
+            [Expr::Cell(0, c), Expr::Value(v)] | [Expr::Value(v), Expr::Cell(0, c)] => (*c, v),
+            _ => return Ok(()),
+        };
+        let to = match to {
+            Value::Vector(v) => v.clone(),
+            Value::Text(t) => match kontor_ir::Vector::parse(t) {
+                Some(v) => v,
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        if by.descending {
+            return Ok(());
+        }
+        let Some(scan) = self.scans.get_mut(*i) else {
+            return Ok(());
+        };
+        let t = self.catalog.table(&scan.table)?;
+        let found = t
+            .vectors
+            .iter()
+            .find(|v| v.column == column && v.hnsw.metric.op() == *op);
+        let Some(index) = found else {
+            return Ok(());
+        };
+        // Rows without a vector are not in the graph: they must sort last.
+        let nullable = t.schema.columns.get(column).is_none_or(|c| c.nullable);
+        if by.nulls_first && nullable {
+            return Ok(());
+        }
+        // Some candidates may not pass the filter.
+        let want = if filtered {
+            limit.saturating_mul(4)
+        } else {
+            limit
+        };
+        scan.near = Some(Near {
+            index: index.id,
+            to,
+            count: want.max(EF_SEARCH),
+        });
+        Ok(())
     }
 
     fn first(&mut self, s: &IrStep, outer: Option<&Scope<'_>>) -> Result<Planned, QueryError> {

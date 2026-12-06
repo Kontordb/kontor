@@ -833,11 +833,18 @@ fn norm(v: &[f32]) -> f64 {
     libm::sqrt(sum)
 }
 
-/// A distance between vectors of the same length, summed in single
-/// precision in order, as pgvector does.
+/// A distance between vectors of the same length.
 fn distance(op: Op, a: &[f32], b: &[f32]) -> Result<Value, QueryError> {
+    let d = measure(op, a, b).ok_or(QueryError::Range)?;
+    Ok(Value::Float(Float::new(d)))
+}
+
+/// What the distance operator `op` gives for two vectors of the same
+/// length, summed in single precision in order, as pgvector does; none for
+/// vectors of different lengths.
+pub fn measure(op: Op, a: &[f32], b: &[f32]) -> Option<f64> {
     if a.len() != b.len() {
-        return Err(QueryError::Range);
+        return None;
     }
     let pairs = a.iter().zip(b);
     let d = match op {
@@ -879,7 +886,7 @@ fn distance(op: Op, a: &[f32], b: &[f32]) -> Result<Value, QueryError> {
             }
         }
     };
-    Ok(Value::Float(Float::new(d)))
+    Some(d)
 }
 
 /// A stride without months, in microseconds, which must be positive.
