@@ -51,7 +51,7 @@ mod time;
 
 pub use entropy::{Entropy, EntropyError};
 pub use memory::{FixedBudget, MemoryBudget, OutOfBudget, Reservation};
-pub use net::{Dialer, PeerIdentity, PeerLink};
+pub use net::{Dialer, PROTOCOLS, PeerIdentity, PeerLink, speaks};
 pub use revoke::{Revocable, Revoker, revocable};
 pub use secrets::SecretStore;
 pub use share::Share;

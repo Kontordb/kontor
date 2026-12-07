@@ -371,11 +371,18 @@ impl TlsDialer {
             .with_client_cert_resolver(Arc::new(resolver));
         config.enable_sni = false;
         config.resumption = rustls::client::Resumption::disabled();
+        config.alpn_protocols = kontor_caps::PROTOCOLS.map(<[u8]>::to_vec).to_vec();
         let name = ServerName::try_from("kontor").map_err(io::Error::other)?;
         let mut tls = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
         let mut tcp = Timed::new(reach(address)?)?;
         while tls.is_handshaking() {
             tls.complete_io(&mut tcp)?;
+        }
+        if !kontor_caps::speaks(tls.alpn_protocol()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the peer speaks no version of Kontor's protocol that this build does",
+            ));
         }
         tcp.connected()?;
         Ok(TlsLink {
@@ -487,6 +494,7 @@ impl TlsServer {
             .with_client_cert_verifier(Arc::new(known))
             .with_cert_resolver(Arc::new(resolver));
         config.send_tls13_tickets = 0;
+        config.alpn_protocols = kontor_caps::PROTOCOLS.map(<[u8]>::to_vec).to_vec();
         let config = Arc::new(config);
 
         let listener = TcpListener::bind(address)?;
@@ -629,6 +637,11 @@ pub(crate) fn attend(
     let mut tls = ServerConnection::new(config).map_err(io::Error::other)?;
     while tls.is_handshaking() {
         tls.complete_io(&mut tcp)?;
+    }
+    // A client that offers no version this build speaks is refused in the
+    // handshake; one that offers none at all, here.
+    if !kontor_caps::speaks(tls.alpn_protocol()) {
+        return Err(io::ErrorKind::Unsupported.into());
     }
     tcp.connected()?;
     let peer = tls

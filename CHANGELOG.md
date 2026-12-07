@@ -103,6 +103,10 @@ Decision IDs (`D-n`) refer to the specification,
   `fetch`; `persist()` asks for persistent storage and says whether it was
   granted. JavaScript gets `Device.load`, `command`, `open`, `Domain.run`
   and `close`. The device's commands now run on any `kontor::Host`.
+- Links say which version of Kontor's protocol they speak (W15): clients
+  offer `kontor/1` as a TLS application protocol, and a node refuses a
+  client that offers no version it speaks. Builds before this one offer
+  none, so they cannot reach a node of this one.
 - Witnesses and logs over HTTP allow any origin to read their answers
   (CORS), so that a page can reach them (W14).
 - `kontor-server --websocket <address>` (W14): a node also takes links from

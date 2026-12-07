@@ -161,6 +161,32 @@ fn the_websocket_takes_only_websockets() {
     assert!(exchange(&mut s, &mut tcp).is_err());
 }
 
+/// As [`exchange`], straight through rustls: whatever the node sends, with
+/// none of the session's checks.
+fn unchecked(s: &mut Session, tcp: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got = Vec::new();
+    loop {
+        while s.tls.wants_write() {
+            s.tls.write_tls(tcp)?;
+        }
+        let n = tcp.read(&mut buf)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        s.tls.read_tls(&mut buf.get(..n).unwrap_or_default())?;
+        s.tls.process_new_packets().map_err(std::io::Error::other)?;
+        match s.tls.reader().read_to_end(&mut got) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        if !got.is_empty() {
+            return Ok(got);
+        }
+    }
+}
+
 /// Carries bytes both ways until a message comes back, or the link fails.
 fn exchange(s: &mut Session, tcp: &mut (impl Read + Write)) -> Result<Vec<u8>, LinkError> {
     let mut buf = vec![0u8; 1 << 16];
@@ -220,7 +246,7 @@ fn every_suite_works() {
             cipher_suites: vec![suite],
             ..provider()
         };
-        let mut s = Session::with(&CLIENT, node_id, only).unwrap();
+        let mut s = Session::with(&CLIENT, node_id, only, &kontor_caps::PROTOCOLS).unwrap();
         s.send(b"ab").unwrap();
         assert_eq!(exchange(&mut s, &mut tcp).unwrap(), b"ba");
         assert_eq!(s.tls.negotiated_cipher_suite(), Some(suite));
@@ -248,6 +274,39 @@ fn the_node_refuses_strangers() {
     let (mut s, mut tcp) = connect(at, &CLIENT, node_id);
     s.send(b"hello").unwrap();
     assert!(exchange(&mut s, &mut tcp).is_err());
+}
+
+#[test]
+fn the_node_and_the_client_agree_on_a_version() {
+    let node_id = TransportKey::from_seed(&NODE).unwrap().identity();
+    let at = node(None);
+    let (mut s, mut tcp) = connect(at, &CLIENT, node_id);
+    s.send(b"ab").unwrap();
+    exchange(&mut s, &mut tcp).unwrap();
+    assert_eq!(s.tls.alpn_protocol(), Some(&b"kontor/1"[..]));
+
+    // A client that offers only versions the node does not speak, or none,
+    // is refused by the node: these exchanges skip the client's own check.
+    for offer in [&[&b"kontor/0"[..], b"h2"][..], &[]] {
+        let tcp = TcpStream::connect(at).unwrap();
+        let mut tcp = tcp;
+        tcp.set_read_timeout(Some(core::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut s = Session::with(&CLIENT, node_id, provider(), offer).unwrap();
+        s.send(b"ab").unwrap();
+        assert!(unchecked(&mut s, &mut tcp).is_err(), "{offer:?}");
+    }
+
+    // A later client that offers a newer version too gets this one.
+    let tcp = TcpStream::connect(at).unwrap();
+    let mut tcp = tcp;
+    tcp.set_read_timeout(Some(core::time::Duration::from_secs(5)))
+        .unwrap();
+    let offer = [&b"kontor/2"[..], b"kontor/1"];
+    let mut s = Session::with(&CLIENT, node_id, provider(), &offer).unwrap();
+    s.send(b"ab").unwrap();
+    assert_eq!(exchange(&mut s, &mut tcp).unwrap(), b"ba");
+    assert_eq!(s.tls.alpn_protocol(), Some(&b"kontor/1"[..]));
 }
 
 #[test]

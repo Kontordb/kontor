@@ -130,14 +130,16 @@ impl Session {
     ///
     /// If the key is not usable, or rustls refuses the configuration.
     pub fn new(seed: &[u8; 32], node: PeerIdentity) -> Result<Self, LinkError> {
-        Self::with(seed, node, provider())
+        Self::with(seed, node, provider(), &kontor_caps::PROTOCOLS)
     }
 
-    /// As [`Session::new`], with these primitives.
+    /// As [`Session::new`], with these primitives, offering these versions
+    /// of the protocol.
     fn with(
         seed: &[u8; 32],
         node: PeerIdentity,
         provider: rustls::crypto::CryptoProvider,
+        protocols: &[&[u8]],
     ) -> Result<Self, LinkError> {
         let key = provider::signing_key(seed);
         let me = Arc::new(CertifiedKey::new(
@@ -155,6 +157,7 @@ impl Session {
         let mut config = config;
         config.resumption = rustls::client::Resumption::disabled();
         config.enable_sni = false;
+        config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
         let name = ServerName::try_from("kontor.invalid")
             .map_err(|e| LinkError(e.to_string()))?
             .to_owned();
@@ -188,6 +191,11 @@ impl Session {
         while !bytes.is_empty() {
             self.tls.read_tls(&mut bytes)?;
             self.tls.process_new_packets()?;
+            if !self.tls.is_handshaking() && !kontor_caps::speaks(self.tls.alpn_protocol()) {
+                return Err(LinkError(
+                    "the node speaks no version of Kontor's protocol that this build does".into(),
+                ));
+            }
             // Take the plaintext as it comes, so rustls's buffer for it
             // never fills.
             match self.tls.reader().read_to_end(&mut self.pending) {

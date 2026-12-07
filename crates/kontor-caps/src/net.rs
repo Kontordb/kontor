@@ -4,6 +4,19 @@ use alloc::vec::Vec;
 
 use crate::IoError;
 
+/// The versions of Kontor's protocol this build speaks on a link, newest
+/// first, as TLS application protocols (ALPN). A client offers them all; a
+/// node takes the first of its own that the client offers, and the two
+/// speak that version or nothing (spec doc 17 W15). Every later build must
+/// keep speaking `kontor/1` with builds that offer only it, or say in its
+/// release notes that it no longer does.
+pub const PROTOCOLS: [&[u8]; 1] = [b"kontor/1"];
+
+/// Whether a link's agreed protocol is one this build speaks.
+pub fn speaks(agreed: Option<&[u8]>) -> bool {
+    agreed.is_some_and(|a| PROTOCOLS.contains(&a))
+}
+
 /// Who a peer is: the public key it proved to hold when connecting.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PeerIdentity([u8; 32]);
