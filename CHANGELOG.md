@@ -103,6 +103,11 @@ Decision IDs (`D-n`) refer to the specification,
   `fetch`; `persist()` asks for persistent storage and says whether it was
   granted. JavaScript gets `Device.load`, `command`, `open`, `Domain.run`
   and `close`. The device's commands now run on any `kontor::Host`.
+- Golden files (W15): a whole domain as `1.0.0-rc.1` writes it (the
+  node's pages, the witness's heads, a device's directory), a client's
+  session on the wire, and statements in the IR's binary form. Every later
+  build must open the domain and answer as recorded, answer the session's
+  requests byte for byte, and read the statements, or fail its tests.
 - Links say which version of Kontor's protocol they speak (W15): clients
   offer `kontor/1` as a TLS application protocol, and a node refuses a
   client that offers no version it speaks. Builds before this one offer

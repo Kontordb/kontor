@@ -2170,3 +2170,128 @@ fn an_offline_client_reads_and_queues() {
         );
     });
 }
+
+/// What a client asked of a node, and what it answered, in the session of
+/// [`record_the_wire`]: each request and answer after its length.
+type Exchanges = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// A client's session: a domain made, written, rekeyed, opened again and
+/// read, every message as the client sent it and the node answered.
+fn record_the_wire() -> Exchanges {
+    let recorded: Rc<RefCell<Exchanges>> = Rc::default();
+    let into = Rc::clone(&recorded);
+    run(1, move |mut w| async move {
+        *w.wire.forge.borrow_mut() = Some(Box::new(move |request: &[u8], answer: &mut Vec<u8>| {
+            into.borrow_mut().push((request.to_vec(), answer.clone()));
+        }));
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        t.write(Op::Put {
+            key: b"s".to_vec(),
+            value: b"2".to_vec(),
+            subject: Some(b"erin".to_vec()),
+        });
+        c.commit(t, &w.dave).await.unwrap();
+        let mut stale = c.begin(p).unwrap();
+        c.txn_get(&mut stale, b"a").await.unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"3");
+        c.commit(t, &w.dave).await.unwrap();
+        stale.put(b"b", b"4");
+        assert_eq!(
+            c.commit(stale, &w.dave).await.unwrap_err(),
+            KvError::Conflict
+        );
+        c.rekey(p, &w.alice, [&w.alice, &w.bob], &[&w.alice, &w.bob])
+            .await
+            .unwrap();
+        drop(c);
+        let mut c = w.open().await.unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"5");
+        c.commit(t, &w.dave).await.unwrap();
+        assert_eq!(
+            c.get(p, b"a", None).await,
+            Ok(Some(Value::Bytes(b"5".to_vec())))
+        );
+    });
+    recorded.take()
+}
+
+fn encode_exchanges(e: &Exchanges) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (request, answer) in e {
+        for b in [request, answer] {
+            out.extend_from_slice(&u32::try_from(b.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(b);
+        }
+    }
+    out
+}
+
+fn decode_exchanges(mut bytes: &[u8]) -> Exchanges {
+    fn take(bytes: &mut &[u8]) -> Vec<u8> {
+        let (len, rest) = bytes.split_first_chunk::<4>().unwrap();
+        let len = usize::try_from(u32::from_be_bytes(*len)).unwrap();
+        let (b, rest) = rest.split_at(len);
+        *bytes = rest;
+        b.to_vec()
+    }
+    let mut out = Vec::new();
+    while !bytes.is_empty() {
+        let request = take(&mut bytes);
+        out.push((request, take(&mut bytes)));
+    }
+    out
+}
+
+/// Golden files (spec doc 17 W15): what a client of `1.0.0-rc.1` asked, in
+/// order, is asked of a node of this build, which must answer each with
+/// the same bytes as the node of that version did. Written once, by
+/// `write_wire_golden`.
+const WIRE_GOLDEN: &[u8] = include_bytes!("golden/wire-1.0.0-rc.1");
+
+#[test]
+fn a_node_answers_as_earlier_versions_did() {
+    let recorded = decode_exchanges(WIRE_GOLDEN);
+    assert!(recorded.len() > 20, "{}", recorded.len());
+    run(1, move |w| async move {
+        let mut node = w.wire.node.take().unwrap();
+        for (i, (request, answer)) in recorded.iter().enumerate() {
+            let now = serve::<S, _>(&mut node, Some(DEVICE), request).await;
+            assert!(
+                now == *answer,
+                "exchange {i}, request {}",
+                request.first().unwrap()
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "writes the golden file of the wire for a new version"]
+#[expect(clippy::disallowed_methods, reason = "it writes the golden file, once")]
+fn write_wire_golden() {
+    let file =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/wire-1.0.0-rc.1");
+    // An empty file stands in until the version's is written.
+    assert!(
+        std::fs::metadata(&file).map_or(true, |m| m.len() == 0),
+        "never write over a golden file"
+    );
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, encode_exchanges(&record_the_wire())).unwrap();
+}
+
+#[test]
+fn the_session_recorded_is_the_same_each_time() {
+    // So that the golden file holds this build's answers to these requests,
+    // and the comparison above means what it says.
+    let a = record_the_wire();
+    assert_eq!(encode_exchanges(&a), encode_exchanges(&record_the_wire()));
+}
