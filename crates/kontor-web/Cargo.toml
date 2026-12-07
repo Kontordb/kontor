@@ -1,0 +1,68 @@
+[package]
+name = "kontor-web"
+description = "Kontor in the browser (D-88 to D-92): a device whose pages are in OPFS or IndexedDB, whose keys are wrapped under a passkey, and whose link to the node is TLS in a WebSocket."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kontor = { path = "../kontor" }
+kontor-caps = { path = "../kontor-caps" }
+kontor-ir = { path = "../kontor-ir" }
+kontor-types = { path = "../kontor-types" }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = { version = "=0.13.0", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+getrandom = { version = "=0.4.3", default-features = false }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+kontor-tls = { path = "../kontor-tls" }
+kontor-witness = { path = "../kontor-witness" }
+getrandom = { version = "=0.4.3", default-features = false, features = ["wasm_js"] }
+js-sys = "=0.3.107"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+web-sys = { version = "=0.3.107", features = [
+    "BinaryType",
+    "CloseEvent",
+    "DomException",
+    "DomStringList",
+    "Event",
+    "FileSystemDirectoryHandle",
+    "FileSystemFileHandle",
+    "FileSystemGetDirectoryOptions",
+    "FileSystemGetFileOptions",
+    "FileSystemReadWriteOptions",
+    "FileSystemSyncAccessHandle",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbVersionChangeEvent",
+    "MessageEvent",
+    "Navigator",
+    "Request",
+    "RequestInit",
+    "Response",
+    "StorageManager",
+    "WebSocket",
+    "Window",
+    "WorkerGlobalScope",
+    "WorkerNavigator",
+] }
+
+[lints]
+workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "=0.3.80"

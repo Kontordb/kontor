@@ -98,6 +98,43 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
+  browser:
+    name: the browser's engine runs in Chrome
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Add the WebAssembly target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint the crates the browser builds
+        run: cargo clippy --locked -p kontor -p kontor-tls -p kontor-web --target wasm32-unknown-unknown -- -D warnings
+      - name: Build the module
+        run: cargo build --locked --release -p kontor-web --target wasm32-unknown-unknown
+      - name: Install the test runner
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+      - name: Start a node that takes WebSockets
+        run: |
+          cargo build --locked -p kontor-server
+          mkdir -p "$RUNNER_TEMP/node"
+          # The client crates/kontor-web/src/tests.rs dials as.
+          target/debug/kontor-server --listen 127.0.0.1:0 --key "$RUNNER_TEMP/node/key" \
+            --data "$RUNNER_TEMP/node/a" --passes --websocket 127.0.0.1:0 \
+            --client ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c \
+            > "$RUNNER_TEMP/node/ready" &
+          for _ in $(seq 100); do [ -s "$RUNNER_TEMP/node/ready" ] && break; sleep 0.1; done
+          read -r id _ ws < "$RUNNER_TEMP/node/ready"
+          echo "KONTOR_TEST_NODE=$id@ws://$ws" >> "$GITHUB_ENV"
+      - name: Run the tests in headless Chrome, in a worker
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+          WASM_BINDGEN_TEST_TIMEOUT: "120"
+        run: |
+          export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          cargo test --locked -p kontor-web --target wasm32-unknown-unknown
+
   bindings:
     name: Python, Go, Kotlin and Swift run the walkthrough
     runs-on: ubuntu-latest

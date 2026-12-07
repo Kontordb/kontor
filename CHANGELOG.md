@@ -92,6 +92,17 @@ Decision IDs (`D-n`) refer to the specification,
   no socket, so a WebSocket can carry its bytes (P-57). Tests handshake
   with the node's own TLS over TCP for each suite, and check that the node
   dialed and the clients a node accepts are enforced.
+- `kontor-web` (W14): the engine in the browser (D-88 to D-92). The same
+  device as the program's, on a host of what a browser offers: pages in
+  OPFS through synchronous access handles in a worker, or in IndexedDB
+  elsewhere, synced in one transaction that must commit before a page
+  counts as durable; keys sealed with ChaCha20-Poly1305 under a key that
+  HKDF derives from a passkey's WebAuthn PRF output, or, without one, held
+  in memory for the session and never written; the node reached through a
+  WebSocket that carries the node's own TLS; witnesses and logs over
+  `fetch`; `persist()` asks for persistent storage and says whether it was
+  granted. JavaScript gets `Device.load`, `command`, `open`, `Domain.run`
+  and `close`. The device's commands now run on any `kontor::Host`.
 - `kontor-server --websocket <address>` (W14): a node also takes links from
   browsers, as WebSockets whose binary messages carry the same TLS. The
   upgrade grants nothing; the clients a node accepts and the limits on
