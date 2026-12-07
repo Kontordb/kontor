@@ -311,7 +311,12 @@ impl Module {
     /// what the interface has, or `fetch` without a host to reach.
     pub fn new(bytes: &[u8], may: &Capabilities) -> Result<Self, ExtError> {
         let mut config = Config::default();
-        config.consume_fuel(true).set_max_recursion_depth(1024);
+        // Translated before any call, so that no call's fuel depends on the
+        // calls before it (lazy translation charges the first).
+        config
+            .consume_fuel(true)
+            .set_max_recursion_depth(1024)
+            .compilation_mode(wasmi::CompilationMode::Eager);
         let engine = Engine::new(&config);
         let module =
             wasmi::Module::new(&engine, bytes).map_err(|e| ExtError::Invalid(e.to_string()))?;
@@ -379,6 +384,9 @@ impl Module {
                 .memories(1)
                 .tables(4)
                 .table_elements(1 << 16)
+                // Past the limit a call fails, rather than see -1: limits
+                // may differ between clients, results must not (P-54).
+                .trap_on_grow_failure(true)
                 .build(),
             may: self.may.clone(),
             request: None,

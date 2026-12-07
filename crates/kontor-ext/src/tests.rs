@@ -112,8 +112,49 @@ fn memory_is_limited() {
         memory: 32 << 20,
         ..Limits::default()
     };
-    // Growing past the limit fails, as WebAssembly says: -1.
-    assert_eq!(m.call("grow", &[Value::Int(0)], big), Ok(Value::Int(-1)));
+    // Growing past the limit fails the call, rather than give -1, which a
+    // module could compute with: every client must compute the same, and
+    // their limits may differ.
+    let r = m.call("grow", &[Value::Int(0)], big);
+    assert!(matches!(r, Err(ExtError::Failed(_))), "{r:?}");
+}
+
+/// The least fuel a call of `export` needs on the module `m` gives.
+fn least_fuel<'a>(m: impl Fn() -> &'a Module, export: &str) -> u64 {
+    let (mut lo, mut hi) = (1u64, 1u64 << 20);
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        let limits = Limits {
+            fuel: mid,
+            ..Limits::default()
+        };
+        if m().call(export, &[Value::Int(3)], limits).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid.saturating_add(1);
+        }
+    }
+    lo
+}
+
+/// A call needs the same fuel whether or not it is the module's first:
+/// whether it fails cannot depend on what ran before on this client.
+#[test]
+fn fuel_does_not_depend_on_earlier_calls() {
+    let wat = r#"(module
+        (func (export "f") (param i64) (result i64)
+          local.get 0 i64.const 2 i64.mul i64.const 1 i64.add)
+        (func (export "g") (param i64) (result i64)
+          local.get 0 i64.const 3 i64.mul))"#;
+    // Each try on a module nothing ran on yet.
+    let fresh: alloc::vec::Vec<Module> = (0..40).map(|_| pure(wat)).collect();
+    let mut tries = fresh.iter();
+    let tries = core::cell::RefCell::new(&mut tries);
+    let first = least_fuel(|| tries.borrow_mut().next().unwrap(), "f");
+    let warm = pure(wat);
+    warm.call("g", &[Value::Int(1)], Limits::default()).unwrap();
+    warm.call("f", &[Value::Int(1)], Limits::default()).unwrap();
+    assert_eq!(least_fuel(|| &warm, "f"), first);
 }
 
 #[test]

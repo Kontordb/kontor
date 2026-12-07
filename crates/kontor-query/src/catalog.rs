@@ -370,6 +370,10 @@ pub struct Catalog {
     views: BTreeMap<Table, View>,
     graphs: BTreeMap<Table, Graph>,
     extensions: BTreeMap<Table, Extension>,
+    /// Extensions dropped, but for their signatures: none comes back, so
+    /// that an older version admins once approved cannot be brought back by
+    /// one admin over a newer one.
+    retired: Vec<Extension>,
     functions: BTreeMap<Table, FunctionInfo>,
     next: u32,
 }
@@ -803,6 +807,13 @@ impl Catalog {
                 if self.extensions.contains_key(&e.name) {
                     return Err(QueryError::Exists(e.name.name.clone()));
                 }
+                let same = |r: &Extension| {
+                    (&r.name, &r.module, &r.author, &r.may)
+                        == (&e.name, &e.module, &e.author, &e.may)
+                };
+                if self.retired.iter().any(same) {
+                    return Err(QueryError::Exists(e.name.name.clone()));
+                }
                 self.named(&e.name)?;
                 if e.module.is_empty() || e.module.len() > MODULE {
                     return Err(QueryError::Range);
@@ -823,7 +834,9 @@ impl Catalog {
                 if let Some((_, user)) = users.find(|(e, _)| *e == name) {
                     return Err(QueryError::InUse(user.name.clone()));
                 }
-                self.extensions.remove(name);
+                if let Some(e) = self.extensions.remove(name) {
+                    self.retired.push(e);
+                }
                 self.number()?;
             }
             Statement::CreateFunction(f) => {
@@ -853,6 +866,11 @@ impl Catalog {
             Statement::CreateTrigger(g) => {
                 self.table(&g.table)?.writable()?;
                 plain(&g.name)?;
+                // Its extension is of the table's keyspace: approval names
+                // the keyspace, and a trigger sees its table's rows.
+                if g.extension.keyspace != g.table.keyspace {
+                    return Err(QueryError::Unknown(g.extension.name.clone()));
+                }
                 if !self.extensions.contains_key(&g.extension) {
                     return Err(QueryError::Unknown(g.extension.name.clone()));
                 }

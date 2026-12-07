@@ -126,6 +126,8 @@ pub struct Database<S: CipherSuite, N, B, E> {
     user: Option<AuthorId>,
     /// What it remembers as a delegate of the statements it ran (D-86).
     pub(crate) answering: crate::delegation::Answering,
+    /// How many times the statement's triggers asked the host so far.
+    asks: u32,
 }
 
 /// A schema statement as it is stored: random bytes that hide it from the
@@ -199,6 +201,11 @@ const CASCADE: u32 = 32;
 
 /// Triggers run statements that fire triggers at most this deep.
 const TRIGGERS: u32 = 8;
+
+/// How many times the triggers a statement fires, however deep, may ask
+/// the host to run a statement or reach a host: fuel counts only their own
+/// instructions, and each request can cost the host far more.
+pub const ASKS: u32 = 10_000;
 
 /// Index entries written in one transaction when an index is made.
 const FILL: usize = 256;
@@ -303,6 +310,7 @@ where
             depth: 0,
             user: None,
             answering,
+            asks: 0,
         })
     }
 
@@ -1196,6 +1204,9 @@ where
         if depth >= TRIGGERS {
             return Err(QueryError::Depth.into());
         }
+        if depth == 0 {
+            self.asks = 0;
+        }
         self.depth = depth.saturating_add(1);
         let out = Box::pin(self.fire_all(table, &triggers, &columns, changes)).await;
         self.depth = depth;
@@ -1254,6 +1265,11 @@ where
                             return Err(QueryError::Extension(why.into()).into());
                         }
                         Step::Asks(run, request) => {
+                            self.asks = self.asks.saturating_add(1);
+                            if self.asks > ASKS {
+                                let why = "triggers asked the host too many times";
+                                return Err(QueryError::Extension(why.into()).into());
+                            }
                             let reply = Box::pin(self.ask(table, m.may(), request)).await;
                             step = run.answer(reply).map_err(failed)?;
                         }

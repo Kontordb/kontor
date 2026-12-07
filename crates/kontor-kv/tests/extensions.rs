@@ -276,33 +276,47 @@ fn what_admins_approve_is_what_runs() {
             .unwrap();
         assert!(denied(db.run("SELECT s.double(1)").await));
         assert_eq!(db.run("SELECT s.twice(4)").await.unwrap(), [[Int(8)]]);
-        // What runs is what its author signed: the same extension with
-        // another signature has the hash admins approved, and does not run.
-        let mut forged = other.clone();
-        forged.may.write.clear();
-        let signature = forged.signature.last_mut().unwrap();
-        *signature ^= 1;
-        db.define("DROP FUNCTION s.twice").await.unwrap();
-        db.define("DROP EXTENSION s.other").await.unwrap();
-        db.define_ir(&Statement::CreateExtension(forged.clone()))
-            .await
-            .unwrap();
-        db.define("CREATE FUNCTION s.twice(INT) RETURNS INT LANGUAGE WASM AS s.other 'double'")
-            .await
-            .unwrap();
-        assert!(denied(db.run("SELECT s.twice(4)").await));
+        // Once dropped, the version admins approved does not come back by
+        // one admin's schema change, whatever its signature: an older
+        // version could be brought back over a newer one.
         db.define("DROP FUNCTION s.twice").await.unwrap();
         db.define("DROP EXTENSION s.other").await.unwrap();
         other.may.write.clear();
-        db.define_ir(&Statement::CreateExtension(other.clone()))
+        let r = db
+            .define_ir(&Statement::CreateExtension(other.clone()))
+            .await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Exists("other".into()))));
+        let mut forged = other.clone();
+        *forged.signature.last_mut().unwrap() ^= 1;
+        let r = db.define_ir(&Statement::CreateExtension(forged)).await;
+        assert_eq!(r, Err(DbError::Query(QueryError::Exists("other".into()))));
+        // What runs is what its author signed: the same extension with
+        // another signature has the hash admins approved, and does not run.
+        let module = wat::parse_str(MATHS).unwrap();
+        let name = Table {
+            keyspace: "s".into(),
+            name: "third".into(),
+        };
+        let may = Capabilities::default();
+        let third = sign_extension(&db.dave, name, module, may, &mut db.entropy).unwrap();
+        db.approve(&third).await;
+        let mut forged = third.clone();
+        *forged.signature.last_mut().unwrap() ^= 1;
+        db.define_ir(&Statement::CreateExtension(forged))
             .await
             .unwrap();
-        db.define("CREATE FUNCTION s.twice(INT) RETURNS INT LANGUAGE WASM AS s.other 'double'")
+        db.define("CREATE FUNCTION s.thrice(INT) RETURNS INT LANGUAGE WASM AS s.third 'double'")
+            .await
+            .unwrap();
+        assert!(denied(db.run("SELECT s.thrice(4)").await));
+        let again = db.extension("again", MATHS, Capabilities::default()).await;
+        db.approve(&again).await;
+        db.define("CREATE FUNCTION s.twice(INT) RETURNS INT LANGUAGE WASM AS s.again 'double'")
             .await
             .unwrap();
         assert_eq!(db.run("SELECT s.twice(4)").await.unwrap(), [[Int(8)]]);
         // Fuel runs out.
-        db.define("CREATE FUNCTION s.spin(INT) RETURNS INT LANGUAGE WASM AS s.other")
+        db.define("CREATE FUNCTION s.spin(INT) RETURNS INT LANGUAGE WASM AS s.again")
             .await
             .unwrap();
         db.db.set_limits(kontor_client::extension::ExtensionLimits {
@@ -402,6 +416,76 @@ fn triggers_can_refuse() {
         let why = QueryError::Extension("not on a Sunday".into());
         assert_eq!(r, Err(DbError::Query(why)));
         assert!(db.run("SELECT * FROM s.t").await.unwrap().is_empty());
+    });
+}
+
+/// An extension runs as a trigger only on tables of its own keyspace: what
+/// admins approved under one keyspace's name, one admin cannot attach to
+/// another keyspace's tables, where it would see their rows.
+#[test]
+fn triggers_use_extensions_of_their_own_keyspace() {
+    run(7, |mut db| async move {
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE KEYSPACE secret").await.unwrap();
+        db.define("CREATE TABLE secret.t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.define("CREATE TABLE s.t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        let fixed = statement("SELECT 1");
+        let wat = trigger("run", &fixed, &Value::Null);
+        let e = db.extension("hook", &wat, Capabilities::default()).await;
+        db.approve(&e).await;
+        let r = db
+            .define("CREATE TRIGGER hook AFTER INSERT ON secret.t EXECUTE EXTENSION s.hook 'go'")
+            .await;
+        assert!(r.is_err());
+        db.define("CREATE TRIGGER hook AFTER INSERT ON s.t EXECUTE EXTENSION s.hook 'go'")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.t VALUES (1)").await.unwrap();
+    });
+}
+
+/// A trigger asks the host a bounded number of times: fuel counts only its
+/// own instructions, and each statement it runs costs the host far more.
+#[test]
+fn triggers_ask_the_host_a_bounded_number_of_times() {
+    run(6, |mut db| async move {
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        let request = statement("SELECT 1");
+        let result = Value::Null.node().encode();
+        let wat = format!(
+            r#"(module
+              (import "kontor" "run" (func $ask (param i32 i32) (result i32)))
+              {ALLOC}
+              (data (i32.const 0) "{}")
+              (data (i32.const 4000) "{}")
+              (func (export "go") (param i32 i32) (result i64)
+                (local $n i32)
+                (loop $again
+                  i32.const 0 i32.const {} call $ask drop
+                  local.get $n i32.const 1 i32.add local.tee $n
+                  i32.const 100000 i32.lt_u br_if $again)
+                i64.const 4000 i64.const 32 i64.shl
+                i64.const {} i64.or))"#,
+            quoted(&request),
+            quoted(&result),
+            request.len(),
+            result.len()
+        );
+        let e = db.extension("chatty", &wat, Capabilities::default()).await;
+        db.approve(&e).await;
+        db.define("CREATE TRIGGER chatty AFTER INSERT ON s.t EXECUTE EXTENSION s.chatty 'go'")
+            .await
+            .unwrap();
+        let r = db.run("INSERT INTO s.t VALUES (1)").await;
+        let why = QueryError::Extension("triggers asked the host too many times".into());
+        assert_eq!(r, Err(DbError::Query(why)));
     });
 }
 

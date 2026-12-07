@@ -1213,11 +1213,17 @@ outside the transaction, since a transaction is in one partition. It may
 reach the hosts granted with `NET`, over `https` only, through what the
 application gives the client (`Database::set_fetch`), which must follow no
 redirects. Triggers that fire triggers go at most 8
-deep.
+deep, and the triggers one statement fires ask the host at most 10,000
+times. A trigger's extension must be of its table's keyspace. An extension
+once dropped cannot be created again as it was, so that an older version
+admins approved is not brought back over a newer one; give it a new name or
+change it, and have it approved again.
 
 Each call runs in a fresh instance of the module, with no clock and no
 randomness, and with limits on fuel (100 million instructions by default)
-and memory (16 MiB). The interface a module implements is in the
+and memory (16 MiB). A call that runs out of either fails, on every
+client alike: growing memory past the limit fails the call rather than
+giving the module -1 to compute with. The interface a module implements is in the
 documentation of the `kontor-ext` crate: numbers go in and out as `i64`
 and `f64`, anything else in the IR's binary form.
 
