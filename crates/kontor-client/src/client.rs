@@ -561,9 +561,21 @@ where
         Ok(id)
     }
 
-    /// Revokes a principal (D-155). Callers rotate the epochs of the
-    /// partitions it could write.
+    /// Revokes a principal (D-155), which ends its delegations. Each
+    /// partition delegated to it starts a new epoch first, so that the
+    /// window keys it holds open nothing ordered from here on. Callers
+    /// rotate the epochs of the partitions a member could read
+    /// ([`Client::remove_member`]).
     pub async fn revoke(&mut self, admin: &Signer<S>, id: AuthorId) -> Result<(), KvError> {
+        let delegated: Vec<PartitionId> = self
+            .control()
+            .delegations()
+            .filter(|d| d.delegate == id)
+            .map(|d| d.partition)
+            .collect();
+        for p in delegated {
+            self.rotate_epoch(admin, p).await?;
+        }
         self.sign_control(admin, Body::Revoke(id)).await
     }
 

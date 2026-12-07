@@ -90,10 +90,36 @@ where
     /// The keys are those of the windows' entries ordered so far, and of
     /// the rest of the windows in the current epoch. Entries ordered after
     /// the epoch rotates need a new delegation, as epochs rotate daily.
+    ///
+    /// A delegation that replaces one and no longer covers some of its
+    /// windows from now on starts a new epoch first, so that the keys of
+    /// those windows open nothing ordered from here on.
     pub async fn delegate(
         &mut self,
         admin: &Signer<S>,
         grant: Grant<'_>,
+    ) -> Result<Vec<u8>, KvError> {
+        Box::pin(self.grant(admin, grant, true)).await
+    }
+
+    /// Like [`Client::delegate`], without the new epoch a narrowed
+    /// delegation starts: for exercising the node's own check of a
+    /// delegate's windows, as the delegate keeps keys it may no longer
+    /// use.
+    #[doc(hidden)]
+    pub async fn delegate_keeping_epoch(
+        &mut self,
+        admin: &Signer<S>,
+        grant: Grant<'_>,
+    ) -> Result<Vec<u8>, KvError> {
+        Box::pin(self.grant(admin, grant, false)).await
+    }
+
+    async fn grant(
+        &mut self,
+        admin: &Signer<S>,
+        grant: Grant<'_>,
+        rotate: bool,
     ) -> Result<Vec<u8>, KvError> {
         self.live()?;
         let p = grant.partition;
@@ -115,6 +141,20 @@ where
                 ))
             }
         };
+        // A delegation it replaces may have given keys for windows from now
+        // on that this one does not cover: a new epoch first, so that they
+        // open nothing ordered from here on.
+        let from = self.window_now(p);
+        let narrowed = self
+            .control()
+            .delegation(&grant.delegate, &p)
+            .is_some_and(|old| {
+                let lo = old.first.max(from);
+                lo <= old.last && (lo < first || old.last > last)
+            });
+        if rotate && narrowed {
+            self.rotate_epoch(admin, p).await?;
+        }
         let domain = self.control().domain().ok_or(KvError::Missing)?;
         let part = self.part(&p)?;
         let n = part.rekeys;
@@ -194,10 +234,11 @@ where
         p: PartitionId,
     ) -> Result<(), KvError> {
         self.live()?;
-        self.sign_control(admin, Body::EndDelegation(delegate, p))
-            .await?;
+        // The new epoch first: nothing ordered between the two is sealed
+        // under keys the delegate holds.
         self.rotate_epoch(admin, p).await?;
-        Ok(())
+        self.sign_control(admin, Body::EndDelegation(delegate, p))
+            .await
     }
 
     /// Takes the keys of a delegation to `me`. The control log must record

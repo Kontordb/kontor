@@ -27,6 +27,9 @@ so these are bounded checks, not proofs. Two things keep them honest:
 | | `MCOfflineSubmission_validate.cfg` | A node that does not check read sets | Fails `Serializable` |
 | | `MCOfflineSubmission_checklog.cfg` | A client that reports a duplicate as aborted without looking in the log | Fails `RefusedTrue` |
 | | `MCOfflineSubmission_discard.cfg` | A client that drops a discarded write that it had sent | Fails `RefusedTrue` |
+| `Delegation.tla` | `MCDelegation.cfg` | Delegation of a partition's windows, epochs rotating, writes by members and the delegate, and the delegation ending, narrowing or its delegate revoked. The delegate writes only in its windows while it lasts (`Scope`), reads only what was written in them (`ReadScope`), and nothing written after it ended (`NoReadAfterEnd`). | Pass: 371 K distinct states |
+| | `MCDelegation_clock.cfg` | Windows by the writer's clock instead of the node's log time | Fails `ReadScope` |
+| | `MCDelegation_rotate.cfg` | Ending a delegation without a new epoch | Fails `NoReadAfterEnd` |
 
 `OfflineSubmission` found two faults in the client when it was written
 (2026-12-06), each confirmed by a test before it was fixed (in
@@ -39,6 +42,12 @@ a request held up in the network could also be ordered after the discard
 (`a_discarded_write_that_arrives_late_is_not_ordered`). The client now
 follows the log before it decides, and discards a write it sent by
 ordering a replacement under the same transaction number.
+
+`Delegation` found that only ending a delegation started a new epoch:
+revoking the delegate, or narrowing its delegation, left it keys that
+opened rows written after, until the next daily rotation
+(`a_revoked_delegate_reads_nothing_written_after`). Both now rotate
+first.
 
 ## Trace validation
 

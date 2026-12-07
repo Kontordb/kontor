@@ -1259,14 +1259,26 @@ fn a_delegate_reads_only_its_windows() {
             .unwrap();
         try_put(&mut g, p, &erin, b"e", b"y").await.unwrap();
         // Narrowed to earlier hours, the node refuses this one, though the
-        // delegate still has its key.
-        c.delegate(&w.alice, grant(hour + 1..=hour + 3, true))
+        // delegate still has its key (a client that keeps the epoch).
+        c.delegate_keeping_epoch(&w.alice, grant(hour + 1..=hour + 3, true))
             .await
             .unwrap();
         g.catch_up().await.unwrap();
         assert_eq!(
             try_put(&mut g, p, &erin, b"e", b"z").await.unwrap_err(),
             KvError::Unauthorized
+        );
+        // Narrowed as the client does it, the key opens nothing new.
+        c.delegate(&w.alice, grant(hour + 4..=hour + 5, true))
+            .await
+            .unwrap();
+        c.delegate(&w.alice, grant(hour + 1..=hour + 3, true))
+            .await
+            .unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(
+            try_put(&mut g, p, &erin, b"e", b"z").await.unwrap_err(),
+            KvError::KeyCustody
         );
 
         // Ended early, it is gone from the log, and reads nothing written
@@ -2451,5 +2463,100 @@ fn a_discarded_write_that_arrives_late_is_not_ordered() {
         w.wire.node.set(Some(node));
         let mut other = w.open().await.unwrap();
         assert_eq!(other.get(p, b"a", None).await.unwrap(), None);
+    });
+}
+
+/// Delegation.tla's RotateOnEnd: a revoked delegate, like one whose
+/// delegation was ended, reads nothing written after.
+#[test]
+fn a_revoked_delegate_reads_nothing_written_after() {
+    use kontor_client::delegation::Grant;
+    run(16, |mut w| async move {
+        let mut e = w.entropy.pop().unwrap();
+        let (secret, public) = kem::generate(&mut e).unwrap();
+        let erin = Signer::new(sig::generate::<S, _>(&mut e).unwrap());
+        let mut c = w.create().await;
+        c.add_principal(&w.alice, erin.verifying_key(), Role::Delegate)
+            .await
+            .unwrap();
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let hour = LogTime::from_u64(1_800_000_000_000).window();
+        put(&mut c, p, &w.dave, b"a", b"0").await;
+        let keys = c
+            .delegate(
+                &w.alice,
+                Grant {
+                    delegate: erin.id(),
+                    partition: p,
+                    windows: hour..=hour + 3,
+                    write: false,
+                    to: &public,
+                    enclave: None,
+                },
+            )
+            .await
+            .unwrap();
+        let home = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(6));
+        let remote = Remote::connect(w.wire.share()).await.unwrap();
+        let mut o = Opening::<S, _, _, _>::guest(remote, vec![home.store()], e, Custody::new())
+            .await
+            .unwrap();
+        o.catch_up().await.unwrap();
+        let mut g = o.finish().await.unwrap();
+        assert_eq!(g.receive_delegation(&keys, erin.id(), &secret).await, Ok(p));
+        let is = |v: &[u8]| Ok(Some(Value::Bytes(v.to_vec())));
+        assert_eq!(g.get(p, b"a", None).await, is(b"0"));
+
+        // Narrowed to the hour before, it reads nothing written in this
+        // one, though it was given its key.
+        w.sleep(1).await;
+        c.delegate(
+            &w.alice,
+            Grant {
+                delegate: erin.id(),
+                partition: p,
+                windows: hour..=hour,
+                write: false,
+                to: &public,
+                enclave: None,
+            },
+        )
+        .await
+        .unwrap();
+        put(&mut c, p, &w.dave, b"n", b"1").await;
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"n", None).await, Ok(None));
+        assert_eq!(g.get(p, b"a", None).await, is(b"0"));
+
+        // Widened again, with keys for this hour: it reads what is written
+        // now, until it is revoked.
+        let keys = c
+            .delegate(
+                &w.alice,
+                Grant {
+                    delegate: erin.id(),
+                    partition: p,
+                    windows: hour..=hour + 3,
+                    write: false,
+                    to: &public,
+                    enclave: None,
+                },
+            )
+            .await
+            .unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(g.receive_delegation(&keys, erin.id(), &secret).await, Ok(p));
+        put(&mut c, p, &w.dave, b"m", b"1").await;
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"m", None).await, is(b"1"));
+
+        c.revoke(&w.alice, erin.id()).await.unwrap();
+        assert!(c.control().delegation(&erin.id(), &p).is_none());
+        put(&mut c, p, &w.dave, b"b", b"1").await;
+        g.catch_up().await.unwrap();
+        assert_eq!(g.get(p, b"b", None).await, Ok(None));
     });
 }

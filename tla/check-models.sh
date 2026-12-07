@@ -29,6 +29,9 @@ models=(
   "OfflineSubmission|MCOfflineSubmission_validate|Serializable"
   "OfflineSubmission|MCOfflineSubmission_checklog|RefusedTrue"
   "OfflineSubmission|MCOfflineSubmission_discard|RefusedTrue"
+  "Delegation|MCDelegation|pass"
+  "Delegation|MCDelegation_clock|ReadScope"
+  "Delegation|MCDelegation_rotate|NoReadAfterEnd"
 )
 
 for entry in "${models[@]}"; do
