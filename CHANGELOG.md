@@ -103,6 +103,10 @@ Decision IDs (`D-n`) refer to the specification,
   `fetch`; `persist()` asks for persistent storage and says whether it was
   granted. JavaScript gets `Device.load`, `command`, `open`, `Domain.run`
   and `close`. The device's commands now run on any `kontor::Host`.
+- Releases (W15): an SBOM (CycloneDX) for the programs and the library,
+  a minisign signature of `SHA256SUMS` by the project's key, builds with
+  their paths mapped so that they are reproducible, and a job that builds
+  the Linux programs twice and refuses to publish unless they match.
 - Golden files (W15): a whole domain as `1.0.0-rc.1` writes it (the
   node's pages, the witness's heads, a device's directory), a client's
   session on the wire, and statements in the IR's binary form. Every later

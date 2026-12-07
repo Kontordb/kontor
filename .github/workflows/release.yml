@@ -1,8 +1,18 @@
 # A release: pushing a tag `v<version>` builds the programs and the library
 # for other languages on each platform and publishes them, with their
-# checksums, as a GitHub release whose notes are the tag's section of
-# CHANGELOG.md. The toolchain comes from rust-toolchain.toml, and
-# Cargo.lock decides every dependency.
+# checksums, a CycloneDX SBOM and a minisign signature of the checksums, as
+# a GitHub release whose notes are the tag's section of CHANGELOG.md
+# (spec doc 06 §6, doc 17 W15). The toolchain comes from
+# rust-toolchain.toml, and Cargo.lock decides every dependency.
+#
+# Builds are reproducible: paths are mapped to fixed ones, so the same
+# commit builds the same bytes wherever it is checked out. The
+# `reproducible` job builds the Linux programs twice, in two directories,
+# and the release waits for the two to match.
+#
+# The signing key is the project's (minisign), kept by its owners; its
+# secret half is the repository secret MINISIGN_SECRET_KEY, and its public
+# half is release/minisign.pub. A release is not published unsigned.
 name: Release
 
 on:
@@ -38,6 +48,13 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           test "v$version" = "$GITHUB_REF_NAME"
+      - name: Map paths, for reproducible builds
+        run: |
+          home="${CARGO_HOME:-$HOME/.cargo}"
+          map="--remap-path-prefix=$GITHUB_WORKSPACE=/kontor --remap-path-prefix=$home=/cargo"
+          echo "RUSTFLAGS=-D warnings $map" >> "$GITHUB_ENV"
+          echo "CFLAGS=-ffile-prefix-map=$GITHUB_WORKSPACE=/kontor -ffile-prefix-map=$home=/cargo" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --locked -p kontor-server --bins -p kontor-ffi
       - name: Package
@@ -67,16 +84,67 @@ jobs:
             kontor-v*.tar.gz
             kontor-v*.zip
 
+  reproducible:
+    name: the Linux programs build the same twice
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: one
+      - uses: actions/checkout@v7
+        with:
+          path: elsewhere/two
+      - name: Build each, with paths mapped as the release maps them
+        run: |
+          home="${CARGO_HOME:-$HOME/.cargo}"
+          for dir in one elsewhere/two; do
+            (
+              cd "$dir"
+              rustup show active-toolchain || rustup toolchain install
+              export RUSTFLAGS="-D warnings --remap-path-prefix=$PWD=/kontor --remap-path-prefix=$home=/cargo"
+              export CFLAGS="-ffile-prefix-map=$PWD=/kontor -ffile-prefix-map=$home=/cargo"
+              export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+              cargo build --release --locked -p kontor-server --bins -p kontor-ffi
+            )
+          done
+      - name: Compare
+        run: |
+          for f in kontor kontor-server libkontor_ffi.so libkontor_ffi.a; do
+            sha256sum "one/target/release/$f" "elsewhere/two/target/release/$f"
+            cmp "one/target/release/$f" "elsewhere/two/target/release/$f"
+          done
+
   publish:
-    needs: build
+    needs: [build, reproducible]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
         with:
           merge-multiple: true
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: SBOM
+        run: |
+          cargo install --locked cargo-cyclonedx
+          cargo cyclonedx --format json
+          for p in kontor-server kontor-ffi; do
+            bom=$(ls crates/$p/*.cdx.json | head -1)
+            cp "$bom" "kontor-${GITHUB_REF_NAME}-$p.cdx.json"
+          done
       - name: Checksums
-        run: sha256sum kontor-v*.tar.gz kontor-v*.zip > SHA256SUMS
+        run: sha256sum kontor-v*.tar.gz kontor-v*.zip kontor-v*.cdx.json > SHA256SUMS
+      - name: Sign
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          test -n "$MINISIGN_SECRET_KEY" || { echo "no signing key: not publishing"; exit 1; }
+          sudo apt-get install -y minisign
+          key="$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          minisign -S -s "$key" -m SHA256SUMS -t "Kontor $GITHUB_REF_NAME"
+          rm -f "$key"
+          minisign -V -p release/minisign.pub -m SHA256SUMS
       - name: Notes
         run: |
           awk -v v="${GITHUB_REF_NAME#v}" '
@@ -90,4 +158,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --title "Kontor $GITHUB_REF_NAME" \
             --notes-file notes.md --prerelease \
-            kontor-v*.tar.gz kontor-v*.zip SHA256SUMS
+            kontor-v*.tar.gz kontor-v*.zip kontor-v*.cdx.json SHA256SUMS SHA256SUMS.minisig

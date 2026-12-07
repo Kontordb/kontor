@@ -264,11 +264,15 @@ regulated organizations, uses only NIST-approved algorithms but is
   portable code, and MLS groups no longer depend on members' clocks. These
   are agent reviews, not audits; see `supply-chain/agent-reviews.md` in the
   code repository.
-- **Releases.** v0.1.0 ships Linux x86_64 binaries built by GitHub Actions,
-  with a `SHA256SUMS` file. Reproducible builds, an SBOM and signed releases
-  are goals
+- **Releases.** From 1.0.0-rc.1, each release has programs and the library
+  for Linux (x86_64 and ARM64), macOS (ARM64) and Windows (x86_64), built
+  by GitHub Actions; a CycloneDX SBOM of each; a `SHA256SUMS` file of them
+  all; and its minisign signature, `SHA256SUMS.minisig`, by the project's
+  key (`release/minisign.pub` in the code repository). Builds map their
+  paths to fixed ones, and the release waits until the Linux programs,
+  built twice in two directories, are the same bytes
   ([doc 06](https://github.com/Kontordb/spec/blob/master/docs/06-engineering-and-correctness.md)
-  §6), not yet done.
+  §6). v0.1.0 had checksums only.
 
 ## Recovery and its risks
 

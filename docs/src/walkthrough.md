@@ -14,11 +14,14 @@ every part.
 
 ## 1. Get the programs
 
-Download the release for Linux x86_64 and check it:
+Download the release for Linux x86_64 and check it. From 1.0.0-rc.1, the
+checksums are signed with the project's key, `release/minisign.pub` in the
+code repository; check that first:
 
 ```text
 gh release download v0.1.0 -R Kontordb/kontor
-sha256sum -c SHA256SUMS
+minisign -V -p minisign.pub -m SHA256SUMS     # from 1.0.0-rc.1
+sha256sum -c --ignore-missing SHA256SUMS
 tar xzf kontor-v0.1.0-x86_64-linux.tar.gz
 export PATH=$PWD/kontor-v0.1.0-x86_64-linux:$PATH
 ```
