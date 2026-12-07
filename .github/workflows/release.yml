@@ -11,8 +11,14 @@
 # and the release waits for the two to match.
 #
 # The signing key is the project's (minisign), kept by its owners; its
-# secret half is the repository secret MINISIGN_SECRET_KEY, and its public
-# half is release/minisign.pub. A release is not published unsigned.
+# secret half is MINISIGN_SECRET_KEY, a secret of the `release` environment
+# (which should require a reviewer), and its public half is
+# release/minisign.pub. A release is not published unsigned.
+#
+# Only the `publish` job may write to the repository or see the key, and it
+# runs no code from crates: the SBOM is made in a job of its own, with a
+# pinned cargo-cyclonedx. Actions are pinned by commit. A tag is released
+# only if its commit is on master.
 name: Release
 
 on:
@@ -20,14 +26,24 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
 jobs:
+  on-master:
+    name: the tagged commit is on master
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: git merge-base --is-ancestor "$GITHUB_SHA" origin/master
+
   build:
+    needs: on-master
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -41,7 +57,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: The tag names the version in Cargo.toml
@@ -77,7 +93,7 @@ jobs:
               cp target/release/libkontor_ffi.a target/release/libkontor_ffi.so "$name/lib/"
               tar -czf "$name.tar.gz" "$name" ;;
           esac
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}
           path: |
@@ -85,13 +101,14 @@ jobs:
             kontor-v*.zip
 
   reproducible:
-    name: the Linux programs build the same twice
+    name: the Linux programs build the same twice, and as released
+    needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: one
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: elsewhere/two
       - name: Build each, with paths mapped as the release maps them
@@ -107,31 +124,53 @@ jobs:
               cargo build --release --locked -p kontor-server --bins -p kontor-ffi
             )
           done
-      - name: Compare
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: x86_64-linux
+          path: released
+      - name: Compare, with each other and with what the build job packaged
         run: |
-          for f in kontor kontor-server libkontor_ffi.so libkontor_ffi.a; do
-            sha256sum "one/target/release/$f" "elsewhere/two/target/release/$f"
-            cmp "one/target/release/$f" "elsewhere/two/target/release/$f"
+          tar -xzf released/kontor-v*-x86_64-linux.tar.gz -C released
+          shipped=$(ls -d released/kontor-v*-x86_64-linux)
+          for f in kontor kontor-server lib/libkontor_ffi.so lib/libkontor_ffi.a; do
+            b=$(basename "$f")
+            sha256sum "one/target/release/$b" "elsewhere/two/target/release/$b" "$shipped/$f"
+            cmp "one/target/release/$b" "elsewhere/two/target/release/$b"
+            cmp "one/target/release/$b" "$shipped/$f"
           done
 
-  publish:
-    needs: [build, reproducible]
+  sbom:
+    name: SBOM
+    needs: on-master
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v7
-        with:
-          merge-multiple: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: SBOM
         run: |
-          cargo install --locked cargo-cyclonedx
+          cargo install --locked --version 0.5.10 cargo-cyclonedx
           cargo cyclonedx --format json
           for p in kontor-server kontor-ffi; do
             bom=$(ls crates/$p/*.cdx.json | head -1)
             cp "$bom" "kontor-${GITHUB_REF_NAME}-$p.cdx.json"
           done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom
+          path: kontor-v*.cdx.json
+
+  publish:
+    needs: [build, reproducible, sbom]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          merge-multiple: true
       - name: Checksums
         run: sha256sum kontor-v*.tar.gz kontor-v*.zip kontor-v*.cdx.json > SHA256SUMS
       - name: Sign

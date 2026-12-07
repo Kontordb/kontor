@@ -20,7 +20,7 @@ repository; check that first:
 
 ```text
 gh release download v1.0.0-rc.1 -R Kontordb/kontor
-minisign -V -p minisign.pub -m SHA256SUMS
+minisign -V -p minisign.pub -m SHA256SUMS     # says: Kontor v1.0.0-rc.1
 sha256sum -c --ignore-missing SHA256SUMS
 tar xzf kontor-v1.0.0-rc.1-x86_64-linux.tar.gz
 export PATH=$PWD/kontor-v1.0.0-rc.1-x86_64-linux:$PATH
