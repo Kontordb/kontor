@@ -94,7 +94,8 @@ await db.close();
 ```
 
 - **Keys.** `prf` is the 32-byte output of a passkey's WebAuthn PRF
-  extension. With it, the device's keys are sealed under it and kept;
+  extension: `bindings/web/passkey.js` makes the passkey (`enroll`) and
+  gets its output (`unlock`). With it, the device's keys are sealed under it and kept;
   without it (`undefined`), they live for the session only, and the
   device must be set up again next time.
 - **Pages.** In a dedicated worker, pages are kept in the Origin Private

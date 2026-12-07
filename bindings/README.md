@@ -2,8 +2,11 @@
 
 Kontor for Python, Go, Kotlin and Swift (spec doc 17 W13, D-20, D-61). Each
 is a thin wrapper over `crates/kontor-ffi`: Go over its C ABI, the others
-over its UniFFI interface. TypeScript and JavaScript come with the engine
-for browsers, Node and Deno (W14).
+over its UniFFI interface. JavaScript and TypeScript in a browser use the
+engine itself, built for WebAssembly (`crates/kontor-web`, W14):
+`wasm-bindgen` writes its JavaScript and TypeScript declarations, and
+`web/passkey.js` makes and unlocks the passkey that a device's keys are
+sealed under (D-91).
 
 | Language | Directory | Over | Test |
 |----------|-----------|------|------|
@@ -11,8 +14,11 @@ for browsers, Node and Deno (W14).
 | Go | `go` | the C ABI, through cgo | `go/kontor_test.go` |
 | Kotlin (JVM) | `kotlin/src/kontor` | UniFFI, through JNA | `kotlin/test/Walkthrough.kt` |
 | Swift | `swift` (a Swift package) | UniFFI | `swift/Tests` |
+| JavaScript, TypeScript | `crates/kontor-web`, `web` | WebAssembly | `crates/kontor-web/src/tests.rs`, in Chrome |
 
-Each test runs the same walkthrough (`WALKTHROUGH.md`) against a real node.
+Each test of the four over `kontor-ffi` runs the same walkthrough
+(`WALKTHROUGH.md`) against a real node; the browser's tests cover storage,
+keys and the link to a node.
 
 ## Building
 

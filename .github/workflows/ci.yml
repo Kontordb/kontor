@@ -113,6 +113,8 @@ jobs:
         run: cargo clippy --locked -p kontor -p kontor-tls -p kontor-web --target wasm32-unknown-unknown -- -D warnings
       - name: Build the module
         run: cargo build --locked --release -p kontor-web --target wasm32-unknown-unknown
+      - name: Check the passkey helper's syntax
+        run: node --check bindings/web/passkey.js
       - name: Install the test runner
         run: cargo install --locked wasm-bindgen-cli --version 0.2.130
       - name: Start a node that takes WebSockets
