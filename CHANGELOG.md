@@ -227,6 +227,21 @@ Decision IDs (`D-n`) refer to the specification,
 
 ### Fixed
 
+- A queued offline write whose answer was lost, sent again, was reported
+  aborted: the client looked for it in a log it had not followed. It now
+  follows the log first (found by `tla/OfflineSubmission.tla`).
+- Discarding a queued write that had been sent reported it discarded even
+  when the node had ordered it, or could still order it from a request
+  held up in the network. The client now records that a write was sent
+  before sending it, and discards such a write by ordering a replacement
+  under the same transaction number; if the node had ordered the write,
+  the client reports it committed. `Client::queue` refuses a transaction
+  that writes nothing.
+- Revoking a delegate, or narrowing its delegation, left it keys that
+  opened rows written afterwards, until the next daily rotation. Both now
+  start a new epoch of each partition concerned, before the change is
+  signed, as ending a delegation already did (found by
+  `tla/Delegation.tla`).
 - `cargo xtask unsafe-check` reads attributes over as many lines as they
   take. An `#![expect(unsafe_code, ...)]` split across lines went unseen.
 - `kontor forget` takes a data subject named by a UUID. It tried only text
