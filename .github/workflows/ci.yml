@@ -96,14 +96,27 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # Diagnosis: on Windows the extension runner's tests ended in an access
-      # violation; one at a time, the log shows which.
-      - name: Extension runner, one test at a time
+      # Diagnosis: on Windows the extension runner's tests end in an access
+      # violation before any says its name. Each runs alone here, in a debug
+      # build, with a 64 MiB stack, and in a release build, and the log says
+      # how each ended.
+      - name: Extension runner, each test alone
         if: runner.os == 'Windows'
         continue-on-error: true
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo test --locked -p kontor-ext --lib -- --test-threads=1 --nocapture
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked -q -p kontor-ext --lib --no-run
+          cargo test --locked -q --release -p kontor-ext --lib --no-run
+          tests=$(cargo test --locked -q -p kontor-ext --lib -- --list | sed -n 's/: test$//p')
+          for t in $tests; do
+            cargo test --locked -q -p kontor-ext --lib -- --exact "$t" > /dev/null 2>&1
+            echo "debug     $t: exit $?"
+            RUST_MIN_STACK=67108864 cargo test --locked -q -p kontor-ext --lib -- --exact "$t" > /dev/null 2>&1
+            echo "big stack $t: exit $?"
+            cargo test --locked -q --release -p kontor-ext --lib -- --exact "$t" > /dev/null 2>&1
+            echo "release   $t: exit $?"
+          done
       - run: cargo test --workspace --locked
 
   browser:
