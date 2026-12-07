@@ -10,7 +10,6 @@ use std::io::{BufRead, Read as _, Write as _};
 use crate::import::{self, Csv};
 use crate::{hex, key_bytes};
 use kontor_caps::{Dialer, Entropy as _, IoError, PeerIdentity};
-use kontor_client::SignedIr;
 use kontor_client::database::{Answer, Database};
 use kontor_client::delegation::{Grant, ask, read_answer};
 use kontor_client::extension::sign_extension;
@@ -18,6 +17,7 @@ use kontor_client::group::sign_application;
 use kontor_client::keytree::Custody;
 use kontor_client::offline::{Outcome, Resolution, WINDOW};
 use kontor_client::{Client, Opening, Signer};
+use kontor_client::{For, SignedIr};
 use kontor_crypto::sig::VerifyingKey;
 use kontor_crypto::{HolderKey, V1Aes, kem};
 use kontor_ir::version::Versioned;
@@ -28,7 +28,7 @@ use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Role, id_of};
 use kontor_log::recovery::{Holder, Kind, Plan};
 use kontor_mls::MlsMember;
-use kontor_types::{DomainId, PageSize};
+use kontor_types::{AuthorId, DomainId, PageSize};
 use kontor_wire::{Dialed, Kept, Remote, RemoteWitness, Transport};
 use kontor_witness::anchor::Signers;
 use kontor_witness::note::{NoteKey, Verifier};
@@ -544,7 +544,8 @@ impl<H: Host> Device<H> {
         let mut db = Database::new(c)?;
         let mut server = self.host.listen(at, &self.transport)?;
         self.say(&format!(
-            "{} {}",
+            "{}/{} {}",
+            hex(&self.me.id().to_bytes()),
             hex(&identity(&self.transport).to_bytes()),
             server.address()
         ))?;
@@ -569,12 +570,22 @@ impl<H: Host> Device<H> {
 
     /// Has a delegate run a statement, signed by this device.
     async fn ask_delegate(&self, at: &str, s: &str) -> Result<(), Failure> {
-        let peer = Peer::read(at).ok_or("--delegate: use <identity>@<address>")?;
+        let usage = "--delegate: use <delegate>/<identity>@<address>, as serve printed it";
+        let (delegate, at) = at.split_once('/').ok_or(usage)?;
+        let delegate = crate::import::unhex(delegate).and_then(|b| b.try_into().ok());
+        let delegate = AuthorId::from_bytes(delegate.ok_or(usage)?);
+        let peer = Peer::read(at).ok_or(usage)?;
         let s = kontor_sql::parse(s.trim().trim_end_matches(';'))?;
+        let domain = Box::pin(self.open()).await?.control().domain();
+        let to = For {
+            domain: domain.ok_or("this device is in no domain yet")?,
+            delegate,
+            at: self.now()?,
+        };
         let mut e = self.host.entropy()?;
-        let signed = SignedIr::sign(&Versioned::new(s), &self.me, &mut e)?;
+        let signed = SignedIr::sign(&Versioned::new(s), &[], to, &self.me, &mut e)?;
         let mut link = self.dial(&peer)?;
-        let answer = link.call(&ask(&signed, &[])).await?;
+        let answer = link.call(&ask(&signed)).await?;
         self.print(&read_answer(&answer)?)
     }
 

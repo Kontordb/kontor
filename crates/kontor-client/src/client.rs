@@ -475,6 +475,13 @@ where
         self.local.clock = Some(clock);
     }
 
+    /// The device's own clock, in milliseconds since the Unix epoch, if it
+    /// has one that reads.
+    pub(crate) fn wall_now(&self) -> Option<u64> {
+        let clock = self.local.clock.as_ref()?;
+        clock.now().ok().map(|t| t.to_millis())
+    }
+
     /// The node's time, but no later than the device's clock allows.
     pub(crate) async fn time(&mut self) -> Result<LogTime, KvError> {
         let t = self.node.time().await?;

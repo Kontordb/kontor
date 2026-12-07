@@ -982,27 +982,46 @@ async fn queued_writes(mut w: World) {
 #[test]
 fn statements_are_signed() {
     use kontor_ir::version::Versioned;
-    use kontor_kv::{Refused, SignedIr};
+    use kontor_kv::{For, Refused, SignedIr};
     run(43, |mut w| async move {
-        let ir = Versioned::parse("(kontor-ir 1 (select (scan s.t t) (filter (> n 1))))").unwrap();
+        let ir = Versioned::parse("(kontor-ir 1 (select (scan s.t t) (filter (> n $1))))").unwrap();
+        let params = [kontor_ir::Value::Int(1)];
+        let to = For {
+            domain: kontor_types::DomainId::from_bytes([1; 16]),
+            delegate: w.bob.id(),
+            at: 1_800_000_000_000,
+        };
         let mut e = w.take_entropy();
-        let signed = SignedIr::<S>::sign(&ir, &w.alice, &mut e).unwrap();
+        let signed = SignedIr::<S>::sign(&ir, &params, to, &w.alice, &mut e).unwrap();
         let bytes = signed.encode();
         let back = SignedIr::<S>::decode(&bytes).unwrap();
-        assert_eq!(back.verify(&w.alice.verifying_key()), Ok(ir.clone()));
-        assert_eq!(back.author(), w.alice.id());
+        let verified = back.verify(&w.alice.verifying_key());
+        assert_eq!(verified, Ok((ir.clone(), params.to_vec())));
+        assert_eq!(
+            (back.author(), back.to(), back.nonce()),
+            (w.alice.id(), to, signed.nonce())
+        );
         assert_eq!(back.hash(), signed.hash());
+        // Signed again, it is another request.
+        let again = SignedIr::<S>::sign(&ir, &params, to, &w.alice, &mut e).unwrap();
+        assert_ne!(
+            (again.nonce(), again.hash()),
+            (signed.nonce(), signed.hash())
+        );
         // Another member's key.
         assert_eq!(back.verify(&w.bob.verifying_key()), Err(Refused::Signature));
-        // Any byte changed: the statement, the author or the signature.
-        for i in [6, 40, bytes.len() - 20] {
+        // Any byte changed: the statement, the author, the values, whom it
+        // is for, when, the nonce, or the signature.
+        for i in (0..bytes.len() - 3000).chain([bytes.len() - 20]) {
             let mut changed = bytes.clone();
             changed[i] ^= 1;
             let r = SignedIr::<S>::decode(&changed).map(|s| s.verify(&w.alice.verifying_key()));
             assert!(!matches!(r, Ok(Ok(_))), "byte {i}");
         }
         // Signed by bob, claimed as alice's.
-        let by_bob = SignedIr::<S>::sign(&ir, &w.bob, &mut e).unwrap().encode();
+        let by_bob = SignedIr::<S>::sign(&ir, &params, to, &w.bob, &mut e)
+            .unwrap()
+            .encode();
         let mut claimed = by_bob.clone();
         let at = 4 + ir.encode().len();
         claimed[at..at + 16].copy_from_slice(&w.alice.id().to_bytes());
@@ -1020,7 +1039,7 @@ fn statements_are_signed() {
             version: 2,
             statement: ir.statement.clone(),
         };
-        let signed = SignedIr::<S>::sign(&later, &w.alice, &mut e).unwrap();
+        let signed = SignedIr::<S>::sign(&later, &params, to, &w.alice, &mut e).unwrap();
         let r = signed.verify(&w.alice.verifying_key());
         assert_eq!(r, Err(Refused::Ir(kontor_ir::IrError::Newer)));
     });

@@ -30,4 +30,4 @@ mod signed;
 mod tree;
 
 pub use client::{Ack, Client, Op, Opening, Prepared, Signer, Txn, Value};
-pub use signed::{Refused, SignedIr};
+pub use signed::{For, Refused, SignedIr};

@@ -1350,9 +1350,10 @@ async fn try_put(
 /// its windows, and says what it ran (D-86).
 #[test]
 fn a_delegate_answers_signed_statements() {
-    use kontor_client::SignedIr;
+    use kontor_caps::WallClock;
     use kontor_client::database::{Database, DbError};
-    use kontor_client::delegation::{Grant, ask, read_answer};
+    use kontor_client::delegation::{ASK_AHEAD, ASK_LIFE, Grant, ask, read_answer};
+    use kontor_client::{For, SignedIr};
     use kontor_ir::Value::Int;
     use kontor_ir::version::Versioned;
     run(17, |mut w| async move {
@@ -1419,48 +1420,118 @@ fn a_delegate_answers_signed_statements() {
         for b in &bundles {
             g.receive_delegation(b, erin.id(), &secret).await.unwrap();
         }
+        g.set_clock(Rc::new(w.clock.share()));
         let mut delegate = Database::new(g).unwrap();
 
         // Dave asks; the delegate runs it for him, on hour 1's rows only.
         let mut ent = w.entropy.pop().unwrap();
         let select = |sql: &str| Versioned::new(kontor_sql::parse(sql).unwrap());
         let ir = select("SELECT id, n FROM s.t WHERE id >= $1");
-        let signed = SignedIr::<S>::sign(&ir, &w.dave, &mut ent).unwrap();
-        let (answer, audited) = delegate.answer(&erin, &ask(&signed, &[Int(1)])).await;
+        let now = || w.clock.now().unwrap().to_millis();
+        let to = For {
+            domain: home,
+            delegate: erin.id(),
+            at: now(),
+        };
+        let sign =
+            |ir: &Versioned, ps: &[kontor_ir::Value], to: For, who: &Signer<S>, e: &mut _| {
+                SignedIr::<S>::sign(ir, ps, to, who, e).unwrap()
+            };
+        let signed = sign(&ir, &[Int(1)], to, &w.dave, &mut ent);
+        let (answer, audited) = delegate.answer(&erin, &ask(&signed)).await;
         let audited = audited.unwrap();
         assert_eq!((audited.author, audited.hash), (w.dave.id(), signed.hash()));
         let answer = read_answer(&answer).unwrap();
         assert_eq!(answer.columns, ["id", "n"]);
         assert_eq!(answer.rows, [[Int(3), Int(30)]]);
-        let (answer, _) = delegate.answer(&erin, &ask(&signed, &[Int(4)])).await;
+        let other = sign(&ir, &[Int(4)], to, &w.dave, &mut ent);
+        let (answer, audited) = delegate.answer(&erin, &ask(&other)).await;
         assert!(read_answer(&answer).unwrap().rows.is_empty());
+        assert_ne!(audited.unwrap().hash, signed.hash());
 
+        let refused = |answer: &[u8], audited: &Option<_>| {
+            matches!(read_answer(answer), Err(DbError::Delegate(_))) && audited.is_none()
+        };
+        // Not run twice.
+        let (answer, audited) = delegate.answer(&erin, &ask(&signed)).await;
+        assert!(refused(&answer, &audited));
         // Nobody else's signature counts: not someone outside the domain's,
         // not a delegate's, and not a changed statement's.
         for who in [&eve, &erin] {
-            let signed = SignedIr::<S>::sign(&ir, who, &mut ent).unwrap();
-            let (answer, audited) = delegate.answer(&erin, &ask(&signed, &[Int(1)])).await;
-            assert!(matches!(read_answer(&answer), Err(DbError::Delegate(_))));
-            assert!(audited.is_none());
+            let signed = sign(&ir, &[Int(1)], to, who, &mut ent);
+            let (answer, audited) = delegate.answer(&erin, &ask(&signed)).await;
+            assert!(refused(&answer, &audited));
         }
         // Signed by eve, claimed as dave's.
-        let by_eve = SignedIr::<S>::sign(&ir, &eve, &mut ent).unwrap().encode();
+        let by_eve = sign(&ir, &[Int(1)], to, &eve, &mut ent).encode();
         let mut claimed = by_eve.clone();
         let at = 4 + ir.encode().len();
         let author = claimed.get_mut(at..at + 16).unwrap();
         author.copy_from_slice(&w.dave.id().to_bytes());
         let claimed = SignedIr::<S>::decode(&claimed).unwrap();
-        let (answer, audited) = delegate.answer(&erin, &ask(&claimed, &[Int(1)])).await;
-        assert!(matches!(read_answer(&answer), Err(DbError::Delegate(_))));
-        assert!(audited.is_none());
-        let mut changed = ask(&signed, &[Int(1)]);
-        *changed.get_mut(10).unwrap() ^= 1;
-        let (answer, audited) = delegate.answer(&erin, &changed).await;
-        assert!(matches!(read_answer(&answer), Err(DbError::Delegate(_))));
-        assert!(audited.is_none());
+        let (answer, audited) = delegate.answer(&erin, &ask(&claimed)).await;
+        assert!(refused(&answer, &audited));
+        // Any byte changed: the statement, the values, whom it is for, when,
+        // or the nonce.
+        let fresh = sign(&ir, &[Int(1)], to, &w.dave, &mut ent).encode();
+        let values = at + 16 + 4;
+        for i in [
+            10,
+            values + 2,
+            values + 12,
+            values + 30,
+            values + 55,
+            values + 60,
+        ] {
+            let mut changed = fresh.clone();
+            *changed.get_mut(i).unwrap() ^= 1;
+            let (answer, audited) = delegate.answer(&erin, &changed).await;
+            assert!(refused(&answer, &audited), "byte {i}");
+        }
+        // For another delegate, or another domain.
+        assert_ne!(home.to_bytes(), [0xd0; 16]);
+        let elsewhere = [
+            For {
+                delegate: eve.id(),
+                ..to
+            },
+            For {
+                domain: kontor_types::DomainId::from_bytes([0xd0; 16]),
+                ..to
+            },
+        ];
+        for to in elsewhere {
+            let signed = sign(&ir, &[Int(1)], to, &w.dave, &mut ent);
+            let (answer, audited) = delegate.answer(&erin, &ask(&signed)).await;
+            assert!(refused(&answer, &audited), "{to:?}");
+        }
+        // Signed before the delegate started answering, too far ahead, or
+        // too long ago.
+        let early = For {
+            at: to.at - 1,
+            ..to
+        };
+        let ahead = For {
+            at: now() + ASK_AHEAD + 1,
+            ..to
+        };
+        for to in [early, ahead] {
+            let signed = sign(&ir, &[Int(1)], to, &w.dave, &mut ent);
+            let (answer, audited) = delegate.answer(&erin, &ask(&signed)).await;
+            assert!(refused(&answer, &audited));
+        }
+        let old = sign(&ir, &[Int(1)], For { at: now(), ..to }, &w.dave, &mut ent);
+        let d = MonoDuration::from_millis(ASK_LIFE + 1).unwrap();
+        w.time
+            .sleep_until(w.time.now().checked_add(d).unwrap())
+            .await;
+        let (answer, audited) = delegate.answer(&erin, &ask(&old)).await;
+        assert!(refused(&answer, &audited));
+
         // A statement that fails is still audited.
-        let wrong = SignedIr::<S>::sign(&select("SELECT x FROM s.t"), &w.dave, &mut ent).unwrap();
-        let (answer, audited) = delegate.answer(&erin, &ask(&wrong, &[])).await;
+        let to = For { at: now(), ..to };
+        let wrong = sign(&select("SELECT x FROM s.t"), &[], to, &w.dave, &mut ent);
+        let (answer, audited) = delegate.answer(&erin, &ask(&wrong)).await;
         assert!(matches!(read_answer(&answer), Err(DbError::Delegate(_))));
         assert_eq!(audited.unwrap().hash, wrong.hash());
     });

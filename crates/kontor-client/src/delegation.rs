@@ -19,7 +19,6 @@ use kontor_crypto::kem::{DecapsKey, EncapsKey, KEM_CIPHERTEXT_LEN, KemCiphertext
 use kontor_crypto::{CipherSuite, Label, WrapKey, hash};
 use kontor_ir::{Ir, Node, Value};
 use kontor_log::KvError;
-use kontor_log::codec::{Reader, Writer};
 use kontor_log::control::{Body, Delegation, MAX_WINDOWS, Role};
 use kontor_log::log::NodeApi;
 use kontor_types::{AuthorId, DomainId, Epoch, PartitionId};
@@ -285,15 +284,10 @@ where
     }
 }
 
-/// What a member sends a delegate: a statement it signed, and the values of
-/// its parameters (D-86).
-pub fn ask<S: CipherSuite>(signed: &SignedIr<S>, params: &[Value]) -> Vec<u8> {
-    let values = Node::List(params.iter().map(Ir::node).collect()).encode();
-    let mut w = Writer::new();
-    // Both are at most what one message carries.
-    let _ = w.bytes32(&signed.encode());
-    let _ = w.bytes32(&values);
-    w.finish()
+/// What a member sends a delegate: a statement it signed, with the values
+/// of its parameters, for that delegate (D-86).
+pub fn ask<S: CipherSuite>(signed: &SignedIr<S>) -> Vec<u8> {
+    signed.encode()
 }
 
 /// Reads what a delegate answered to [`ask`].
@@ -389,14 +383,13 @@ where
         request: &[u8],
     ) -> Result<(Answer, Audited<S::Digest>), (DbError, Option<Audited<S::Digest>>)> {
         let plain = |e: DbError| (e, None);
-        let mut r = Reader::new(request);
-        let signed = r.bytes32().map_err(|e| plain(e.into()))?;
-        let values = r.bytes32().map_err(|e| plain(e.into()))?;
-        r.finish().map_err(|e| plain(e.into()))?;
-        let signed = SignedIr::<S>::decode(signed).map_err(|e| plain(e.into()))?;
+        let signed = SignedIr::<S>::decode(request).map_err(|e| plain(e.into()))?;
         let author = signed.author();
         let home = self.home;
         let client = self.client(home).map_err(|e| plain(e.into()))?;
+        let now = client
+            .wall_now()
+            .ok_or_else(|| plain(KvError::Config.into()))?;
         Box::pin(client.catch_up())
             .await
             .map_err(|e| plain(e.into()))?;
@@ -406,17 +399,28 @@ where
             .filter(|p| p.revoked.is_none() && matches!(p.role, Role::Member | Role::Admin));
         let unauthorized = || plain(KvError::Unauthorized.into());
         let key = member.ok_or_else(unauthorized)?.key.clone();
-        let statement = signed.verify(&key).map_err(|_| unauthorized())?;
+        let (statement, params) = signed.verify(&key).map_err(|_| unauthorized())?;
+        // For this delegate of this domain, signed since it started
+        // answering and not long ago, and not run before.
+        let to = signed.to();
+        if to.domain != home || to.delegate != me.id() {
+            return Err(unauthorized());
+        }
+        let since = self.answering.since;
+        let fresh = to.at >= since
+            && to.at <= now.saturating_add(ASK_AHEAD)
+            && now <= to.at.saturating_add(ASK_LIFE);
+        if !fresh {
+            return Err(unauthorized());
+        }
+        let asked = &mut self.answering.asked;
+        asked.retain(|_, at| now <= at.saturating_add(ASK_LIFE));
+        if asked.insert(signed.nonce(), to.at).is_some() {
+            return Err(plain(KvError::Duplicate.into()));
+        }
         let audited = Audited {
             author,
             hash: signed.hash(),
-        };
-        let params = match Node::decode(values) {
-            Ok(Node::List(vs)) => vs.iter().map(Value::read).collect::<Result<Vec<_>, _>>(),
-            _ => Err(kontor_ir::IrError::Shape),
-        };
-        let Ok(params) = params else {
-            return Err((KvError::Corrupt.into(), Some(audited)));
         };
         match self
             .run_for(me, author, &statement.statement, &params)
@@ -426,4 +430,21 @@ where
             Err(e) => Err((e, Some(audited))),
         }
     }
+}
+
+/// How long after it was signed a delegate runs a statement: five minutes.
+pub const ASK_LIFE: u64 = 5 * 60 * 1000;
+
+/// How far ahead of the delegate's clock a statement's signing time may
+/// be: a minute.
+pub const ASK_AHEAD: u64 = 60 * 1000;
+
+/// What a delegate remembers of the statements it ran: when it started
+/// answering, by its clock, and the nonces it ran in the last [`ASK_LIFE`].
+/// A statement signed before it started is refused, so that one run before
+/// a restart cannot run again after it.
+#[derive(Default)]
+pub(crate) struct Answering {
+    pub(crate) since: u64,
+    pub(crate) asked: alloc::collections::BTreeMap<[u8; 16], u64>,
 }

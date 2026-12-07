@@ -30,7 +30,7 @@ mod engine;
 
 pub use engine::{Engine, Mirrors};
 pub use kontor_client::{
-    Ack, Op, Prepared, Refused, SignedIr, Signer, Txn, Value, keytree, offline,
+    Ack, For, Op, Prepared, Refused, SignedIr, Signer, Txn, Value, keytree, offline,
 };
 pub use kontor_log::log::Rebuilt;
 pub use kontor_log::state::{Checkpoint, Flag, ShredStatus};

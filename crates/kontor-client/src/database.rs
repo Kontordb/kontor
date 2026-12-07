@@ -124,6 +124,8 @@ pub struct Database<S: CipherSuite, N, B, E> {
     depth: u32,
     /// Whom the statement that runs is for.
     user: Option<AuthorId>,
+    /// What it remembers as a delegate of the statements it ran (D-86).
+    pub(crate) answering: crate::delegation::Answering,
 }
 
 /// A schema statement as it is stored: random bytes that hide it from the
@@ -282,6 +284,10 @@ where
     /// The tables of a client's domain.
     pub fn new(home: Client<S, N, B, E>) -> Result<Self, KvError> {
         let id = home.control().domain().ok_or(KvError::Missing)?;
+        let answering = crate::delegation::Answering {
+            since: home.wall_now().unwrap_or(u64::MAX),
+            asked: BTreeMap::new(),
+        };
         Ok(Self {
             home: id,
             clients: BTreeMap::from([(id, home)]),
@@ -296,6 +302,7 @@ where
             fetch: None,
             depth: 0,
             user: None,
+            answering,
         })
     }
 
