@@ -11,10 +11,10 @@ the queries. Storage nodes keep the data, order the writes, and replicate
 them. They see only ciphertext, and they cannot read it. They cannot forge a
 change, and they cannot hide one or roll one back without being caught.
 
-> **Status: v0.1.0, a preview.** Kontor works end to end on one storage node,
-> from the command line. Nobody outside the project has reviewed it, and its
-> formats will change without a way to migrate. Do not trust it with data you
-> need yet. See [Status and roadmap](status.md).
+> **Status: 1.0.0-rc.1, a release candidate.** Kontor works end to end on one
+> storage node, from the command line, from seven languages and in the
+> browser, and its formats are frozen. Nobody outside the project has audited
+> it yet: 1.0.0 waits for that audit. See [Status and roadmap](status.md).
 
 ## Why
 

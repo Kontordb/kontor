@@ -1,11 +1,11 @@
 # Design overview
 
-This page explains how Kontor works: what v0.1.0 (milestone M1) does today
-and what later milestones plan. `D-n` refers to the specification's
+This page explains how Kontor works: what 1.0.0-rc.1 (milestone M2) does
+today and what later milestones plan. `D-n` refers to the specification's
 [decision log](https://github.com/Kontordb/spec/blob/master/docs/decisions.md).
 
-v0.1.0 is a preview. Nobody outside the project has reviewed it, and the
-formats will change without a way to migrate.
+1.0.0-rc.1 is a release candidate. Its formats are frozen, but nobody
+outside the project has audited it yet.
 
 ## The trust model
 
@@ -220,7 +220,7 @@ fixes every algorithm (D-33, D-93;
 `kontor-crypto` implements all three suites; the `kontor` program uses
 V1-AES. V1-FIPS uses only NIST-approved algorithms but is FIPS-aligned, not
 validated (D-96, D-181). Moving a domain to another suite (D-98) is designed;
-v0.1.0 has no command for it.
+1.0 has no command for it.
 
 ## SEALED BY partitioning
 

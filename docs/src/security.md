@@ -9,19 +9,21 @@ the specification's
 
 ## Current status
 
-v0.1.0 is a preview: milestone M1, a secure single storage node
-([spec doc 15](https://github.com/Kontordb/spec/blob/master/docs/15-m1-plan.md)).
-**Do not trust it with data you need.**
+1.0.0-rc.1 is a release candidate of milestone M2
+([spec doc 17](https://github.com/Kontordb/spec/blob/master/docs/17-m2-plan.md)).
+**Until 1.0.0, do not trust it with data you cannot afford to lose or
+expose.**
 
 - **Nobody outside the project has reviewed it.** There has been no human
   security review and no third-party audit (D-243).
 - A full external security audit of the cryptography, protocols and
-  implementation, including the post-quantum library, is an exit criterion
-  of M2, the 1.0 release
-  ([doc 07](https://github.com/Kontordb/spec/blob/master/docs/07-phasing-and-milestones.md),
-  D-101).
-- **Formats will change** without a way to migrate. On-disk format, wire
-  protocol and query representation are frozen only at 1.0 (D-64).
+  implementation, including the post-quantum library, comes before 1.0.0;
+  until then releases stay candidates (D-101, D-251). What it is asked to
+  look at is in spec docs
+  [16](https://github.com/Kontordb/spec/blob/master/docs/16-review-package.md)
+  and [18](https://github.com/Kontordb/spec/blob/master/docs/18-review-package-m2.md).
+- The on-disk format, the wire protocol and the query representation are
+  frozen: every later 1.x build reads what 1.0.0-rc.1 writes (D-64).
 - There is one storage node and no replication. Durability is bounded by
   one machine and its mirrored disks.
 
@@ -177,7 +179,7 @@ Erasure has limits. These can still bring shredded data back (doc 16 §6):
 | Anyone who copied the secret or the plaintext before | — | read it |
 
 The specification limits the first row to printed recovery codes (D-152). In
-v0.1.0 **no holder's keys rotate**, so it applies to every holder until a new
+1.0.0-rc.1 **no holder's keys rotate**, so it applies to every holder until a new
 recovery plan with new holder keys is set. Two more residues: primary-key and
 indexed values stay in older tree pages until the partition is re-keyed
 (doc 14 §10), and keyed hashes of subject values may survive in archived
@@ -272,7 +274,7 @@ regulated organizations, uses only NIST-approved algorithms but is
   paths to fixed ones, and the release waits until the Linux programs,
   built twice in two directories, are the same bytes
   ([doc 06](https://github.com/Kontordb/spec/blob/master/docs/06-engineering-and-correctness.md)
-  §6). v0.1.0 had checksums only.
+  §6). Releases before 1.0.0-rc.1 had checksums only.
 
 ## Recovery and its risks
 

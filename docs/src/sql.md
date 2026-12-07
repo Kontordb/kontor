@@ -880,7 +880,7 @@ CREATE KEYSPACE shop MODE SERIALIZABLE RETENTION FOREVER;
 
 A keyspace is a SQL schema; its tables inherit its mode and retention
 ([D-77](https://github.com/Kontordb/spec/blob/master/docs/decisions.md)).
-`MODE SERIALIZABLE` and `RETENTION FOREVER` are the only values in v0.1.0, and
+`MODE SERIALIZABLE` and `RETENTION FOREVER` are the only values in 1.0, and
 the defaults, so `CREATE KEYSPACE shop;` means the same.
 
 ### CREATE TABLE

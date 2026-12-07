@@ -68,18 +68,18 @@ person or a device joins a domain when an admin adds its application.
 
 ## Interfaces today
 
-In v0.1.0 there are two programs and a set of Rust crates:
+There are two programs and libraries for seven languages:
 
 - `kontor`, a command-line client for one person: keys, domains, SQL,
-  import, members, erasure and recovery. See the
-  [command-line reference](cli.md).
-- `kontor-server`, a storage node or a witness.
-- The Rust crates behind them. Their interfaces are documented but not yet
-  stable. See [API documentation](api.md).
+  import, members, erasure, recovery, offline writes, delegation and
+  extensions. See the [command-line reference](cli.md).
+- `kontor-server`, a storage node, a witness or a transparency log.
+- The `kontor` crate for Rust, a C ABI, and libraries for Python, Go,
+  Kotlin (with Android), Swift (with iOS) and JavaScript in the browser.
+  See [API documentation](api.md).
 
-Libraries for Python, TypeScript and JavaScript, Swift, Kotlin and Go come
-with milestone M2, together with Windows, iOS, Android and the browser. See
-[Status and roadmap](status.md).
+They run on Linux, macOS and Windows; the libraries also on iOS, Android
+and in the browser.
 
 ## Start here
 

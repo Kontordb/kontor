@@ -7,35 +7,31 @@ Moving data into Kontor takes three steps:
 2. **Create them** with `kontor sql`.
 3. **Load the rows** with `kontor import`, from CSV or straight from SQLite.
 
-> v0.1.0 is a preview: do not move data you need into it yet. Its formats will
-> change without a way to migrate. Try a copy of your data instead.
+> 1.0.0-rc.1 is a release candidate: its formats are frozen, and every later
+> 1.x build reads what it writes, but nobody outside the project has audited
+> it yet. Move a copy of your data first.
 
 ## Types
 
-Kontor v0.1.0 has five column types.
-
-| Kontor | Also written | Holds |
-|--------|--------------|-------|
-| `INT` | `INTEGER`, `BIGINT` | 64-bit signed integers |
-| `TEXT` | | UTF-8 text |
-| `BOOL` | `BOOLEAN` | true or false |
-| `BYTES` | `BYTEA`, `BLOB` | bytes |
-| `UUID` | | 16 bytes, written as a UUID |
-
-Map other types like this:
+Most types map as they are; the [SQL reference](sql.md#types) lists them
+all. `kontor import` reads each column as `CAST` from text would, so dates,
+decimals, intervals, JSON and vectors load from what PostgreSQL, MySQL and
+SQLite write.
 
 | From | To | How |
 |------|----|-----|
-| `SMALLINT`, `INT`, `BIGINT`, `SERIAL` | `INT` | as is |
-| `NUMERIC`, `DECIMAL`, `MONEY` | `INT` | in the smallest unit: cents, not dollars |
-| `REAL`, `DOUBLE`, `FLOAT` | `INT` or `TEXT` | scaled to an integer if you compute with it; as text if you only show it |
-| `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | `INT` or `TEXT` | milliseconds since 1970 as `INT` to sort and compare; or ISO 8601 text, which also sorts correctly in UTC |
-| `CHAR`, `VARCHAR`, `TEXT`, `ENUM` | `TEXT` | a length limit or a set of values becomes a `CHECK` where you need it |
-| `BOOLEAN`, `TINYINT(1)` | `BOOL` | as is |
+| `SMALLINT`, `INT`, `BIGINT`, `SERIAL` | `SMALLINT` or `INT` | as is |
+| `NUMERIC`, `DECIMAL`, `MONEY` | `DECIMAL(p, s)` | at most 38 digits; money as a decimal in its unit |
+| `REAL`, `DOUBLE`, `FLOAT` | `DOUBLE PRECISION` | as is |
+| `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` | the same | as is; MySQL's `DATETIME` is `TIMESTAMP` |
+| `CHAR`, `VARCHAR`, `TEXT` | the same | as is |
+| `ENUM` | `TEXT` | with a `CHECK` on the values |
+| `BOOLEAN`, `TINYINT(1)` | `BOOLEAN` | as is |
 | `BYTEA`, `BLOB`, `BINARY` | `BYTES` | as is |
 | `UUID` | `UUID` | as is |
-| `JSON`, `JSONB` | `TEXT` | as text for now; JSON documents come with M2 |
-| arrays | another table | one row per element, keyed by the parent's key and a position |
+| `JSON`, `JSONB` | `JSON` | as is |
+| arrays | `type[]` | one dimension; nested arrays become another table |
+| pgvector's `vector(n)` | `VECTOR(n)` | as is |
 
 ## Schema
 
@@ -50,13 +46,10 @@ you move, and name tables `keyspace.table`.
 
 | Missing | Instead |
 |---------|---------|
-| `DEFAULT` values | give every value on insert |
 | sequences, `SERIAL`, `AUTO_INCREMENT` | keep existing ids; choose new ones in the application, or use UUIDs |
-| `UNIQUE` on other columns | a second table keyed by that column, written in the same transaction (a transaction stays in one partition: tables of a keyspace that are not `SEALED BY` share one) |
-| foreign keys | check in the application; transactions are serializable, so a check and a write in one transaction are safe when both tables are in the same partition |
-| `ALTER TABLE` | create the new table, copy the rows with `INSERT INTO new (...) SELECT ... FROM old`, then `DROP TABLE old` |
-| views, triggers, stored procedures | the application |
-| `RIGHT JOIN`, `avg` | swap the tables in a `LEFT JOIN`; `sum(x)` and `count(x)` |
+| foreign keys across partitions | check in the application; a check and a write in one transaction are safe when both tables are in the same partition |
+| changing a column's type | create the new table, copy the rows with `INSERT INTO new (...) SELECT ... FROM old`, then `DROP TABLE old` |
+| stored procedures | the application, or a [WebAssembly extension](sql.md#extensions) |
 
 The [SQL reference](sql.md) lists what exists.
 
@@ -204,7 +197,8 @@ Export CSV with a header, then use `kontor import`. Spreadsheets, MongoDB
 1. Compare counts: `SELECT count(*) FROM keyspace.table` against the old
    database.
 2. Spot-check rows, especially converted dates, amounts and nulls.
-3. Point the application at Kontor. In v0.1.0 that means the `kontor`
-   program or the Rust crates; libraries for other languages come with M2.
+3. Point the application at Kontor: the `kontor` program, or a library for
+   Rust, C, Python, Go, Kotlin, Swift or JavaScript (see
+   [API documentation](api.md)).
 4. Run `kontor tend` daily.
 5. Keep the old database until you trust the new one.

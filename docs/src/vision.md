@@ -84,10 +84,13 @@ cryptography, and SQL with strict serializable transactions.
 
 ## Where it stands
 
-Kontor is at v0.1.0, a working preview of the first milestone: a secure
-single storage node, with witnesses, groups, erasure, recovery and SQL. It
-is built in Rust under strict rules, and checked with simulation of
-malicious nodes, formal models (TLA+), and fuzzing.
+Kontor is at 1.0.0-rc.1, the first release candidate of 1.0: one secure
+storage node, with witnesses, groups, erasure, recovery, SQL over relational,
+JSON, graph, time-series and vector data, offline writes, delegation,
+extensions, and libraries for seven languages on six platforms. It is built
+in Rust under strict rules, and checked with simulation of malicious nodes,
+formal models (TLA+), differential tests and fuzzing. 1.0.0 waits for an
+external security audit.
 
 The specification is written ahead of the code, and covers every
 milestone: 17 design documents and more than 240 recorded decisions.

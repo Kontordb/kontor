@@ -1,59 +1,55 @@
 # Status and roadmap
 
-## Today: v0.1.0, milestone M1
+## Today: 1.0.0-rc.1, milestone M2
 
-Kontor v0.1.0 is a preview of milestone M1, *a secure single node*. It works
-end to end, and the [walkthrough](walkthrough.md) shows every part of it
-running.
+Kontor 1.0.0-rc.1 is the first release candidate of milestone M2, *multi-model
+and reach*. Releases stay candidates until an external security audit is
+done; only then is one tagged 1.0.0.
 
-**It does:**
+**It does everything v0.1.0 did, and:**
 
-- one untrusted storage node, with mirrors on several disks, that cannot
-  read, forge, hide or roll back data;
-- witnesses, Kontor's own or any that speak the C2SP protocol over HTTP or
-  HTTPS;
-- domains with members who join and leave through MLS groups, and keys that
-  change when they leave;
-- SQL: a strict subset of SQL:2023, with joins, grouping, subqueries,
-  indexes, partitions with their own keys, and strictly serializable
-  transactions;
-- erasure of a data subject's rows, and retention periods, by destroying
-  keys;
-- recovery codes;
-- post-quantum key exchange and signatures, alongside classical ones;
-- import from CSV and SQLite;
-- Linux and macOS, from the command line and from Rust.
+- JSON documents, graph queries (SQL/PGQ), time series with buckets and gap
+  filling, and vectors with HNSW indexes, all in SQL;
+- offline writes: a device queues writes while its node cannot be reached
+  and sends them later, each committing or aborting exactly as if sent late;
+- delegation: a partition's hours handed to a delegate, such as a service
+  in an enclave, which reads and writes only in them;
+- WebAssembly extensions: functions, index keys and triggers, approved by
+  admins and run deterministically under fuel and memory limits;
+- anchoring of a domain's history in a transparency log, cosigned by
+  witnesses;
+- libraries for Rust, C, Python, Go, Kotlin, Swift and JavaScript (in the
+  browser), with keys in the platform's keystore or under a passkey;
+- Linux (x86_64 and ARM64), macOS, Windows, iOS, Android and the browser;
+- a frozen on-disk format, wire protocol and IR: data written by 1.0.0-rc.1
+  is read by every later 1.x build, and the wire's version is negotiated;
+- signed, reproducible releases with an SBOM.
 
-**How it is checked:** simulation of Byzantine nodes that forge, withhold,
-replay and fork; a TLA+ model of the commit protocol, checked with TLC, with
-traces of the simulator checked against it every night; fuzzing; Rust under
-strict rules (no panics, no unchecked arithmetic, no ambient authority); and
-agent reviews of the riskiest dependencies.
+**How it is checked**, beyond what v0.1.0 had: differential tests against
+PostgreSQL and SQLite for every query form; TLA+ models of offline
+submission and of delegation, each found faults in the client that are
+now fixed, and seeded simulations of both whose traces are checked against
+the models; golden files of 1.0.0-rc.1's formats; CI on every platform on
+every push; and AI red-team rounds on each new design (not audits).
 
 **Its limits:**
 
-- **Nobody outside the project has reviewed it.** There has been no
-  third-party security audit yet.
-- **Formats will change** without a way to migrate data.
-- **One storage node.** It detects a node that cheats, but cannot outvote
-  one. Availability depends on that node.
-- **The interfaces are the `kontor` program and Rust.** There are no
-  libraries for other languages yet.
-- **Five column types**, and no JSON, graph, time-series or vector data.
+- **Nobody outside the project has reviewed it.** The external audit that
+  1.0.0 waits for has not happened.
+- **One storage node**, as before. It detects a node that cheats, but cannot
+  outvote one.
+- **What browsers keep** of a device's storage, and for how long, is not yet
+  characterized; ask for persistent storage.
+- **Packages** are on GitHub releases only, not on public registries.
 
 ## Next
 
 The milestones come from
 [spec doc 07](https://github.com/Kontordb/spec/blob/master/docs/07-phasing-and-milestones.md).
 
-**M2, multi-model and reach: Kontor 1.0.**
-Documents and JSON, graph queries (SQL/PGQ), time series and vectors.
-Libraries for Python, TypeScript and JavaScript, Swift, Kotlin and Go. Linux,
-macOS, Windows, iOS, Android and the browser (WASM). Offline writes that sync
-later. Delegation of scoped access. WASM extensions. The on-disk format, the
-wire protocol and the IR frozen, with compatibility guarantees. It ends with
-a full external security audit of the cryptography, the protocols and the
-implementation.
+**Kontor 1.0.0.** The release candidates become 1.0.0 after a full
+external security audit of the cryptography, the protocols and the
+implementation, and fixes for what it finds.
 
 **M3, cluster.**
 Many storage nodes, Byzantine fault tolerant through HotStuff-2 consensus,

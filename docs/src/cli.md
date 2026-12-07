@@ -1,6 +1,6 @@
 # Command-line reference
 
-Kontor v0.1.0 has two programs. Both print their usage with `--help` or `-h`.
+Kontor has two programs. Both print their usage with `--help` or `-h`.
 
 ## `kontor`
 
