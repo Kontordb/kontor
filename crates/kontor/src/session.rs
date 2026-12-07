@@ -83,14 +83,24 @@ pub(crate) fn lock(dir: &std::path::Path) -> Result<std::fs::File, Error> {
         .write(true)
         .open(dir.join("lock"))
         .map_err(|e| Error(e.to_string()))?;
-    match f.try_lock() {
-        Ok(()) => Ok(f),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Error::from(
-            "the device is in use: its domain is open elsewhere",
-        )),
-        Err(std::fs::TryLockError::Error(e)) => Err(Error(e.to_string())),
+    // A process another thread starts holds every open file until it has
+    // started its program, the lock's too: a lock just let go may be held
+    // a little longer, so it is tried for a while.
+    for _ in 0..LOCK_TRIES {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_WAIT),
+            Err(std::fs::TryLockError::Error(e)) => return Err(Error(e.to_string())),
+        }
     }
+    Err(Error::from(
+        "the device is in use: its domain is open elsewhere",
+    ))
 }
+
+/// How often, and how far apart, a held lock is tried.
+const LOCK_TRIES: u32 = 50;
+const LOCK_WAIT: core::time::Duration = core::time::Duration::from_millis(40);
 
 impl Kontor {
     /// Opens the domain of the device in `dir`, which `kontor key` and

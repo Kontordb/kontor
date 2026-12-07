@@ -13,7 +13,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use kontor_caps::{
-    BlockReader as _, BlockStore as _, Dialer as _, PageBuf, PeerIdentity, SegmentPos,
+    BlockReader as _, BlockStore as _, Dialer as _, PageBuf, PeerIdentity, PeerLink as _,
+    SegmentPos,
 };
 use kontor_types::PageSize;
 use wasm_bindgen::JsValue;
@@ -219,12 +220,26 @@ async fn the_node_answers_over_a_websocket() {
     let Some((node, url)) = node() else {
         return;
     };
+    // A node's first request, `hello` without a pass (crates/kontor-wire).
+    const HELLO: &[u8] = &[1, 0];
     let dialer = WsDialer::new(&CLIENT, node, url).unwrap();
-    assert!(dialer.dial(node).await.is_ok(), "the handshake failed");
+    let mut link = dialer.dial(node).await.unwrap();
+    link.send(HELLO).await.unwrap();
+    assert!(link.recv().await.is_ok(), "the node did not answer");
 
     // A stranger is refused, and so is a node with another identity.
+    // The node learns who a client is from the handshake's last message,
+    // which the client sends without waiting: a stranger may finish its
+    // handshake, and is refused at its first exchange.
     let stranger = WsDialer::new(&[5; 32], node, url).unwrap();
-    assert!(stranger.dial(node).await.is_err());
+    let refused = match stranger.dial(node).await {
+        Err(_) => true,
+        Ok(mut link) => {
+            let sent = link.send(HELLO).await;
+            sent.is_err() || link.recv().await.is_err()
+        }
+    };
+    assert!(refused, "a stranger was let in");
     let other = kontor_tls::Session::identity(&[6; 32]);
     let wrong = WsDialer::new(&CLIENT, other, url).unwrap();
     assert!(wrong.dial(other).await.is_err());
