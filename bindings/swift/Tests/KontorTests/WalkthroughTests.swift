@@ -1,6 +1,9 @@
 // The walkthrough (bindings/WALKTHROUGH.md), against the domain in KONTOR_DIR.
 import Foundation
 import XCTest
+#if canImport(Security)
+import Security
+#endif
 
 @testable import Kontor
 
@@ -104,10 +107,21 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: phone + "/device"))
     }
 
-    #if os(iOS)
+    #if canImport(Security)
     func testKeychain() throws {
-        let keys = KeychainKeystore(service: "kontor.test.\(UUID())")
-        XCTAssertEqual(try keys.load(name: "device"), Data())
+        let service = "kontor.test.\(UUID())"
+        let keys = KeychainKeystore(service: service)
+        defer {
+            let all = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+            SecItemDelete(all as CFDictionary)
+        }
+        do {
+            XCTAssertEqual(try keys.load(name: "device"), Data())
+        } catch KontorError.Failed(let reason) where reason.hasSuffix("-34018") {
+            // errSecMissingEntitlement: a package's tests on the iOS simulator
+            // run without a host app, so without a keychain of their own.
+            throw XCTSkip("the Keychain needs a host app here: \(reason)")
+        }
         try keys.replace(name: "device", secrets: Data([1, 2, 3]))
         try keys.replace(name: "device", secrets: Data([4]))
         XCTAssertEqual(try keys.load(name: "device"), Data([4]))
