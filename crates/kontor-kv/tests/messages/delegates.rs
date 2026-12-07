@@ -59,6 +59,9 @@ async fn delegated(mut w: World, seed: u64) -> u32 {
     let mut o = Box::pin(o).await.unwrap();
     Box::pin(o.catch_up()).await.unwrap();
     let mut g = Box::pin(o.finish()).await.unwrap();
+    // The delegate seals under the window of its own clock, as a device
+    // does: without one, it would keep the node's time when it opened.
+    g.set_clock(Rc::new(w.clock.share()));
 
     let mut run = Run {
         trace: Vec::new(),
