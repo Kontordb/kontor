@@ -8,7 +8,7 @@
 
 use alloc::collections::BTreeSet;
 use core::net::SocketAddr;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use kontor_host_std::{TlsServer, TransportKey};
@@ -20,6 +20,11 @@ const CLIENT: [u8; 32] = [9; 32];
 
 /// A node that answers every message with it reversed, for `clients`.
 fn node(clients: Option<BTreeSet<PeerIdentity>>) -> SocketAddr {
+    node_with(clients).0
+}
+
+/// The same, with where it takes WebSockets too.
+fn node_with(clients: Option<BTreeSet<PeerIdentity>>) -> (SocketAddr, SocketAddr) {
     let server = TlsServer::listen(
         "127.0.0.1:0",
         &TransportKey::from_seed(&NODE).unwrap(),
@@ -27,6 +32,7 @@ fn node(clients: Option<BTreeSet<PeerIdentity>>) -> SocketAddr {
     )
     .unwrap();
     let at = server.address();
+    let ws = server.serve_websocket("127.0.0.1:0").unwrap();
     std::thread::spawn(move || {
         while let Some(r) = server.next() {
             let mut answer = r.message.clone();
@@ -34,11 +40,129 @@ fn node(clients: Option<BTreeSet<PeerIdentity>>) -> SocketAddr {
             r.answer(answer);
         }
     });
-    at
+    (at, ws)
+}
+
+/// A browser's end of a WebSocket: binary frames, masked.
+struct Browser {
+    tcp: TcpStream,
+    /// What is left of the frame being read.
+    left: usize,
+}
+
+impl Browser {
+    fn open(at: SocketAddr, request: &str) -> std::io::Result<Self> {
+        let mut tcp = TcpStream::connect(at)?;
+        tcp.set_read_timeout(Some(core::time::Duration::from_secs(5)))?;
+        tcp.write_all(request.as_bytes())?;
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            tcp.read_exact(&mut b)?;
+            head.extend_from_slice(&b);
+        }
+        let head = String::from_utf8(head).unwrap();
+        if !head.starts_with("HTTP/1.1 101 ") {
+            return Err(std::io::Error::other(head));
+        }
+        assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        Ok(Self { tcp, left: 0 })
+    }
+}
+
+const UPGRADE: &str = "GET /kontor HTTP/1.1\r\nHost: node\r\nUpgrade: websocket\r\n\
+    Connection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+    Origin: https://app.example\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+impl Read for Browser {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.left == 0 {
+            let mut head = [0u8; 2];
+            self.tcp.read_exact(&mut head)?;
+            assert_eq!(head[0], 0x82, "a binary frame, whole");
+            self.left = match head[1] {
+                126 => {
+                    let mut n = [0u8; 2];
+                    self.tcp.read_exact(&mut n)?;
+                    usize::from(u16::from_be_bytes(n))
+                }
+                127 => {
+                    let mut n = [0u8; 8];
+                    self.tcp.read_exact(&mut n)?;
+                    usize::try_from(u64::from_be_bytes(n)).unwrap()
+                }
+                n => usize::from(n),
+            };
+        }
+        let most = self.left.min(buf.len());
+        let n = self.tcp.read(buf.get_mut(..most).unwrap())?;
+        self.left = self.left.checked_sub(n).unwrap();
+        Ok(n)
+    }
+}
+
+impl Write for Browser {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        let mut f = vec![0x82, 0x80 | 127];
+        f.extend_from_slice(&u64::try_from(buf.len()).unwrap().to_be_bytes());
+        f.extend_from_slice(&mask);
+        f.extend(buf.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+        self.tcp.write_all(&f)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn speaks_through_a_websocket() {
+    let client = Session::identity(&CLIENT);
+    let (_, ws) = node_with(Some(BTreeSet::from([client])));
+    let node_id = TransportKey::from_seed(&NODE).unwrap().identity();
+    let mut b = Browser::open(ws, UPGRADE).unwrap();
+    let mut s = Session::new(&CLIENT, node_id).unwrap();
+    s.send(b"hello").unwrap();
+    assert_eq!(exchange(&mut s, &mut b).unwrap(), b"olleh");
+    let big: Vec<u8> = (0..100_000u32).map(|i| i.to_le_bytes()[0]).collect();
+    s.send(&big).unwrap();
+    let mut back = exchange(&mut s, &mut b).unwrap();
+    back.reverse();
+    assert_eq!(back, big);
+
+    // The node's clients are the same through a WebSocket.
+    let mut b = Browser::open(ws, UPGRADE).unwrap();
+    let mut s = Session::new(&[3; 32], node_id).unwrap();
+    s.send(b"hello").unwrap();
+    assert!(exchange(&mut s, &mut b).is_err());
+}
+
+#[test]
+fn the_websocket_takes_only_websockets() {
+    let (_, ws) = node_with(None);
+    for request in [
+        UPGRADE.replace("GET", "POST"),
+        UPGRADE.replace("Upgrade: websocket\r\n", ""),
+        UPGRADE.replace("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", ""),
+        UPGRADE.replace("Version: 13", "Version: 8"),
+    ] {
+        let e = Browser::open(ws, &request).err().unwrap().to_string();
+        assert!(e.starts_with("HTTP/1.1 4"), "{e}");
+    }
+    // TLS straight to it is no request.
+    let node_id = TransportKey::from_seed(&NODE).unwrap().identity();
+    let (mut s, mut tcp) = connect(ws, &CLIENT, node_id);
+    s.send(b"hello").unwrap();
+    assert!(exchange(&mut s, &mut tcp).is_err());
 }
 
 /// Carries bytes both ways until a message comes back, or the link fails.
-fn exchange(s: &mut Session, tcp: &mut TcpStream) -> Result<Vec<u8>, LinkError> {
+fn exchange(s: &mut Session, tcp: &mut (impl Read + Write)) -> Result<Vec<u8>, LinkError> {
     let mut buf = vec![0u8; 1 << 16];
     loop {
         let out = s.outgoing()?;

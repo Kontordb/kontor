@@ -8,6 +8,11 @@
 //! different disks. The key file is created if it does not exist. Once it
 //! answers, it prints `<identity> <address>`: what clients need to reach it.
 //!
+//! With `--websocket`, it also takes links from browsers there: the same TLS,
+//! carried in a WebSocket (P-57). It prints that address after the others.
+//! Put HTTPS in front of it for pages served over HTTPS; the link inside is
+//! encrypted and authenticated either way.
+//!
 //! With `--passes`, devices that are not named with `--client` can connect too.
 //! They need a pass from the domain for every request (D-229), and the node
 //! cannot tell who they are.
@@ -73,6 +78,7 @@ struct Options {
     anchor: Option<String>,
     cosigners: Vec<String>,
     http: Option<SocketAddr>,
+    websocket: Option<SocketAddr>,
     logs: Vec<Verifier>,
     passes: bool,
 }
@@ -86,6 +92,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String
     let (mut suite, mut page_size) = ("aes".to_owned(), PageSize::DEFAULT);
     let mut args = args.skip(1);
     let mut passes = false;
+    let mut websocket = None;
     while let Some(name) = args.next() {
         if name == "--help" || name == "-h" {
             return Ok(None);
@@ -112,6 +119,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String
             "--anchor" => anchor = Some(value),
             "--cosigner" => cosigners.push(value),
             "--http" => http = Some(value.parse().map_err(|_| bad())?),
+            "--websocket" => websocket = Some(value.parse().map_err(|_| bad())?),
             "--log" => {
                 let log = value
                     .split_once('=')
@@ -135,6 +143,9 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String
     if anchor.is_some() && (witness.is_some() || http.is_none()) {
         return Err("a log is not a witness, and serves HTTP".into());
     }
+    if websocket.is_some() && (witness.is_some() || anchor.is_some()) {
+        return Err("only a node takes links from browsers".into());
+    }
     if !cosigners.is_empty() && anchor.is_none() {
         return Err("only a log has cosigners".into());
     }
@@ -149,6 +160,7 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, String
         anchor,
         cosigners,
         http,
+        websocket,
         logs,
         passes,
     }))
@@ -201,6 +213,12 @@ fn listen(o: &Options, seed: &[u8; 32], http: Option<&str>) -> Result<TlsServer,
         };
         let at = at.map_err(|e| format!("--http: {e}"))?;
         ready = format!("{ready} {at} {vkey}");
+    }
+    if let Some(at) = o.websocket {
+        let at = server
+            .serve_websocket(at)
+            .map_err(|e| format!("--websocket: {e}"))?;
+        ready = format!("{ready} {at}");
     }
     println!("{ready}");
     Ok(server)

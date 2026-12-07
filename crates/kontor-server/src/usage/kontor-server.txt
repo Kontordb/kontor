@@ -1,6 +1,6 @@
 kontor-server --listen <address> --key <file> --data <directory>...
               --client <identity>... [--suite aes|chacha|fips]
-              [--page-size <bytes>] [--passes]
+              [--page-size <bytes>] [--passes] [--websocket <address>]
 kontor-server --listen <address> --key <file> --data <directory>
               --client <identity>... --witness <name>
               --log <origin>=<key>... [--http <address>]

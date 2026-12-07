@@ -251,8 +251,20 @@ pub(crate) struct Timed {
     until: Option<MonoInstant>,
 }
 
+/// What a link is carried on: a socket, or a WebSocket on one.
+pub(crate) trait Wire: Read + Write {
+    /// Ends the deadline for connecting: the handshake is done.
+    fn connected(&mut self) -> io::Result<()>;
+}
+
+impl Wire for Timed {
+    fn connected(&mut self) -> io::Result<()> {
+        Self::connected(self)
+    }
+}
+
 impl Timed {
-    fn new(tcp: Tcp) -> io::Result<Self> {
+    pub(crate) fn new(tcp: Tcp) -> io::Result<Self> {
         Self::within(tcp, CONNECT)
     }
 
@@ -447,6 +459,8 @@ pub struct TlsServer {
     requests: Receiver<Request>,
     to_node: SyncSender<Request>,
     address: SocketAddr,
+    config: Arc<ServerConfig>,
+    links: Arc<Mutex<Links>>,
 }
 
 impl TlsServer {
@@ -479,7 +493,7 @@ impl TlsServer {
         let address = listener.local_addr()?;
         let (to_node, requests) = sync_channel(0);
         let links = Arc::new(Mutex::new(Links::default()));
-        let mine = to_node.clone();
+        let mine = (to_node.clone(), Arc::clone(&config), Arc::clone(&links));
         std::thread::Builder::new().spawn(move || {
             for tcp in listener.incoming() {
                 let Ok(tcp) = tcp else {
@@ -493,7 +507,7 @@ impl TlsServer {
                 if let Some(slot) = slot {
                     // No thread, no connection: it is closed.
                     let _ = std::thread::Builder::new().spawn(move || {
-                        let _ = attend(tcp, config, &to_node);
+                        let _ = Timed::new(tcp).and_then(|t| attend(t, config, &to_node));
                         drop(slot);
                     });
                 }
@@ -501,9 +515,23 @@ impl TlsServer {
         })?;
         Ok(Self {
             requests,
-            to_node: mine,
+            to_node: mine.0,
             address,
+            config: mine.1,
+            links: mine.2,
         })
+    }
+
+    /// Also takes links carried in WebSockets on `address`, for browsers
+    /// (P-57): the same TLS, the same clients. Connections count toward the
+    /// same limits. Returns where it listens.
+    pub fn serve_websocket(&self, address: impl ToSocketAddrs) -> io::Result<SocketAddr> {
+        crate::websocket::listen(
+            address,
+            Arc::clone(&self.config),
+            Arc::clone(&self.links),
+            self.to_node.clone(),
+        )
     }
 
     /// The address it listens on.
@@ -593,8 +621,11 @@ impl Drop for Slot {
 }
 
 /// Serves one connection until it breaks.
-fn attend(tcp: Tcp, config: Arc<ServerConfig>, to_node: &SyncSender<Request>) -> io::Result<()> {
-    let mut tcp = Timed::new(tcp)?;
+pub(crate) fn attend(
+    mut tcp: impl Wire,
+    config: Arc<ServerConfig>,
+    to_node: &SyncSender<Request>,
+) -> io::Result<()> {
     let mut tls = ServerConnection::new(config).map_err(io::Error::other)?;
     while tls.is_handshaking() {
         tls.complete_io(&mut tcp)?;

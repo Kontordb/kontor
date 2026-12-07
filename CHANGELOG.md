@@ -92,6 +92,10 @@ Decision IDs (`D-n`) refer to the specification,
   no socket, so a WebSocket can carry its bytes (P-57). Tests handshake
   with the node's own TLS over TCP for each suite, and check that the node
   dialed and the clients a node accepts are enforced.
+- `kontor-server --websocket <address>` (W14): a node also takes links from
+  browsers, as WebSockets whose binary messages carry the same TLS. The
+  upgrade grants nothing; the clients a node accepts and the limits on
+  connections are the same. Tests run `kontor-tls` through it.
 - Windows and Linux on ARM64 (W14). The capabilities on an operating
   system build on Windows: positioned reads and writes, `ProcessPrng` for
   randomness, and files that take their directory's access list. The CI

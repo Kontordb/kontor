@@ -826,3 +826,47 @@ fn a_device_is_set_up_without_the_program() {
     assert!(e.message().starts_with("use: "), "{e}");
     drop(server);
 }
+
+/// With `--websocket`, a node takes WebSockets from browsers, and says where.
+#[test]
+fn a_node_takes_websockets() {
+    use std::io::{Read as _, Write as _};
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("websocket");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = dir.join("a");
+    let server = common::start(
+        &dir.join("node.key"),
+        "127.0.0.1:0",
+        &[],
+        &[
+            "--data",
+            data.to_str().unwrap(),
+            "--passes",
+            "--websocket",
+            "127.0.0.1:0",
+        ],
+    );
+    let ws = server.websocket.unwrap();
+    let mut tcp = std::net::TcpStream::connect(ws).unwrap();
+    tcp.write_all(
+        b"GET / HTTP/1.1\r\nHost: n\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .unwrap();
+    let mut head = [0u8; 12];
+    tcp.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 101");
+
+    // A witness takes no browsers.
+    let out = Command::new(env!("CARGO_BIN_EXE_kontor-server"))
+        .args(["--listen", "127.0.0.1:0", "--key"])
+        .arg(dir.join("w.key"))
+        .args(["--data", data.to_str().unwrap(), "--witness", "w"])
+        .args(["--websocket", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only a node takes links from browsers"));
+}

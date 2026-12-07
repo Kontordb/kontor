@@ -21,6 +21,8 @@ pub struct Server {
     pub address: SocketAddr,
     /// Where a witness takes HTTP, and its verifier key.
     pub http: Option<(SocketAddr, String)>,
+    /// Where a node takes WebSockets.
+    pub websocket: Option<SocketAddr>,
 }
 
 impl Drop for Server {
@@ -81,11 +83,16 @@ pub fn start(key: &Path, listen: &str, clients: &[PeerIdentity], more: &[&str]) 
         [_, _, at, vkey] => Some((at.parse().unwrap(), (*vkey).to_owned())),
         _ => None,
     };
+    let websocket = match words.as_slice() {
+        [_, _, at] => Some(at.parse().unwrap()),
+        _ => None,
+    };
     Server {
         process,
         identity: read_identity(words.first().unwrap()),
         address: words.get(1).unwrap().parse().unwrap(),
         http,
+        websocket,
     }
 }
 

@@ -122,6 +122,7 @@ clients need to reach it.
 | `--client <identity>` | A device it serves, as `kontor key` printed it. Repeat for each. |
 | `--suite aes\|chacha\|fips` | The cipher suite of a node. The default is `aes`. |
 | `--page-size <bytes>` | The node's page size. |
+| `--websocket <address>` | A node also takes links from browsers here: the same TLS, carried in a WebSocket. It prints this address after the others. Put HTTPS in front of it for pages served over HTTPS; the link inside is encrypted and authenticated either way. |
 | `--passes` | Also serve devices not named with `--client`, if they hold a pass from the domain for each request. The node cannot tell who they are. |
 | `--witness <name>` | Run as a witness with this name, instead of a node. Run it where the nodes it watches have no power over it. |
 | `--log <origin>=<key>` | A log the witness accepts checkpoints for, as `kontor key` printed it. Repeat for each. |

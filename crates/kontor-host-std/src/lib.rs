@@ -25,6 +25,7 @@ mod http;
 mod secrets;
 mod sys;
 mod tls;
+mod websocket;
 
 pub use clock::{SystemMonotonicClock, SystemWallClock};
 pub use entropy::OsEntropy;
