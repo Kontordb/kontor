@@ -1210,8 +1210,9 @@ It may run statements, as the principal whose write fired it: reading its
 table's keyspace and those granted with `READ`, and writing in those
 granted with `WRITE`. What it reads of other keyspaces it reads as of now,
 outside the transaction, since a transaction is in one partition. It may
-reach the hosts granted with `NET`, through what the application gives the
-client (`Database::set_fetch`). Triggers that fire triggers go at most 8
+reach the hosts granted with `NET`, over `https` only, through what the
+application gives the client (`Database::set_fetch`), which must follow no
+redirects. Triggers that fire triggers go at most 8
 deep.
 
 Each call runs in a fresh instance of the module, with no clock and no

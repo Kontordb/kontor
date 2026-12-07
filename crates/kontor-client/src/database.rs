@@ -1585,6 +1585,9 @@ where
                     .collect();
                 self.write(&child, &follow).await?;
                 Box::pin(self.foreign(&child, &follow, depth)).await?;
+                // The child's triggers see what the cascade did, as they
+                // would a statement's changes.
+                Box::pin(self.fire(&child, &follow)).await?;
             }
         }
         Ok(())

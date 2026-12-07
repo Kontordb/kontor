@@ -213,6 +213,18 @@ fn only_granted_hosts_are_reached() {
         "https://api.example.com.evil.org/",
         "https://api.example.com@evil.org/",
         "api.example.com",
+        // Read by WHATWG parsers, as browsers and most libraries are, as
+        // URLs of evil.org.
+        "https:evil.org/x://api.example.com",
+        "https:/evil.org/x://api.example.com",
+        "https:\\evil.org\\x://api.example.com",
+        "https://evil.org\\@api.example.com/",
+        "https://api.example.com%2eevil.org/",
+        // Not https.
+        "http://api.example.com/v1",
+        "ftp://api.example.com/v1",
+        "https://api.example.com:/v1",
+        "https://api.example.com:80:80/v1",
     ] {
         assert!(
             matches!(ask(url), Err(ExtError::Denied(_))),
@@ -228,4 +240,38 @@ fn bad_requests_fail() {
         m.start("go", &[], Limits::default()),
         Err(ExtError::Failed(_))
     ));
+}
+
+/// A length a module gives, for its result or a request, is checked
+/// against its memory before anything is allocated: four gibibytes are
+/// refused, not allocated (which on 32-bit hosts would abort).
+#[test]
+fn lengths_beyond_memory_are_refused() {
+    let result = format!(
+        r#"(module {ALLOC}
+        (func (export "f") (param i32 i32) (result i64) i64.const 0xffffffff))"#
+    );
+    let r = pure(&result).start("f", &[Value::Text("x".into())], Limits::default());
+    assert!(matches!(r, Err(ExtError::Failed(_))), "{:?}", r.err());
+    let may = Capabilities {
+        net: vec!["api.example.com".into()],
+        ..Capabilities::default()
+    };
+    for import in ["run", "fetch"] {
+        let request = format!(
+            r#"(module
+              (import "kontor" "{import}" (func $ask (param i32 i32) (result i32)))
+              {ALLOC}
+              (func (export "go") (param i32 i32) (result i64)
+                i32.const 16 i32.const -1 call $ask i64.extend_i32_s))"#
+        );
+        let r = module(&request, &may)
+            .unwrap()
+            .start("go", &[], Limits::default());
+        assert!(
+            matches!(r, Err(ExtError::Failed(_))),
+            "{import}: {:?}",
+            r.err()
+        );
+    }
 }

@@ -405,6 +405,47 @@ fn triggers_can_refuse() {
     });
 }
 
+/// A row a foreign key deletes or changes fires its table's triggers, as a
+/// statement's would: a cascade does not go around them.
+#[test]
+fn cascades_fire_triggers() {
+    run(5, |mut db| async move {
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.parent (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.define(
+            "CREATE TABLE s.child (id INT PRIMARY KEY, \
+             parent INT REFERENCES s.parent (id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        )
+        .await
+        .unwrap();
+        db.run("INSERT INTO s.parent VALUES (1), (2)")
+            .await
+            .unwrap();
+        db.run("INSERT INTO s.child VALUES (10, 1)").await.unwrap();
+        let fixed = statement("SELECT 1");
+        let wat = trigger("run", &fixed, &Text("kept forever".into()));
+        let e = db.extension("keep", &wat, Capabilities::default()).await;
+        db.approve(&e).await;
+        db.define(
+            "CREATE TRIGGER keep AFTER UPDATE OR DELETE ON s.child FOR EACH ROW \
+             EXECUTE EXTENSION s.keep 'go'",
+        )
+        .await
+        .unwrap();
+        let why = Err(DbError::Query(QueryError::Extension("kept forever".into())));
+        assert_eq!(db.run("DELETE FROM s.parent WHERE id = 1").await, why);
+        assert_eq!(db.run("UPDATE s.parent SET id = 3 WHERE id = 1").await, why);
+        assert_eq!(
+            db.run("SELECT id, parent FROM s.child").await.unwrap(),
+            [[Int(10), Int(1)]]
+        );
+        // A parent without children is deleted.
+        db.run("DELETE FROM s.parent WHERE id = 2").await.unwrap();
+    });
+}
+
 struct Recorded(Rc<RefCell<Vec<String>>>);
 
 impl Fetch for Recorded {

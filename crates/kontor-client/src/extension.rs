@@ -42,7 +42,9 @@ pub use kontor_ext::{ExtError, Limits as ExtensionLimits};
 /// provides it; without one, triggers reach nothing.
 pub trait Fetch {
     /// Sends `body` to `url`, and gives the answer's body or why there is
-    /// none.
+    /// none. `url` is an `https` URL of a host the extension was granted,
+    /// in a form every parser reads alike. Follow no redirects: the host
+    /// they lead to was not granted.
     fn fetch<'a>(
         &'a self,
         url: &'a str,

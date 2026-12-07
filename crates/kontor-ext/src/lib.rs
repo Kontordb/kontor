@@ -153,18 +153,27 @@ impl fmt::Display for Suspend {
 
 impl wasmi::errors::HostError for Suspend {}
 
-/// The host part of a URL, without user, port or path.
+/// The host of an `https` URL, without its port or path: only a URL every
+/// parser reads the same way. The scheme must be `https://` itself, so
+/// that no parser takes another host from `https:host` or `https:/host`;
+/// the authority is a name of letters, digits, dots and hyphens, with an
+/// optional port, and nothing else (no user, no percent signs, no
+/// backslashes, which some parsers read as slashes).
 fn host_of(url: &str) -> Option<&str> {
-    let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
+    let scheme = url.get(..8)?;
+    if !scheme.eq_ignore_ascii_case("https://") || url.contains('\\') {
         return None;
     }
-    let host = match authority.rsplit_once(':') {
-        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => authority,
+    let rest = url.get(8..)?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest.get(..end)?;
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
     };
-    (!host.is_empty()).then_some(host)
+    let name = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
+    let digits = |p: &str| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit());
+    (!host.is_empty() && host.bytes().all(name) && port.is_none_or(digits)).then_some(host)
 }
 
 fn offset(n: i32) -> usize {
@@ -178,12 +187,16 @@ fn memory(caller: &Caller<'_, Host>) -> Result<Memory, wasmi::Error> {
     }
 }
 
+/// Reads a request in place, from the guest's memory: a length beyond it is
+/// refused before anything is allocated.
 fn read_request(caller: &Caller<'_, Host>, ptr: i32, len: i32) -> Result<Node, wasmi::Error> {
-    let mut bytes = vec![0; offset(len)];
-    memory(caller)?
-        .read(caller, offset(ptr), &mut bytes)
-        .map_err(|e| wasmi::Error::new(e.to_string()))?;
-    Node::decode(&bytes).map_err(|_| wasmi::Error::new("a request that is not CBOR"))
+    let memory = memory(caller)?;
+    let (ptr, len) = (offset(ptr), offset(len));
+    let bytes = ptr
+        .checked_add(len)
+        .and_then(|end| memory.data(caller).get(ptr..end))
+        .ok_or_else(|| wasmi::Error::new("a request beyond the module's memory"))?;
+    Node::decode(bytes).map_err(|_| wasmi::Error::new("a request that is not CBOR"))
 }
 
 fn deny(caller: &mut Caller<'_, Host>, what: String) -> wasmi::Error {
@@ -506,10 +519,14 @@ impl Run {
                     .get_memory(&*store, "memory")
                     .ok_or_else(|| ExtError::Export("memory".into()))?;
                 let len = usize::try_from(len).map_err(failed)?;
-                let mut bytes = vec![0; len];
                 let ptr = usize::try_from(ptr).map_err(failed)?;
-                memory.read(&*store, ptr, &mut bytes).map_err(failed)?;
-                let n = Node::decode(&bytes).map_err(|_| failed("a result that is not CBOR"))?;
+                // In place: a length beyond the memory is refused before
+                // anything is allocated.
+                let bytes = ptr
+                    .checked_add(len)
+                    .and_then(|end| memory.data(&*store).get(ptr..end))
+                    .ok_or_else(|| failed("a result beyond the module's memory"))?;
+                let n = Node::decode(bytes).map_err(|_| failed("a result that is not CBOR"))?;
                 Value::read(&n).map_err(|_| failed("a result that is not a value"))?
             }
             _ => return Err(failed("a result of another type")),
