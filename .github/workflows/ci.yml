@@ -176,6 +176,47 @@ jobs:
         working-directory: bindings/swift
         run: ../with-domain.py --bin ../../target/release -- swift test
 
+  android:
+    name: Kotlin on an Android emulator, with the Android Keystore
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Add the Android target
+        run: rustup target add x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bindings/uniffi-bindgen
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.11.1"
+      - name: Generate the Kotlin code
+        run: bindings/generate.sh
+      - name: Build the library for Android
+        run: |
+          cargo install --locked cargo-ndk
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t x86_64 -o bindings/kotlin/android/src/main/jniLibs build --release --locked -p kontor-ffi
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run the tests on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          script: gradle -p bindings/kotlin/android connectedCheck --stacktrace
+
   differential:
     name: Differential tests against PostgreSQL and SQLite
     runs-on: ubuntu-latest

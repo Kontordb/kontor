@@ -10,3 +10,7 @@
 /swift/Sources/Kontor/kontor_ffi.swift
 /swift/.build/
 /go/kontor.test
+/kotlin/android/build/
+/kotlin/android/.gradle/
+/kotlin/android/src/main/jniLibs/
+/kotlin/android/local.properties

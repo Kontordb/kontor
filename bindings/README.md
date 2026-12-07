@@ -13,6 +13,7 @@ sealed under (D-91).
 | Python | `python/kontor` | UniFFI | `python/test_walkthrough.py` |
 | Go | `go` | the C ABI, through cgo | `go/kontor_test.go` |
 | Kotlin (JVM) | `kotlin/src/kontor` | UniFFI, through JNA | `kotlin/test/Walkthrough.kt` |
+| Kotlin (Android) | `kotlin/android`, a Gradle library | UniFFI, through JNA | `kotlin/android/src/androidTest`, on an emulator |
 | Swift | `swift` (a Swift package) | UniFFI | `swift/Tests` |
 | JavaScript, TypeScript | `crates/kontor-web`, `web` | WebAssembly | `crates/kontor-web/src/tests.rs`, in Chrome |
 
