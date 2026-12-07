@@ -112,16 +112,21 @@ final class WalkthroughTests: XCTestCase {
         let service = "kontor.test.\(UUID())"
         let keys = KeychainKeystore(service: service)
         defer {
-            let all = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+            let all: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+            ]
             SecItemDelete(all as CFDictionary)
         }
+        let first: Data
         do {
-            XCTAssertEqual(try keys.load(name: "device"), Data())
+            first = try keys.load(name: "device")
         } catch KontorError.Failed(let reason) where reason.hasSuffix("-34018") {
             // errSecMissingEntitlement: a package's tests on the iOS simulator
             // run without a host app, so without a keychain of their own.
             throw XCTSkip("the Keychain needs a host app here: \(reason)")
         }
+        XCTAssertEqual(first, Data())
         try keys.replace(name: "device", secrets: Data([1, 2, 3]))
         try keys.replace(name: "device", secrets: Data([4]))
         XCTAssertEqual(try keys.load(name: "device"), Data([4]))
