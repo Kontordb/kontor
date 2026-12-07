@@ -103,6 +103,8 @@ Decision IDs (`D-n`) refer to the specification,
   `fetch`; `persist()` asks for persistent storage and says whether it was
   granted. JavaScript gets `Device.load`, `command`, `open`, `Domain.run`
   and `close`. The device's commands now run on any `kontor::Host`.
+- Witnesses and logs over HTTP allow any origin to read their answers
+  (CORS), so that a page can reach them (W14).
 - `kontor-server --websocket <address>` (W14): a node also takes links from
   browsers, as WebSockets whose binary messages carry the same TLS. The
   upgrade grants nothing; the clients a node accepts and the limits on

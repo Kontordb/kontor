@@ -117,6 +117,8 @@ fn a_body_can_wait_for_continue() {
     tcp.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(answer.ends_with("\r\n\r\ncba"));
+    // A page may read it.
+    assert!(answer.contains("\r\nAccess-Control-Allow-Origin: *\r\n"));
 }
 
 /// Serves `answer` once, as it is, to whoever connects.

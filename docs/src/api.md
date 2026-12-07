@@ -39,6 +39,8 @@ Each crate's own documentation says which parts of the
 | `kontor-host-std` | The capabilities on an operating system: files, entropy, clocks, TLS links, and HTTP. |
 | `kontor` | The library for applications: a device's domain, opened from its directory, and SQL on it. It is also the `kontor` program. |
 | `kontor-ffi` | The C ABI and the UniFFI interface, for other languages. |
+| `kontor-tls` | The node's TLS 1.3, run in the browser over a WebSocket. |
+| `kontor-web` | Kontor in the browser: the same device, on IndexedDB or OPFS, with keys sealed under a passkey. |
 | `kontor-server` | The programs: `kontor` and `kontor-server`. |
 | `kontor-kv` | The single-process engine: an encrypted, verified key-value store over untrusted block storage, and the tests of the whole system under simulation. |
 | `kontor-sim` | The deterministic simulator: seeded capabilities that inject faults. |
@@ -74,6 +76,43 @@ platform's keystore. Below the facade, `kontor_client::database::Database`
 runs statements against a `kontor_client::Client` for each domain; the
 `kontor` program (`crates/kontor/src/cli.rs`) shows that whole path, from
 keys to answers.
+
+## In a browser
+
+`kontor-web` builds, for `wasm32-unknown-unknown`, a module whose
+JavaScript API is the device's:
+
+```js
+import init, { Device, persist } from "./kontor_web.js";
+await init();
+if (!(await persist())) warn("this browser may clear Kontor's data");
+const device = await Device.load("alice", prf);
+await device.command(["key", "--log", "example.com/alice"]);
+const db = await device.open();
+const answer = await db.run("SELECT id, item FROM billing.orders WHERE id = $1", [7]);
+await db.close();
+```
+
+- **Keys.** `prf` is the 32-byte output of a passkey's WebAuthn PRF
+  extension. With it, the device's keys are sealed under it and kept;
+  without it (`undefined`), they live for the session only, and the
+  device must be set up again next time.
+- **Pages.** In a dedicated worker, pages are kept in the Origin Private
+  File System; on a page, in IndexedDB. Run Kontor in a worker where you
+  can; `device.release()` lets another worker open the same device.
+- **Persistence.** Call `persist()` from a page. If the browser refuses,
+  it may clear the device's data when space runs short, with any writes
+  made offline that no node has taken yet: tell the person.
+- **The node.** Give it as `<identity>@wss://<host>/<path>`: the node
+  takes WebSockets with `kontor-server --websocket <address>`, behind a
+  proxy that adds the browser's TLS. Inside, the browser and the node
+  speak the node's own TLS, so the proxy sees only ciphertext.
+- **Witnesses and logs** are reached over `fetch`, so they must be
+  served over HTTPS to an HTTPS page. `kontor-server` allows any origin
+  to read what they answer.
+- Commands that need files or processes, such as importing from SQLite,
+  loading an extension from a file or serving as a delegate, are for the
+  `kontor` program.
 
 ## The query representation
 

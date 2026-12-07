@@ -7,6 +7,11 @@
 //! ask, and a connection that lies can only fail to answer.
 //!
 //! One request per connection: each side says `Connection: close`.
+//!
+//! Every answer allows any origin (CORS), so that a page can read it: what a
+//! witness or a log serves is public and signed, and no request carries
+//! credentials. The requests a browser sends, a `GET` or a `POST` of bytes
+//! with no `Content-Type`, are simple requests that need no preflight.
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -111,7 +116,7 @@ fn exchange(tcp: Tcp, route: &Route, to: &SyncSender<Request>) -> io::Result<()>
     };
     let head = alloc::format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
         reason(status),
         body.len()
     );
