@@ -1369,7 +1369,11 @@ where
     /// Publishes the head of this domain's log as this client has seen it in
     /// a tiled transparency log (D-16, D-54), and checks that the log's
     /// checkpoint holds it and extends `seen`, the newest checkpoint of that
-    /// log that this domain kept, if any. Returns the checkpoint, to keep.
+    /// log that this domain kept, if any. Then it checks, as
+    /// [`compare`](Self::compare) does, every head of this domain that the
+    /// log took since `seen`, whichever client anchored it: so a node that
+    /// shows two clients two histories is caught once both have anchored.
+    /// Returns the checkpoint, to keep.
     pub async fn anchor(
         &mut self,
         log: &mut TileReader<impl Anchors>,
@@ -1380,7 +1384,20 @@ where
         Box::pin(self.catch_up()).await?;
         let entry = self.head_of_log(key).sign(key);
         let a = anchor::anchor(log, signers, entry.as_bytes(), seen).await;
-        a.map_err(anchor_error)
+        let a = a.map_err(anchor_error)?;
+        let size = a.checkpoint.size;
+        for i in seen.map_or(0, |s| s.size)..size {
+            let entry = log.entry(size, i).await.map_err(KvError::Io)?;
+            let entry = entry.ok_or(KvError::Rollback)?;
+            // Other domains' heads, and anything else, are not this one's.
+            let Ok(heard) = str::from_utf8(&entry) else {
+                continue;
+            };
+            if Head::open(heard, key.verifier()).is_some() {
+                Box::pin(self.compare(heard, key)).await?;
+            }
+        }
+        Ok(a)
     }
 
     /// Checks the head anchored as entry `index` of a tiled log against this

@@ -92,8 +92,8 @@ them, as with anyone who read them (D-119).
 | `--witness <name>=<identity>@<address>` | `init`, `recover`, `apply` | A Kontor witness, over a Kontor link. |
 | `--witness <verifier key>@<URL>` | `init`, `recover`, `apply` | Any witness that speaks the C2SP protocol over HTTP or HTTPS and knows the log. |
 | `--no-witness` | `init`, `recover`, `apply` | No witness. Rollbacks that the device has not seen itself go unnoticed. |
-| `--anchor <verifier key>@<URL>` | `init`, `tend` | A C2SP tiled transparency log to publish the log's head in, each time `tend` runs. Off unless given (D-16). The log's checkpoint is kept in the directory as `anchored`; the next one must extend it. |
-| `--anchor-witness <verifier key>` | `init`, `tend` | A witness that must have cosigned the anchor log's checkpoint. |
+| `--anchor <verifier key>@<URL>` | `init`, `tend` | A C2SP tiled transparency log to publish the log's head in, each time `tend` runs. Off unless given (D-16). The log's checkpoint is kept in the directory as `anchored`; the next one must extend it, and every head of the domain the log took since, whichever device anchored it, must be of the history this device has. |
+| `--anchor-witness <verifier key>` | `init`, `tend` | A witness that must have cosigned the anchor log's checkpoint. Required with `--anchor`: without one, the log alone could show each client a tree of its own. |
 | `--sqlite <file>` | `import` | Read from this SQLite file, with the `sqlite3` program. |
 | `--from <table>` | `import` | The SQLite table; by default, the Kontor table's name. |
 | `--listen <address>` | `serve` | Where the delegate takes statements. |

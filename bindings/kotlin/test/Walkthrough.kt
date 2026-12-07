@@ -92,5 +92,15 @@ fun main() {
     check(String(said.out).startsWith("--client ")) { String(said.out) }
     check(kept.keys == setOf("device")) { kept.keys.toString() }
     check(!java.io.File("$phone/device").exists())
+
+    // A keystore that throws what it likes fails the command, not the
+    // process.
+    val broken =
+        object : uniffi.kontor_ffi.Keystore {
+            override fun load(name: String): ByteArray = throw java.io.IOException("disk gone")
+
+            override fun replace(name: String, secrets: ByteArray): Unit = throw java.io.IOException("disk gone")
+        }
+    check(fails { Kontor.command(phone, listOf("members"), keystore = broken) } is KontorError)
     println("walkthrough: ok")
 }

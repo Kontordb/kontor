@@ -223,8 +223,8 @@ pub(crate) struct Device<H: Host> {
     node: Option<Peer>,
     witness: Option<(Verifier, Reach)>,
     /// The tiled log that heads are anchored in, its URL, and the witness
-    /// that must cosign its checkpoints, if one must.
-    anchor: Option<(Verifier, String, Option<Verifier>)>,
+    /// that must cosign its checkpoints.
+    anchor: Option<(Verifier, String, Verifier)>,
     /// Whether the node could be reached when the client was opened.
     online: core::cell::Cell<bool>,
     /// Whether this device is a delegate: it holds only the keys that
@@ -303,9 +303,14 @@ impl<H: Host> Device<H> {
         let anchor = set.get("anchor").map(|a| {
             let (vkey, url) = a.split_once('@').ok_or("--anchor")?;
             let log = Verifier::parse(vkey).ok_or("--anchor: not a verifier key")?;
-            let cosigner = set.get("anchor-witness").map(|w| Verifier::parse(w));
-            let cosigner = cosigner.map(|w| w.ok_or("--anchor-witness: not a verifier key"));
-            Ok::<_, &str>((log, url.to_owned(), cosigner.transpose()?))
+            // Without a witness, the log alone could show each client a
+            // tree of its own.
+            let cosigner = set
+                .get("anchor-witness")
+                .ok_or("--anchor needs --anchor-witness")?;
+            let cosigner =
+                Verifier::parse(cosigner).ok_or("--anchor-witness: not a verifier key")?;
+            Ok::<_, &str>((log, url.to_owned(), cosigner))
         });
         let anchor = anchor.transpose()?;
         if node.is_some() && witness.is_none() && !set.contains_key("no-witness") {
@@ -783,7 +788,7 @@ impl<H: Host> Device<H> {
         let Some((log, url, cosigner)) = &self.anchor else {
             return Ok(());
         };
-        let witnesses: Vec<Verifier> = cosigner.iter().cloned().collect();
+        let witnesses = [cosigner.clone()];
         let signers = Signers {
             log,
             witnesses: &witnesses,
@@ -800,10 +805,13 @@ impl<H: Host> Device<H> {
         let mut reader = TileReader::new(self.host.log(url)?);
         let a = Box::pin(c.anchor(&mut reader, &signers, &self.log, seen.as_ref())).await;
         let a = a.map_err(|e| match e {
-            KvError::Fork => {
-                "the anchor log forked: it does not extend what it showed before".into()
-            }
-            KvError::Rollback => "the anchor log lacks the head it took".into(),
+            KvError::Fork => "a fork: the anchor log does not extend what it showed \
+                before, or holds a head of this domain of another history than \
+                the node showed this device"
+                .into(),
+            KvError::Rollback => "the anchor log lacks the head it took, or holds a head \
+                of this domain the node withholds from this device"
+                .into(),
             e => Failure::from(e),
         })?;
         self.host.write("anchored", a.signed.as_bytes())?;

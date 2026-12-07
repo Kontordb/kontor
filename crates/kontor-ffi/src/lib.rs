@@ -129,6 +129,14 @@ impl core::fmt::Display for KontorError {
 
 impl core::error::Error for KontorError {}
 
+/// What a foreign keystore threw that is not a `KontorError`: an error like
+/// any other, not a panic (which aborts the process).
+impl From<uniffi::UnexpectedUniFFICallbackError> for KontorError {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Failed { reason: e.reason }
+    }
+}
+
 impl From<kontor::Error> for KontorError {
     fn from(e: kontor::Error) -> Self {
         Self::Failed {

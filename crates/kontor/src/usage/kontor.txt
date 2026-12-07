@@ -2,7 +2,7 @@ kontor key     --dir <directory> --log <name>
 kontor init    --dir <directory> --node <identity>@<address>
                (--witness <name>=<identity>@<address>
                 | --witness <verifier key>@<URL> | --no-witness)
-               [--anchor <verifier key>@<URL> [--anchor-witness <verifier key>]]
+               [--anchor <verifier key>@<URL> --anchor-witness <verifier key>]
 kontor sql     --dir <directory> [<statement>]
 kontor import  --dir <directory> <keyspace.table> < <CSV file>
 kontor import  --dir <directory> <keyspace.table> --sqlite <file> [--from <table>]

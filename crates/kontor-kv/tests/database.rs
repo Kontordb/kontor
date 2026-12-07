@@ -1908,8 +1908,14 @@ fn heads_are_anchored() {
             .add_checkpoint(&request, 1_800_000_000)
             .await;
         log.tiles().log.cosign(3, &answer.body);
+        log.tiles().seen = 3;
         let c = db.db.client(HOME).unwrap();
         let r = Box::pin(c.check_anchor(&mut log, &signers, index, &heads, None)).await;
+        assert_eq!(r.unwrap_err(), KvError::Fork);
+        // The next time this client anchors, it finds that head among those
+        // the log took since, though it never asked for it.
+        let c = db.db.client(HOME).unwrap();
+        let r = Box::pin(c.anchor(&mut log, &signers, &heads, Some(&second.checkpoint))).await;
         assert_eq!(r.unwrap_err(), KvError::Fork);
         // A checkpoint no witness cosigned is not enough.
         let strict = Signers {

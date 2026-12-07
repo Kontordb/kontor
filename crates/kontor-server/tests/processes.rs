@@ -482,7 +482,8 @@ fn heads_are_anchored_in_a_tiled_log() {
     let a = format!("{log_vkey}@http://{log_at}/");
     let said = kontor(&device, &["tend", "--anchor", &a], "").unwrap_err();
     assert!(said.contains("Unauthorized"), "{said}");
-    // Without a witness to need, the device still sees the fork.
+    // Without a witness to need, the device refuses to anchor: the log
+    // alone could show it a tree of its own.
     let settings = std::fs::read_to_string(device.join("settings")).unwrap();
     let kept: String = settings
         .lines()
@@ -490,15 +491,8 @@ fn heads_are_anchored_in_a_tiled_log() {
         .map(|l| format!("{l}\n"))
         .collect();
     std::fs::write(device.join("settings"), kept).unwrap();
-    let anchored = std::fs::read_to_string(device.join("anchored")).unwrap();
-    let unwitnessed = anchored
-        .lines()
-        .take(5)
-        .map(|l| format!("{l}\n"))
-        .collect::<String>();
-    std::fs::write(device.join("anchored"), unwitnessed).unwrap();
     let said = kontor(&device, &["tend", "--anchor", &a], "").unwrap_err();
-    assert!(said.contains("forked"), "{said}");
+    assert!(said.contains("--anchor needs --anchor-witness"), "{said}");
 }
 
 #[test]

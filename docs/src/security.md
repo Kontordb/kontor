@@ -222,9 +222,14 @@ transparency log, which `kontor-server --anchor` runs and witnesses cosign.
 The device reads the tiles itself and checks that the log's checkpoint holds
 the head (an RFC 9162 inclusion proof) and extends the checkpoint it kept
 from the time before (a consistency proof): a log that dropped or rewrote
-entries is caught, and `Client::check_anchor` lets any member check an
-anchored head against its own log, so a node that showed one device another
-history would have to keep that head out of a public log that others watch.
+entries is caught. Each time, the device also checks every head of its
+domain that the log took since, whichever device anchored it, against its
+own log: a node that shows two devices two histories is caught once both
+have anchored. A witness must cosign the log's checkpoints
+(`--anchor-witness`), since the log alone could show each device a tree of
+its own. With several witnesses and a quorum smaller than all of them, two
+trees can each gather a quorum if `2 × quorum − witnesses` of them cosign
+both.
 
 ## Post-quantum readiness
 

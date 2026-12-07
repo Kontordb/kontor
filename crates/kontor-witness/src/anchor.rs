@@ -161,9 +161,12 @@ pub struct Anchored {
 pub struct Signers<'a> {
     /// The log.
     pub log: &'a Verifier,
-    /// Its witnesses.
+    /// Its witnesses. One named twice counts once.
     pub witnesses: &'a [Verifier],
-    /// How many of them must have cosigned.
+    /// How many of them must have cosigned. Two checkpoints of two trees
+    /// can each have a quorum only if `2 * quorum - witnesses` of them
+    /// cosign both: with the quorum all of them, every witness would have
+    /// to lie.
     pub quorum: usize,
 }
 
@@ -176,7 +179,14 @@ impl Signers<'_> {
         let cosigned = self
             .witnesses
             .iter()
-            .filter(|w| w.cosigned(&text, lines).is_some())
+            .enumerate()
+            .filter(|(i, w)| {
+                !self
+                    .witnesses
+                    .get(..*i)
+                    .is_some_and(|before| before.contains(w))
+            })
+            .filter(|(_, w)| w.cosigned(&text, lines).is_some())
             .count();
         (cosigned >= self.quorum).then_some(cp)
     }

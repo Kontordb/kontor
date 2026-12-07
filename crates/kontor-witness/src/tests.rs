@@ -554,6 +554,17 @@ mod anchored {
             now(check(&mut r, &strict, 7, b"head 7", None)),
             Err(AnchorError::Unsigned)
         );
+        // The one that cosigned, named twice, counts once.
+        let twice = [two[0].clone(), two[0].clone()];
+        let twice = Signers {
+            log: &lv,
+            witnesses: &twice,
+            quorum: 2,
+        };
+        assert_eq!(
+            now(check(&mut r, &twice, 7, b"head 7", None)),
+            Err(AnchorError::Unsigned)
+        );
         // Another key signs nothing of this log's.
         let stranger = NoteKey::log("anchors.example/log", &[8; 32]).unwrap();
         let forged = Signers {
