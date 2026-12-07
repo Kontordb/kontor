@@ -38,8 +38,9 @@ every push; and AI red-team rounds on each new design (not audits).
   1.0.0 waits for has not happened.
 - **One storage node**, as before. It detects a node that cheats, but cannot
   outvote one.
-- **What browsers keep** of a device's storage, and for how long, is not yet
-  characterized; ask for persistent storage.
+- **Browsers may delete a device whole**, with the writes it queued: see
+  [what browsers keep](browsers.md). Safari does after seven days without
+  a visit.
 - **Packages** are on GitHub releases only, not on public registries.
 
 ## Next

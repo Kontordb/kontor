@@ -103,7 +103,9 @@ await db.close();
   can; `device.release()` lets another worker open the same device.
 - **Persistence.** Call `persist()` from a page. If the browser refuses,
   it may clear the device's data when space runs short, with any writes
-  made offline that no node has taken yet: tell the person.
+  made offline that no node has taken yet: tell the person. Safari may clear
+  it after seven days without a visit even then; see
+  [what browsers keep](browsers.md).
 - **The node.** Give it as `<identity>@wss://<host>/<path>`: the node
   takes WebSockets with `kontor-server --websocket <address>`, behind a
   proxy that adds the browser's TLS. Inside, the browser and the node

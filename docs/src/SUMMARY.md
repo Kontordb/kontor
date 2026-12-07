@@ -16,6 +16,7 @@
 - [SQL reference](sql.md)
 - [Command-line reference](cli.md)
 - [API documentation](api.md)
+- [What browsers keep](browsers.md)
 
 # How Kontor works
 
