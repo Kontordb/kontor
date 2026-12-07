@@ -75,5 +75,22 @@ fun main() {
     check(fails { k.run("SELECT 1") } is KontorError)
     check(fails { k.run("SELECT $1", Any()) } is IllegalArgumentException)
     check(fails { Kontor.open("$dir/none") } is KontorError)
+
+    // Setting a device up, with its secrets in memory.
+    check(String(Kontor.command(dir, listOf("members")).out).contains(" Admin"))
+    val kept = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+    val memory =
+        object : uniffi.kontor_ffi.Keystore {
+            override fun load(name: String) = kept[name] ?: ByteArray(0)
+
+            override fun replace(name: String, secrets: ByteArray) {
+                kept[name] = secrets
+            }
+        }
+    val phone = "$dir/../phone"
+    val said = Kontor.command(phone, listOf("key", "--log", "kontor.test/phone"), keystore = memory)
+    check(String(said.out).startsWith("--client ")) { String(said.out) }
+    check(kept.keys == setOf("device")) { kept.keys.toString() }
+    check(!java.io.File("$phone/device").exists())
     println("walkthrough: ok")
 }

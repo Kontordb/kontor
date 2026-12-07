@@ -13,6 +13,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 kontor = { path = "../kontor" }
+kontor-caps = { path = "../kontor-caps" }
 kontor-ir = { path = "../kontor-ir" }
 uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
 

@@ -37,6 +37,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use core::cell::RefCell;
 use core::net::SocketAddr;
 use std::io::{BufRead, Read as _, Write as _};
 use std::path::PathBuf;
@@ -44,7 +45,7 @@ use std::process::ExitCode;
 
 use crate::import::{self, Csv};
 use crate::{hex, key_bytes};
-use kontor_caps::{Entropy as _, IoError, PeerIdentity, SecretStore as _, WallClock as _};
+use kontor_caps::{Entropy as _, IoError, PeerIdentity, SecretStore, WallClock as _};
 use kontor_client::SignedIr;
 use kontor_client::database::{Answer, Database};
 use kontor_client::delegation::{Grant, ask, read_answer};
@@ -176,6 +177,10 @@ impl Peer {
 
 pub(crate) struct Options {
     dir: PathBuf,
+    /// Where the device's secrets are.
+    keys: Rc<dyn Keystore>,
+    /// Where the program reads and writes.
+    io: Rc<RefCell<Io>>,
     /// Options by name, for `init` to keep.
     set: BTreeMap<String, String>,
     /// Options for this run only, which are not kept.
@@ -185,12 +190,50 @@ pub(crate) struct Options {
 
 impl Options {
     /// The options of a device whose directory is `dir`, as it kept them.
-    pub(crate) fn at(dir: PathBuf) -> Self {
+    pub(crate) fn at(dir: PathBuf, keys: Option<Rc<dyn Keystore>>) -> Self {
         Self {
+            keys: keys.unwrap_or_else(|| Rc::new(Files(dir.clone()))),
+            io: Rc::new(RefCell::new(Io::std())),
             dir,
             set: BTreeMap::new(),
             import: BTreeMap::new(),
             words: Vec::new(),
+        }
+    }
+}
+
+/// Where a device keeps its secrets, by name: `device` (its own keys),
+/// `roots` (the domain's root keys) and `delegation` (the keys a delegate
+/// was given). By default they are files in the device's directory; on a
+/// phone, the platform's keystore (spec doc 17 W14).
+pub trait Keystore {
+    /// The secrets of that name.
+    fn open(&self, name: &str) -> Box<dyn SecretStore>;
+}
+
+/// Secrets in files in a directory, that only their user can read.
+pub struct Files(pub PathBuf);
+
+impl Keystore for Files {
+    fn open(&self, name: &str) -> Box<dyn SecretStore> {
+        Box::new(FileSecrets::new(self.0.join(name)))
+    }
+}
+
+/// Where the program reads its input and writes its output and warnings.
+pub(crate) struct Io {
+    pub(crate) input: Box<dyn BufRead>,
+    pub(crate) out: Box<dyn std::io::Write>,
+    pub(crate) err: Box<dyn std::io::Write>,
+}
+
+impl Io {
+    /// Standard input, output and error.
+    fn std() -> Self {
+        Self {
+            input: Box::new(std::io::BufReader::new(std::io::stdin())),
+            out: Box::new(std::io::stdout()),
+            err: Box::new(std::io::stderr()),
         }
     }
 }
@@ -230,9 +273,11 @@ fn options(args: impl Iterator<Item = String>) -> Result<Option<Options>, Failur
             Some(_) => return Err(format!("unknown option {a}").into()),
         }
     }
-    let dir = set.remove("dir").ok_or("--dir is required")?;
+    let dir: PathBuf = set.remove("dir").ok_or("--dir is required")?.into();
     Ok(Some(Options {
-        dir: dir.into(),
+        keys: Rc::new(Files(dir.clone())),
+        io: Rc::new(RefCell::new(Io::std())),
+        dir,
         set,
         import,
         words,
@@ -258,6 +303,8 @@ pub(crate) struct Device {
     /// Whether this device is a delegate: it holds only the keys that
     /// delegations gave it, and is in no group.
     delegate: bool,
+    keys: Rc<dyn Keystore>,
+    io: Rc<RefCell<Io>>,
 }
 
 #[expect(
@@ -268,7 +315,7 @@ impl Device {
     /// Makes the device's keys.
     fn create(o: &Options) -> Result<(), Failure> {
         std::fs::create_dir_all(&o.dir)?;
-        let mut store = FileSecrets::new(o.dir.join("device"));
+        let mut store = o.keys.open("device");
         if !store.load()?.is_empty() {
             return Err("there is a device already".into());
         }
@@ -292,7 +339,7 @@ impl Device {
 
     /// The device, with settings from before and those in `o`.
     pub(crate) fn load(o: &Options) -> Result<Self, Failure> {
-        let mut store = FileSecrets::new(o.dir.join("device"));
+        let mut store = o.keys.open("device");
         let secrets = Zeroizing::new(store.load()?);
         let damaged = || "no device here: run `kontor key`";
         let (transport, rest) = secrets.split_first_chunk().ok_or_else(damaged)?;
@@ -346,6 +393,8 @@ impl Device {
             anchor,
             online: core::cell::Cell::new(true),
             delegate: set.contains_key("delegate"),
+            keys: Rc::clone(&o.keys),
+            io: Rc::clone(&o.io),
         })
     }
 
@@ -375,8 +424,8 @@ impl Device {
         let link = link.with_pages();
         let node = Remote::connect(link).await?;
         let home = FileBlockStore::open(&self.dir.join("data"), node.page_size(), SLOTS)?;
-        let roots = FileSecrets::new(self.dir.join("roots"));
-        Ok((node, vec![home], Custody::stored(Box::new(roots))?))
+        let roots = self.keys.open("roots");
+        Ok((node, vec![home], Custody::stored(roots)?))
     }
 
     fn ask(&self, at: &Reach) -> Result<Asked, Failure> {
@@ -406,7 +455,9 @@ impl Device {
         let online = Box::pin(o.catch_up_or_offline()).await?;
         self.online.set(online);
         if !online {
-            warn("the node cannot be reached: reading what this device kept, and queueing writes");
+            self.warn(
+                "the node cannot be reached: reading what this device kept, and queueing writes",
+            );
             return Ok(o.check(None)?);
         }
         if let Some((known, at)) = &self.witness {
@@ -456,7 +507,7 @@ impl Device {
     /// This device's key for receiving delegations: kept as its seed, made
     /// the first time.
     fn delegation_key(&self) -> Result<(kem::DecapsKey, kem::EncapsKey), Failure> {
-        let mut store = FileSecrets::new(self.dir.join("delegation"));
+        let mut store = self.keys.open("delegation");
         let mut seed = Zeroizing::new(store.load()?);
         if seed.is_empty() {
             seed.resize(64, 0);
@@ -498,7 +549,7 @@ impl Device {
         let mut c = Box::pin(self.open()).await?;
         c.add_principal(&self.me, key, Role::Delegate).await?;
         self.attest(&mut c).await?;
-        say(&format!("added {}", hex(&id.to_bytes())))
+        self.say(&format!("added {}", hex(&id.to_bytes())))
     }
 
     /// Delegates a table's rows of some hours, and the tables' definitions,
@@ -578,7 +629,7 @@ impl Device {
             .append(true)
             .create(true)
             .open(self.dir.join("audit"))?;
-        say(&format!(
+        self.say(&format!(
             "{} {}",
             hex(&key.identity().to_bytes()),
             server.address()
@@ -611,7 +662,7 @@ impl Device {
         let signed = SignedIr::sign(&Versioned::new(s), &self.me, &mut e)?;
         let mut link = self.dial(peer)?;
         let answer = link.call(&ask(&signed, &[])).await?;
-        print(&read_answer(&answer)?)
+        self.print(&read_answer(&answer)?)
     }
 
     /// Sends the writes queued while offline, and says what became of them.
@@ -619,20 +670,22 @@ impl Device {
         let report = Box::pin(c.submit_tentative(&self.me, now()?, WINDOW)).await;
         for (t, outcome) in &report.settled {
             match outcome {
-                Outcome::Committed(_) => warn(&format!("queued write {} committed", t.id())),
-                Outcome::Aborted(e) => warn(&format!("queued write {} was refused: {e}", t.id())),
+                Outcome::Committed(_) => self.warn(&format!("queued write {} committed", t.id())),
+                Outcome::Aborted(e) => {
+                    self.warn(&format!("queued write {} was refused: {e}", t.id()))
+                }
                 Outcome::Discarded => {}
             }
         }
         for id in &report.expired {
-            warn(&format!(
+            self.warn(&format!(
                 "queued write {id} is older than 7 days: run `kontor resolve {id} submit` or `discard`"
             ));
         }
         match report.stopped {
             Some(KvError::Io(_)) => {
                 self.online.set(false);
-                warn("the node cannot be reached: queued writes stay queued");
+                self.warn("the node cannot be reached: queued writes stay queued");
                 Ok(())
             }
             Some(e) => Err(e.into()),
@@ -644,10 +697,10 @@ impl Device {
     async fn queued(&self) -> Result<(), Failure> {
         let c = Box::pin(self.open()).await?;
         let now = now()?;
-        say("id\tage\twrites")?;
+        self.say("id\tage\twrites")?;
         for t in c.tentative() {
             let hours = now.saturating_sub(t.queued()) / 3_600_000;
-            say(&format!("{}\t{hours} h\t{}", t.id(), t.writes().count()))?;
+            self.say(&format!("{}\t{hours} h\t{}", t.id(), t.writes().count()))?;
         }
         Ok(())
     }
@@ -666,9 +719,9 @@ impl Device {
         }
         let r = Box::pin(c.resolve_tentative(id, how, &self.me)).await?;
         match r.ok_or("there is no queued write with that number")?.1 {
-            Outcome::Committed(_) => say(&format!("queued write {id} committed")),
-            Outcome::Aborted(e) => say(&format!("queued write {id} was refused: {e}")),
-            Outcome::Discarded => say(&format!("queued write {id} dropped")),
+            Outcome::Committed(_) => self.say(&format!("queued write {id} committed")),
+            Outcome::Aborted(e) => self.say(&format!("queued write {id} was refused: {e}")),
+            Outcome::Discarded => self.say(&format!("queued write {id} dropped")),
         }
     }
 
@@ -690,12 +743,12 @@ impl Device {
         let present = Box::pin(c.check_holder(&code)).await?;
         c.confirm_holder(&self.me, present).await?;
         self.attest(&mut c).await?;
-        say(&format!("recovery code: {}", text.as_str()))
+        self.say(&format!("recovery code: {}", text.as_str()))
     }
 
     async fn recover(&self) -> Result<(), Failure> {
         let mut line = Zeroizing::new(String::new());
-        std::io::stdin().lock().read_line(&mut line)?;
+        self.io.borrow_mut().input.read_line(&mut line)?;
         let code = HolderKey::<S>::from_code(line.trim())?;
         let mut e = OsEntropy::open()?;
         let (secret, public) = kem::generate(&mut e)?;
@@ -747,7 +800,7 @@ impl Device {
         let other = id_of(&second);
         c.add_principal(&self.me, second, role).await?;
         self.attest(&mut c).await?;
-        say(&format!(
+        self.say(&format!(
             "added {} {}",
             hex(&id.to_bytes()),
             hex(&other.to_bytes())
@@ -758,7 +811,7 @@ impl Device {
         let c = Box::pin(self.open()).await?;
         for (id, p) in c.control().principals() {
             if p.revoked.is_none() {
-                say(&format!("{} {:?}", hex(&id.to_bytes()), p.role))?;
+                self.say(&format!("{} {:?}", hex(&id.to_bytes()), p.role))?;
             }
         }
         Ok(())
@@ -804,8 +857,7 @@ impl Device {
     /// log's checkpoint to check the next one against.
     #[expect(
         clippy::disallowed_methods,
-        clippy::print_stdout,
-        reason = "the composition root keeps its own settings (D-66), and says where the head is"
+        reason = "the composition root keeps its own settings (D-66)"
     )]
     async fn anchor(&self, c: &mut Me) -> Result<(), Failure> {
         let Some((log, url, cosigner)) = &self.anchor else {
@@ -837,8 +889,10 @@ impl Device {
             e => Failure::from(e),
         })?;
         std::fs::write(&kept, &a.signed)?;
-        println!("anchored as entry {} of {}", a.index, a.checkpoint.origin);
-        Ok(())
+        self.say(&format!(
+            "anchored as entry {} of {}",
+            a.index, a.checkpoint.origin
+        ))
     }
 
     /// Moves the tables that are being resealed (D-81).
@@ -858,7 +912,7 @@ impl Device {
     ) -> Result<(), Failure> {
         let failed = Box::pin(db.reseal_all(&self.me, [&self.me, &self.second])).await?;
         for (t, e) in failed {
-            say(&format!(
+            self.say(&format!(
                 "{}.{} is not resealed yet: {e}",
                 t.keyspace, t.name
             ))?;
@@ -897,7 +951,7 @@ impl Device {
         db.client(domain)?.approve_extension(&self.me, &ext).await?;
         let mut c = db.detach(domain).ok_or(KvError::Missing)?;
         self.attest(&mut c).await?;
-        say(&format!("added {name}, and approved it"))
+        self.say(&format!("added {name}, and approved it"))
     }
 
     /// Approves an extension that another admin added.
@@ -917,7 +971,7 @@ impl Device {
         db.client(domain)?.approve_extension(&self.me, &ext).await?;
         let mut c = db.detach(domain).ok_or(KvError::Missing)?;
         self.attest(&mut c).await?;
-        say(&format!("approved {name}"))
+        self.say(&format!("approved {name}"))
     }
 
     async fn forget(&self, kind: &str, who: &str) -> Result<(), Failure> {
@@ -934,7 +988,7 @@ impl Device {
             shredded = shredded.saturating_add(n);
         }
         if shredded == 0 {
-            say(&format!("no rows of {kind} {who}"))?;
+            self.say(&format!("no rows of {kind} {who}"))?;
         }
         let mut c = db.detach(domain).ok_or(KvError::Missing)?;
         self.attest(&mut c).await
@@ -958,10 +1012,7 @@ impl Device {
         let columns = t.schema.columns.clone();
         let sealed: Vec<String> = t.schema.sealed.clone();
         let (mut source, mut child, header) = match sqlite {
-            None => {
-                let stdin: Box<dyn BufRead> = Box::new(std::io::stdin().lock());
-                (Csv::new(stdin), None, true)
-            }
+            None => (Csv::new(self.take_input()), None, true),
             Some((file, from)) => {
                 let (out, child) = sqlite3(file, from, &columns)?;
                 (Csv::new(out), Some(child), false)
@@ -1043,7 +1094,7 @@ impl Device {
         }
         drop(load);
         read.map_err(|e| format!("{e} ({done} rows were imported before)"))?;
-        say(&format!("{done} rows"))?;
+        self.say(&format!("{done} rows"))?;
         let mut c = db.detach(domain).ok_or(KvError::Missing)?;
         self.attest(&mut c).await
     }
@@ -1059,9 +1110,12 @@ impl Device {
             self.execute(&mut db, s).await?;
         } else {
             let mut s = String::new();
-            for line in std::io::stdin().lock().lines() {
-                s.push_str(&line?);
+            let mut input = self.take_input();
+            let mut line = String::new();
+            while input.read_line(&mut line)? > 0 {
+                s.push_str(line.trim_end_matches(['\n', '\r']));
                 s.push('\n');
+                line.clear();
                 if s.trim_end().ends_with(';') {
                     self.execute(&mut db, &s).await?;
                     s.clear();
@@ -1082,12 +1136,12 @@ impl Device {
 
     async fn execute(&self, db: &mut Db, s: &str) -> Result<(), Failure> {
         match self.statement(db, s, &[]).await? {
-            Ran::Read(answer) => print(&answer),
+            Ran::Read(answer) => self.print(&answer),
             Ran::Wrote(answer) => {
                 if db.offline() {
-                    warn("queued: sent when the node can be reached");
+                    self.warn("queued: sent when the node can be reached");
                 }
-                print(&answer)
+                self.print(&answer)
             }
             Ran::Done => Ok(()),
         }
@@ -1219,19 +1273,6 @@ fn sqlite3(
     Ok((Box::new(std::io::BufReader::new(out)), child))
 }
 
-fn say(line: &str) -> Result<(), Failure> {
-    Ok(writeln!(std::io::stdout(), "{line}")?)
-}
-
-/// Tells the person something beside the output.
-#[expect(
-    clippy::print_stderr,
-    reason = "the composition root talks to its user"
-)]
-fn warn(line: &str) {
-    eprintln!("kontor: {line}");
-}
-
 /// The device's time, in milliseconds since the Unix epoch.
 pub(crate) fn now() -> Result<u64, Failure> {
     let t = SystemWallClock
@@ -1240,17 +1281,45 @@ pub(crate) fn now() -> Result<u64, Failure> {
     Ok(t.to_millis())
 }
 
-/// Prints columns separated by tabs.
-fn print(a: &Answer) -> Result<(), Failure> {
-    if a.columns.is_empty() {
-        return say(&format!("{} changed", a.changed));
+impl Device {
+    fn say(&self, line: &str) -> Result<(), Failure> {
+        Ok(writeln!(self.io.borrow_mut().out, "{line}")?)
     }
-    say(&a.columns.join("\t"))?;
-    for r in &a.rows {
-        let row: Vec<String> = r.iter().map(text).collect();
-        say(&row.join("\t"))?;
+
+    /// Writes bytes to the output.
+    fn write(&self, bytes: &[u8]) -> Result<(), Failure> {
+        Ok(self.io.borrow_mut().out.write_all(bytes)?)
     }
-    Ok(())
+
+    /// Tells the person something beside the output.
+    fn warn(&self, line: &str) {
+        let _ = writeln!(self.io.borrow_mut().err, "kontor: {line}");
+    }
+
+    /// The whole input.
+    fn input(&self) -> Result<Vec<u8>, Failure> {
+        let mut all = Vec::new();
+        self.io.borrow_mut().input.read_to_end(&mut all)?;
+        Ok(all)
+    }
+
+    /// The input, to read as it comes; nothing is left behind for others.
+    fn take_input(&self) -> Box<dyn BufRead> {
+        core::mem::replace(&mut self.io.borrow_mut().input, Box::new(std::io::empty()))
+    }
+
+    /// Prints columns separated by tabs.
+    fn print(&self, a: &Answer) -> Result<(), Failure> {
+        if a.columns.is_empty() {
+            return self.say(&format!("{} changed", a.changed));
+        }
+        self.say(&a.columns.join("\t"))?;
+        for r in &a.rows {
+            let row: Vec<String> = r.iter().map(text).collect();
+            self.say(&row.join("\t"))?;
+        }
+        Ok(())
+    }
 }
 
 fn text(v: &Value) -> String {
@@ -1275,19 +1344,18 @@ async fn run(o: Options) -> Result<(), Failure> {
     let d = Device::load(&o)?;
     match (command, word) {
         (Some("key"), None) => {
-            say(&format!(
+            d.say(&format!(
                 "--client {}",
                 hex(&d.key()?.identity().to_bytes())
             ))?;
             let name = d.log.verifier().name();
-            say(&format!("--log {name}={}", hex(&d.log.to_bytes())))
+            d.say(&format!("--log {name}={}", hex(&d.log.to_bytes())))
         }
         (Some("init"), None) => d.init().await,
         (Some("recover"), None) => d.recover().await,
-        (Some("apply"), None) => Ok(std::io::stdout().write_all(&d.apply().await?)?),
+        (Some("apply"), None) => d.write(&d.apply().await?),
         (Some("add"), Some(role @ ("admin" | "member"))) => {
-            let mut application = Vec::new();
-            std::io::stdin().lock().read_to_end(&mut application)?;
+            let application = d.input()?;
             let admin = role == "admin";
             let role = if admin { Role::Admin } else { Role::Member };
             d.add(role, &application).await
@@ -1306,17 +1374,14 @@ async fn run(o: Options) -> Result<(), Failure> {
                 let mut text = String::new();
                 match s {
                     Some(s) => text.push_str(s),
-                    None => {
-                        std::io::stdin().lock().read_to_string(&mut text)?;
-                    }
+                    None => text.push_str(str::from_utf8(&d.input()?)?),
                 }
                 d.ask_delegate(at, &text).await
             }
         },
-        (Some("offer"), None) => Ok(std::io::stdout().write_all(&d.offer()?)?),
+        (Some("offer"), None) => d.write(&d.offer()?),
         (Some("add"), Some("delegate")) => {
-            let mut offer = Vec::new();
-            std::io::stdin().lock().read_to_end(&mut offer)?;
+            let offer = d.input()?;
             d.add_delegate(&offer).await
         }
         (Some("delegate"), Some(table)) => {
@@ -1326,14 +1391,12 @@ async fn run(o: Options) -> Result<(), Failure> {
                 [_, back, ahead, w] if w == "write" => (hours(back)?, hours(ahead)?, true),
                 _ => return Err("use: delegate <keyspace.table> <hours back> <hours ahead> [write]".into()),
             };
-            let mut offer = Vec::new();
-            std::io::stdin().lock().read_to_end(&mut offer)?;
+            let offer = d.input()?;
             let keys = d.delegate(table, back, ahead, write, &offer).await?;
-            Ok(std::io::stdout().write_all(&keys)?)
+            d.write(&keys)
         }
         (Some("accept"), None) => {
-            let mut keys = Vec::new();
-            std::io::stdin().lock().read_to_end(&mut keys)?;
+            let keys = d.input()?;
             d.accept(&keys).await
         }
         (Some("serve"), None) => {
@@ -1359,6 +1422,49 @@ async fn run(o: Options) -> Result<(), Failure> {
             Err("use: key, init, sql, import, queued, resolve, forget, reseal, tend, recover, apply, add, members, remove, offer, delegate, accept, serve, extension or approve (see --help)".into())
         }
     }
+}
+
+/// Bytes written, kept for whoever asked.
+#[derive(Clone, Default)]
+struct Written(Rc<RefCell<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs one of the program's commands in this thread, as `kontor <args>
+/// --dir <dir>` would, with `input` for its standard input and the device's
+/// secrets in `keys`. Gives what it wrote, and its warnings.
+pub(crate) fn command(
+    dir: PathBuf,
+    args: &[String],
+    input: Vec<u8>,
+    keys: Option<Rc<dyn Keystore>>,
+) -> Result<(Vec<u8>, String), Failure> {
+    let at = dir.to_str().ok_or("the directory is not UTF-8")?;
+    let words = ["kontor"]
+        .into_iter()
+        .chain(args.iter().map(String::as_str));
+    let words = words.chain(["--dir", at]).map(String::from);
+    let mut o = options(words)?.ok_or("--help is for the program")?;
+    o.keys = keys.unwrap_or_else(|| Rc::new(Files(dir.clone())));
+    let (out, err) = (Written::default(), Written::default());
+    o.io = Rc::new(RefCell::new(Io {
+        input: Box::new(std::io::Cursor::new(input)),
+        out: Box::new(out.clone()),
+        err: Box::new(err.clone()),
+    }));
+    let r = Executor::new(Fifo).run(run(o));
+    r.ok().flatten().unwrap_or(Err("stalled".into()))?;
+    let warnings = String::from_utf8_lossy(&err.0.borrow()).into_owned();
+    Ok((out.0.take(), warnings))
 }
 
 #[expect(

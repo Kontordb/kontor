@@ -813,6 +813,7 @@ name = "kontor-ffi"
 version = "0.1.0"
 dependencies = [
  "kontor",
+ "kontor-caps",
  "kontor-ir",
  "uniffi",
 ]

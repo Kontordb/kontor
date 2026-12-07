@@ -76,4 +76,42 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertThrowsError(try k.run("SELECT $1", [1]))
         XCTAssertThrowsError(try Kontor.open(dir + "/none"))
     }
+
+    final class Memory: Keystore, @unchecked Sendable {
+        var kept: [String: Data] = [:]
+        let lock = NSLock()
+        func load(name: String) throws -> Data {
+            lock.lock(); defer { lock.unlock() }
+            return kept[name] ?? Data()
+        }
+        func replace(name: String, secrets: Data) throws {
+            lock.lock(); defer { lock.unlock() }
+            kept[name] = secrets
+        }
+    }
+
+    func testCommands() throws {
+        guard let dir = ProcessInfo.processInfo.environment["KONTOR_DIR"] else {
+            throw XCTSkip("KONTOR_DIR is not set: run under bindings/with-domain.py")
+        }
+        let members = try Kontor.command(dir, ["members"])
+        XCTAssertTrue(String(decoding: members.out, as: UTF8.self).contains(" Admin"))
+        let keys = Memory()
+        let phone = dir + "/../phone-swift"
+        let said = try Kontor.command(phone, ["key", "--log", "kontor.test/phone"], keystore: keys)
+        XCTAssertTrue(String(decoding: said.out, as: UTF8.self).hasPrefix("--client "))
+        XCTAssertEqual(Array(keys.kept.keys), ["device"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: phone + "/device"))
+    }
+
+    #if os(iOS)
+    func testKeychain() throws {
+        let keys = KeychainKeystore(service: "kontor.test.\(UUID())")
+        XCTAssertEqual(try keys.load(name: "device"), Data())
+        try keys.replace(name: "device", secrets: Data([1, 2, 3]))
+        try keys.replace(name: "device", secrets: Data([4]))
+        XCTAssertEqual(try keys.load(name: "device"), Data([4]))
+        XCTAssertEqual(try keys.load(name: "roots"), Data())
+    }
+    #endif
 }

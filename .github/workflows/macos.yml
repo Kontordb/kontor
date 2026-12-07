@@ -25,3 +25,42 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+
+  apple-bindings:
+    name: Swift on macOS and the iOS simulator
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Add the iOS simulator target
+        run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bindings/uniffi-bindgen
+      - name: Build the library and generate the bindings
+        run: bindings/generate.sh
+      - name: Build the library for the iOS simulator
+        run: cargo build --release --locked --target aarch64-apple-ios-sim -p kontor-ffi
+      - name: Swift on macOS
+        working-directory: bindings/swift
+        run: ../with-domain.py --bin ../../target/release -- swift test
+      # The simulator shares the Mac's network and files, so the node and
+      # the device's directory that with-domain.py sets up serve it too.
+      # xcodebuild hands TEST_RUNNER_* variables to the tests.
+      - name: Swift on the iOS simulator
+        working-directory: bindings/swift
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["devices"]
+          print(next(x["udid"] for k, v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")))')
+          scheme=$(xcodebuild -list -json | python3 -c '
+          import json, sys
+          s = json.load(sys.stdin)["workspace"]["schemes"]
+          print(next((x for x in s if x.endswith("-Package")), s[0]))')
+          ../with-domain.py --bin ../../target/release -- sh -c \
+            'TEST_RUNNER_KONTOR_DIR="$KONTOR_DIR" xcodebuild test -scheme "$0" -destination "id=$1"' "$scheme" "$device"

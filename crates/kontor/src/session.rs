@@ -16,7 +16,9 @@ use kontor_exec::{Executor, Fifo};
 use kontor_log::KvError;
 use kontor_types::DomainId;
 
-use crate::cli::{Db, Device, Failure, Options, Ran, now};
+use alloc::sync::Arc;
+
+use crate::cli::{self, Db, Device, Failure, Keystore, Options, Ran, now};
 
 pub use kontor_client::database::Answer;
 pub use kontor_ir::Value;
@@ -56,7 +58,9 @@ fn closed() -> Error {
     "the domain is closed".into()
 }
 
-/// A device's domain, open.
+/// A device's domain, open. Its work runs on the thread that calls it,
+/// which needs a large stack: several megabytes, more in debug builds.
+/// [`Shared`] runs it on a thread of its own with one.
 pub struct Kontor {
     device: Rc<Device>,
     db: Option<Db>,
@@ -76,7 +80,20 @@ impl Kontor {
     /// If there is no device there, or the node or the witness cannot be
     /// trusted.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, Error> {
-        let device = Rc::new(Device::load(&Options::at(dir.into()))?);
+        Self::open_with(dir, None)
+    }
+
+    /// Opens the domain as [`Kontor::open`] does, with the device's secrets
+    /// in `keys`: a phone's keystore, for one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Kontor::open`].
+    pub fn open_with(
+        dir: impl Into<PathBuf>,
+        keys: Option<Rc<dyn Keystore>>,
+    ) -> Result<Self, Error> {
+        let device = Rc::new(Device::load(&Options::at(dir.into(), keys))?);
         let mut exec = Executor::new(Fifo);
         let d = Rc::clone(&device);
         let out = exec.run(async move {
@@ -151,6 +168,70 @@ impl Kontor {
     }
 }
 
+/// What a command wrote.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Said {
+    /// Its output, as the program writes it to standard output.
+    pub out: Vec<u8>,
+    /// Its warnings, as the program writes them to standard error.
+    pub warnings: String,
+}
+
+/// Runs a command of the `kontor` program on the device in `dir`, in this
+/// thread: `["key", "--log", "example.com/alice"]`, `["init", "--node",
+/// ...]`, `["apply"]`, `["add", "member"]` with the application as `input`,
+/// and the others its help lists. `input` is what it would read from
+/// standard input. This is how a device is set up where there is no
+/// program to run, as on a phone, with its secrets in `keys`.
+///
+/// # Errors
+///
+/// What the program would have said before it stopped.
+pub fn command(
+    dir: impl Into<PathBuf>,
+    args: &[String],
+    input: Vec<u8>,
+    keys: Option<Arc<dyn Keystore + Send + Sync>>,
+) -> Result<Said, Error> {
+    let (dir, args) = (dir.into(), args.to_vec());
+    let said = on_own_thread(move || {
+        let keys = keys.map(|k| -> Rc<dyn Keystore> { Rc::new(Sent(k)) });
+        cli::command(dir, &args, input, keys).map_err(Error::from)
+    })?;
+    let (out, warnings) = said?;
+    Ok(Said { out, warnings })
+}
+
+/// The stack of the engine's own threads. A transaction's futures nest
+/// deep, more so in debug builds, and the threads that applications start
+/// on phones have small stacks.
+const STACK: usize = 32 << 20;
+
+/// Runs `f` on a thread of its own, with a stack of [`STACK`] bytes, and
+/// gives its result.
+fn on_own_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "D-114: the engine owns a thread, and the application's threads send it work"
+    )]
+    let t = std::thread::Builder::new()
+        .name("kontor".into())
+        .stack_size(STACK)
+        .spawn(f);
+    t.map_err(|e| Error(e.to_string()))?
+        .join()
+        .map_err(|_| Error::from("the engine's thread panicked"))
+}
+
+/// A keystore that other threads can share.
+struct Sent(Arc<dyn Keystore + Send + Sync>);
+
+impl Keystore for Sent {
+    fn open(&self, name: &str) -> Box<dyn kontor_caps::SecretStore> {
+        self.0.open(name)
+    }
+}
+
 /// Work for the engine's thread.
 type Job = Box<dyn FnOnce(&mut Kontor) + Send>;
 
@@ -168,6 +249,18 @@ impl Shared {
     ///
     /// As [`Kontor::open`], or if no thread can be started.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, Error> {
+        Self::open_with(dir, None)
+    }
+
+    /// Opens the domain as [`Kontor::open_with`] does, on a new thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`Kontor::open`], or if no thread can be started.
+    pub fn open_with(
+        dir: impl Into<PathBuf>,
+        keys: Option<Arc<dyn Keystore + Send + Sync>>,
+    ) -> Result<Self, Error> {
         let dir = dir.into();
         let (jobs, todo) = mpsc::channel::<Job>();
         let (ready, opened) = mpsc::channel();
@@ -177,8 +270,10 @@ impl Shared {
         )]
         let started = std::thread::Builder::new()
             .name("kontor".into())
+            .stack_size(STACK)
             .spawn(move || {
-                let mut k = match Kontor::open(dir) {
+                let keys = keys.map(|k| -> Rc<dyn Keystore> { Rc::new(Sent(k)) });
+                let mut k = match Kontor::open_with(dir, keys) {
                     Ok(k) => k,
                     Err(e) => {
                         let _ = ready.send(Err(e));

@@ -9,6 +9,11 @@
 // statement casts, as in CAST($1 AS DATE).
 import Foundation
 
+/// UniFFI's `command`, under a name the static method does not hide.
+private func Kontor_command(dir: String, args: [String], input: Data, keystore: Keystore?) throws -> Said {
+    try command(dir: dir, args: args, input: input, keystore: keystore)
+}
+
 /// Why a statement, or opening the domain, failed.
 public struct KontorFailure: Error, Equatable, CustomStringConvertible {
     /// What went wrong, in words.
@@ -38,9 +43,25 @@ public final class Kontor: @unchecked Sendable {
         }
     }
 
-    /// Opens the domain of the device in `dir`, which the `kontor` program set up.
-    public static func open(_ dir: String) throws -> Kontor {
-        try Kontor(lifted { try Domain.open(dir: dir) })
+    /// Opens the domain of the device in `dir`, which the `kontor` program (or
+    /// `command`) set up, with its secrets in `keystore` if given.
+    public static func open(_ dir: String, keystore: Keystore? = nil) throws -> Kontor {
+        try Kontor(lifted {
+            if let keys = keystore { return try Domain.openWith(dir: dir, keystore: keys) }
+            return try Domain.open(dir: dir)
+        })
+    }
+
+    /// Runs a command of the `kontor` program on the device in `dir`, such as
+    /// `["key", "--log", "example.com/alice"]`, with `input` as what it would
+    /// read. This is how an app sets a device up, with its secrets in
+    /// `keystore` (a `KeychainKeystore` on Apple platforms). Gives its output.
+    @discardableResult
+    public static func command(
+        _ dir: String, _ args: [String], input: Data = Data(), keystore: Keystore? = nil
+    ) throws -> (out: Data, warnings: String) {
+        let s = try lifted { try Kontor_command(dir: dir, args: args, input: input, keystore: keystore) }
+        return (s.out, s.warnings)
     }
 
     private func live() throws -> Domain {

@@ -13,7 +13,9 @@ pub mod import;
 mod session;
 
 #[cfg(any(unix, windows))]
-pub use session::{Answer, Error, Kontor, Shared, Value};
+pub use cli::{Files, Keystore};
+#[cfg(any(unix, windows))]
+pub use session::{Answer, Error, Kontor, Said, Shared, Value, command};
 
 use core::fmt::Write as _;
 

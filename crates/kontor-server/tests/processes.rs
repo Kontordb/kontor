@@ -733,3 +733,96 @@ fn applications_open_the_domain() {
     drop(server);
     assert!(kontor::Kontor::open(dir.join("nobody")).is_err());
 }
+
+/// Secrets in memory, as a phone's keystore would hold them.
+#[derive(Clone, Default)]
+struct Memory(alloc::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>);
+
+struct Entry(Memory, String);
+
+impl kontor_caps::SecretStore for Entry {
+    fn load(&mut self) -> Result<Vec<u8>, kontor_caps::IoError> {
+        Ok(self
+            .0
+            .0
+            .lock()
+            .unwrap()
+            .get(&self.1)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn replace(&mut self, secrets: &[u8]) -> Result<(), kontor_caps::IoError> {
+        self.0
+            .0
+            .lock()
+            .unwrap()
+            .insert(self.1.clone(), secrets.to_vec());
+        Ok(())
+    }
+}
+
+impl kontor::Keystore for Memory {
+    fn open(&self, name: &str) -> Box<dyn kontor_caps::SecretStore> {
+        Box::new(Entry(self.clone(), name.to_owned()))
+    }
+}
+
+#[test]
+fn a_device_is_set_up_without_the_program() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor-in-process");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let device = dir.join("phone");
+    let keys = Memory::default();
+    let store = || -> Option<alloc::sync::Arc<dyn kontor::Keystore + Send + Sync>> {
+        Some(alloc::sync::Arc::new(keys.clone()))
+    };
+    let words = |w: &[&str]| -> Vec<String> { w.iter().map(|s| (*s).to_owned()).collect() };
+
+    let said = kontor::command(
+        &device,
+        &words(&["key", "--log", "kontor.test/phone"]),
+        Vec::new(),
+        store(),
+    )
+    .unwrap();
+    let said = String::from_utf8(said.out).unwrap();
+    let client = said
+        .lines()
+        .find_map(|l| l.strip_prefix("--client "))
+        .unwrap();
+    let id = PeerIdentity::from_bytes(kontor_server::key_bytes(client).unwrap());
+    let server = node(&dir, "127.0.0.1:0", &[id]);
+    let init = words(&["init", "--node", &at(&server), "--no-witness"]);
+    let said = kontor::command(&device, &init, Vec::new(), store()).unwrap();
+    assert!(
+        String::from_utf8(said.out)
+            .unwrap()
+            .starts_with("recovery code: ")
+    );
+    // The secrets are in the keystore, not in the directory.
+    assert_eq!(
+        keys.0.lock().unwrap().keys().cloned().collect::<Vec<_>>(),
+        ["device", "roots"]
+    );
+    for name in ["device", "roots"] {
+        assert!(!device.join(name).exists(), "{name}");
+    }
+    let sql = words(&["sql"]);
+    let input = b"CREATE KEYSPACE app;\nCREATE TABLE app.t (id INT PRIMARY KEY);\nINSERT INTO app.t VALUES (1), (2);\nSELECT count(*) AS n FROM app.t;\n";
+    let said = kontor::command(&device, &sql, input.to_vec(), store()).unwrap();
+    assert_eq!(String::from_utf8(said.out).unwrap(), "2 changed\nn\n2\n");
+
+    let k = kontor::Shared::open_with(&device, store()).unwrap();
+    let a = k
+        .run("SELECT id FROM app.t ORDER BY id", Vec::new())
+        .unwrap();
+    assert_eq!(a.rows, [[kontor::Value::Int(1)], [kontor::Value::Int(2)]]);
+    drop(k);
+    // Without its keystore, the directory holds no device.
+    assert!(kontor::Kontor::open(&device).is_err());
+    let e = kontor::command(&device, &words(&["frobnicate"]), Vec::new(), store()).unwrap_err();
+    assert!(e.message().starts_with("use: "), "{e}");
+    drop(server);
+}

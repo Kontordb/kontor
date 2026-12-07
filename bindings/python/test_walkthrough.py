@@ -77,6 +77,36 @@ class Walkthrough(unittest.TestCase):
         with self.assertRaises(TypeError):
             k.run("SELECT $1", object())
 
+    def test_commands(self):
+        said = kontor.command(os.environ["KONTOR_DIR"], "members")
+        self.assertIn(b" Admin", said.out)
+
+        class Memory(kontor.Keystore):
+            def __init__(self):
+                self.kept = {}
+
+            def load(self, name):
+                return self.kept.get(name, b"")
+
+            def replace(self, name, secrets):
+                self.kept[name] = secrets
+
+        keys = Memory()
+        phone = os.path.join(os.environ["KONTOR_DIR"], "..", "phone")
+        said = kontor.command(phone, "key", "--log", "kontor.test/phone", keystore=keys)
+        self.assertTrue(said.out.startswith(b"--client "))
+        self.assertEqual(list(keys.kept), ["device"])
+        self.assertFalse(os.path.exists(os.path.join(phone, "device")))
+        with self.assertRaises(kontor.Error):
+            kontor.command(phone, "members")
+
+        class Broken(kontor.Keystore):
+            def load(self, name):
+                raise OSError("locked")
+
+        with self.assertRaises(kontor.Error):
+            kontor.command(phone, "members", keystore=Broken())
+
 
 if __name__ == "__main__":
     unittest.main()

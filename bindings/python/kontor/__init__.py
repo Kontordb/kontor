@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from . import kontor_ffi as _ffi
 
-__all__ = ["Answer", "Domain", "Error", "open"]
+__all__ = ["Answer", "Domain", "Error", "Keystore", "Said", "command", "open"]
 
 
 class Error(Exception):
@@ -85,9 +85,68 @@ class Domain:
         self.close()
 
 
-def open(dir):
-    """Opens the domain of the device in `dir`, which the `kontor` program set up."""
+class Keystore:
+    """Where a device keeps its secrets, if not in files in its directory.
+
+    Subclass it with `load(name) -> bytes` (empty if nothing was stored) and
+    `replace(name, secrets)`. Names are "device", "roots" and "delegation".
+    """
+
+    def load(self, name):
+        raise NotImplementedError
+
+    def replace(self, name, secrets):
+        raise NotImplementedError
+
+
+class _Keys(_ffi.Keystore):
+    """A Keystore, as UniFFI calls it: its failures become KontorError."""
+
+    def __init__(self, keys):
+        self._keys = keys
+
+    def load(self, name):
+        try:
+            return bytes(self._keys.load(name))
+        except Exception as e:
+            raise _ffi.KontorError.Failed(str(e)) from None
+
+    def replace(self, name, secrets):
+        try:
+            self._keys.replace(name, bytes(secrets))
+        except Exception as e:
+            raise _ffi.KontorError.Failed(str(e)) from None
+
+
+@dataclass
+class Said:
+    """What a command wrote: its output, and its warnings."""
+
+    out: bytes
+    warnings: str
+
+
+def command(dir, *args, input=b"", keystore=None):
+    """Runs a command of the `kontor` program on the device in `dir`.
+
+    For instance `command(dir, "key", "--log", "example.com/alice")`, or
+    `command(dir, "add", "member", input=application)`. This is how an
+    application sets a device up without the program.
+    """
+    keys = None if keystore is None else _Keys(keystore)
     try:
-        return Domain(_ffi.Domain.open(str(dir)))
+        s = _ffi.command(str(dir), [str(a) for a in args], bytes(input), keys)
+    except _ffi.KontorError.Failed as e:
+        raise Error(e.reason) from None
+    return Said(s.out, s.warnings)
+
+
+def open(dir, keystore=None):
+    """Opens the domain of the device in `dir`, which the `kontor` program
+    (or `command`) set up, with its secrets in `keystore` if given."""
+    try:
+        if keystore is None:
+            return Domain(_ffi.Domain.open(str(dir)))
+        return Domain(_ffi.Domain.open_with(str(dir), _Keys(keystore)))
     except _ffi.KontorError.Failed as e:
         raise Error(e.reason) from None

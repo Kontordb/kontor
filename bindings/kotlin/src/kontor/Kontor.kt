@@ -13,6 +13,7 @@ package kontor
 
 import uniffi.kontor_ffi.Cell
 import uniffi.kontor_ffi.KontorException
+import uniffi.kontor_ffi.Keystore
 import uniffi.kontor_ffi.Domain as Ffi
 
 /** Why a statement, or opening the domain, failed. */
@@ -21,13 +22,35 @@ class KontorError(reason: String) : Exception(reason)
 /** What a statement did: its columns, its rows, and how many rows it changed. */
 data class Answer(val columns: List<String>, val rows: List<List<Any?>>, val changed: Long)
 
+/** What a command wrote: its output, and its warnings. */
+class Said(val out: ByteArray, val warnings: String)
+
 /** A device's domain, open. Any thread may use it. */
 class Kontor private constructor(private var inner: Ffi?) : AutoCloseable {
     companion object {
         /** Opens the domain of the device in [dir], which the `kontor` program set up. */
-        fun open(dir: String): Kontor =
+        fun open(dir: String, keystore: Keystore? = null): Kontor =
             try {
-                Kontor(Ffi.open(dir))
+                Kontor(if (keystore == null) Ffi.open(dir) else Ffi.openWith(dir, keystore))
+            } catch (e: KontorException.Failed) {
+                throw KontorError(e.reason)
+            }
+
+        /**
+         * Runs a command of the `kontor` program on the device in [dir], such as
+         * `listOf("key", "--log", "example.com/alice")`, with [input] as what it
+         * would read. This is how an app sets a device up, with its secrets in
+         * [keystore] (an [AndroidKeystore] on Android).
+         */
+        fun command(
+            dir: String,
+            args: List<String>,
+            input: ByteArray = ByteArray(0),
+            keystore: Keystore? = null,
+        ): Said =
+            try {
+                val s = uniffi.kontor_ffi.command(dir, args, input, keystore)
+                Said(s.out, s.warnings)
             } catch (e: KontorException.Failed) {
                 throw KontorError(e.reason)
             }

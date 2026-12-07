@@ -155,6 +155,20 @@ impl Domain {
         Ok(Arc::new(Self(Shared::open(dir)?)))
     }
 
+    /// Opens the domain as `open` does, with the device's secrets in
+    /// `keystore` rather than in files in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// As `open`.
+    #[uniffi::constructor]
+    pub fn open_with(dir: String, keystore: Arc<dyn Keystore>) -> Result<Arc<Self>, KontorError> {
+        Ok(Arc::new(Self(Shared::open_with(
+            dir,
+            foreign(Some(keystore)),
+        )?)))
+    }
+
     /// Runs one statement, with values for its parameters (`$1`, `$2` and
     /// so on).
     ///
@@ -175,4 +189,86 @@ impl Domain {
     pub fn online(&self) -> Result<bool, KontorError> {
         Ok(self.0.online()?)
     }
+}
+
+/// Where a device keeps its secrets, as the application provides it: the
+/// Keychain on Apple platforms, the Android Keystore on Android. Names are
+/// `device`, `roots` and `delegation`; a name never stored loads as empty.
+#[uniffi::export(with_foreign)]
+pub trait Keystore: Send + Sync {
+    /// What was stored under `name` last, or nothing.
+    ///
+    /// # Errors
+    ///
+    /// If the keystore cannot be read.
+    fn load(&self, name: String) -> Result<Vec<u8>, KontorError>;
+
+    /// Replaces what is stored under `name`, as a whole.
+    ///
+    /// # Errors
+    ///
+    /// If the keystore cannot be written.
+    fn replace(&self, name: String, secrets: Vec<u8>) -> Result<(), KontorError>;
+}
+
+/// A foreign keystore, as the engine uses one.
+struct Foreign(Arc<dyn Keystore>);
+
+/// One name in a foreign keystore.
+struct Entry(Arc<dyn Keystore>, String);
+
+impl kontor_caps::SecretStore for Entry {
+    fn load(&mut self) -> Result<Vec<u8>, kontor_caps::IoError> {
+        self.0
+            .load(self.1.clone())
+            .map_err(|_| kontor_caps::IoError::Device)
+    }
+
+    fn replace(&mut self, secrets: &[u8]) -> Result<(), kontor_caps::IoError> {
+        self.0
+            .replace(self.1.clone(), secrets.to_vec())
+            .map_err(|_| kontor_caps::IoError::Device)
+    }
+}
+
+impl kontor::Keystore for Foreign {
+    fn open(&self, name: &str) -> Box<dyn kontor_caps::SecretStore> {
+        Box::new(Entry(Arc::clone(&self.0), name.to_owned()))
+    }
+}
+
+fn foreign(keys: Option<Arc<dyn Keystore>>) -> Option<Arc<dyn kontor::Keystore + Send + Sync>> {
+    keys.map(|k| -> Arc<dyn kontor::Keystore + Send + Sync> { Arc::new(Foreign(k)) })
+}
+
+/// What a command wrote.
+#[derive(Clone, PartialEq, Eq, Debug, uniffi::Record)]
+pub struct Said {
+    /// Its output, as the program writes it to standard output.
+    pub out: Vec<u8>,
+    /// Its warnings.
+    pub warnings: String,
+}
+
+/// Runs a command of the `kontor` program on the device in `dir`, as
+/// `kontor::command` does: `["key", "--log", "example.com/alice"]`,
+/// `["apply"]`, `["init", "--node", ...]` and the rest, with `input` as its
+/// standard input, and the device's secrets in `keystore` (or in files in
+/// `dir`).
+///
+/// # Errors
+///
+/// What the program would have said before it stopped.
+#[uniffi::export]
+pub fn command(
+    dir: String,
+    args: Vec<String>,
+    input: Vec<u8>,
+    keystore: Option<Arc<dyn Keystore>>,
+) -> Result<Said, KontorError> {
+    let said = kontor::command(dir, &args, input, foreign(keystore))?;
+    Ok(Said {
+        out: said.out,
+        warnings: said.warnings,
+    })
 }

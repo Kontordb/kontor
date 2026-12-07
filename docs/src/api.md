@@ -62,7 +62,15 @@ k.close()?;
 ```
 
 `kontor::Shared` is the same domain on a thread of its own, for programs
-whose threads all use it. Below the facade, `kontor_client::database::Database`
+whose threads all use it.
+
+Where there is no `kontor` program to run, as on a phone, `kontor::command`
+runs its commands in the application: `key`, `init`, `apply`, `add`,
+`recover` and the rest, with what they would read from standard input
+given as bytes, and what they write returned. A `kontor::Keystore` tells
+both where the device's secrets are (its keys, the domain's root keys and
+a delegate's keys): files in the device's directory by default, or the
+platform's keystore. Below the facade, `kontor_client::database::Database`
 runs statements against a `kontor_client::Client` for each domain; the
 `kontor` program (`crates/kontor/src/cli.rs`) shows that whole path, from
 keys to answers.

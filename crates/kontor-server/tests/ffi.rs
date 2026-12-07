@@ -182,3 +182,63 @@ fn c_runs_statements() {
         kontor_string_free(error);
     }
 }
+
+/// Secrets in memory, as an application's keystore would hold them.
+#[derive(Default)]
+struct Memory(std::sync::Mutex<alloc::collections::BTreeMap<String, Vec<u8>>>);
+
+impl kontor_ffi::Keystore for Memory {
+    fn load(&self, name: String) -> Result<Vec<u8>, KontorError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(&name)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn replace(&self, name: String, secrets: Vec<u8>) -> Result<(), KontorError> {
+        self.0.lock().unwrap().insert(name, secrets);
+        Ok(())
+    }
+}
+
+#[test]
+fn uniffi_sets_a_device_up() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("kontor-uniffi-setup");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let device = dir.join("phone").to_str().unwrap().to_owned();
+    let keys: alloc::sync::Arc<dyn kontor_ffi::Keystore> = alloc::sync::Arc::new(Memory::default());
+    let words = |w: &[&str]| -> Vec<String> { w.iter().map(|s| (*s).to_owned()).collect() };
+    let command = |w: &[&str]| {
+        kontor_ffi::command(
+            device.clone(),
+            words(w),
+            Vec::new(),
+            Some(alloc::sync::Arc::clone(&keys)),
+        )
+    };
+    let said = command(&["key", "--log", "kontor.test/phone"]).unwrap();
+    let said = String::from_utf8(said.out).unwrap();
+    let client = said
+        .lines()
+        .find_map(|l| l.strip_prefix("--client "))
+        .unwrap();
+    let id = kontor_caps::PeerIdentity::from_bytes(kontor_server::key_bytes(client).unwrap());
+    let server = node(&dir, "127.0.0.1:0", &[id]);
+    command(&["init", "--node", &at(&server), "--no-witness"]).unwrap();
+    assert!(!Path::new(&device).join("device").exists());
+    let d = Domain::open_with(device.clone(), alloc::sync::Arc::clone(&keys)).unwrap();
+    d.run("CREATE KEYSPACE app".into(), Vec::new()).unwrap();
+    let a = d
+        .run("SELECT 1 + $1".into(), vec![Cell::Int { value: 1 }])
+        .unwrap();
+    assert_eq!(a.rows, [[Cell::Int { value: 2 }]]);
+    assert!(Domain::open(device.clone()).is_err());
+    let Err(KontorError::Failed { reason }) = command(&["nonsense"]) else {
+        panic!("a command that does not exist ran");
+    };
+    assert!(reason.starts_with("use: "), "{reason}");
+}

@@ -80,6 +80,11 @@ Decision IDs (`D-n`) refer to the specification,
   `Cell`, `Answer`) for Python, Swift and Kotlin, and a C ABI
   (`include/kontor.h`, in SQLite's shape) for Go. The `kontor` program
   moved into the `kontor` crate; `kontor-server` still builds it.
+- Setting a device up from an application (W14): `kontor::command` runs the
+  program's commands in-process on a thread of its own, with their input
+  and output as bytes, and `kontor::Keystore` puts the device's secrets
+  where the platform keeps secrets instead of in files
+  (`Kontor::open_with`, `Shared::open_with`).
 - Windows and Linux on ARM64 (W14). The capabilities on an operating
   system build on Windows: positioned reads and writes, `ProcessPrng` for
   randomness, and files that take their directory's access list. The CI
