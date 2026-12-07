@@ -247,6 +247,47 @@ Decision IDs (`D-n`) refer to the specification,
 - `kontor forget` takes a data subject named by a UUID. It tried only text
   and integers, so such a subject seemed to have no rows.
 
+Found by a red-team review of M2 (agents, not an audit), each confirmed by
+a test that failed first:
+
+- **Delegated statements** are signed with their parameters, for one
+  domain and one delegate, with a time and a nonce: a delegate refuses
+  one that is stale, early, or seen before. A statement's values could be
+  changed, and it could be replayed or sent to another delegate.
+- **Offline writes.** A node could steer a writer's clock, and so its
+  window: the client now refuses a node whose time is more than 10
+  minutes from its own. A refused write that the log held was reported
+  aborted; it is now reported committed. Queued writes are sealed on the
+  device, each under a key of its own that is dropped once the write is
+  settled; they were kept in plaintext.
+- **Delegates** relay only a member's mergeable writes, not their own.
+- **Extensions.** A host given as `https:evil.com/x://good.example` passed
+  the grant check; URLs are now read strictly. A module could make the
+  host allocate a length it chose before it was checked. Cascades of
+  foreign keys skip no triggers. Results are the same on every client:
+  growing memory past the limit fails the call rather than giving -1, and
+  fuel no longer depends on earlier calls. The triggers a statement fires
+  ask the host at most 10,000 times. A trigger's extension must be of its
+  table's keyspace, and a dropped extension cannot come back as it was. A
+  statement given up on while its trigger waits for a host leaves no
+  transaction open.
+- **Anchoring.** A device compares every head of its domain that the log
+  took since its last check, whichever device anchored it; `--anchor`
+  needs a witness to cosign the log; a witness named twice counts once.
+- **Releases** are built only from tags on `master`; the signing key is a
+  secret of a `release` environment that only the publishing job sees;
+  the reproducibility check compares what is shipped; the SBOM tool is
+  pinned; actions are pinned by commit.
+- **The library.** A UniFFI keystore that fails gives an error rather than
+  aborting. Closing a shared domain waits until it is closed and its last
+  check with the witness is done. One engine at a time has a device's
+  directory: a second says the device is in use.
+- **The browser.** Secrets are saved before the pages written after them;
+  two stores over one storage no longer write over each other; a device
+  loads its pages from where it kept them; sealed secrets are bound to
+  their device; and a device sealed under a passkey does not load without
+  it.
+
 ### Changed
 
 - Index names are unique in their keyspace, not only in their table, so
