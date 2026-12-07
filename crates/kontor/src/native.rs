@@ -297,11 +297,14 @@ impl Io {
 }
 
 /// The options, with `--dir` taken out, or `None` when help was asked for.
+/// A command's options, and the lock on its device's directory.
+type Command = (Options<Native>, Option<std::fs::File>);
+
 fn options(
     args: impl Iterator<Item = String>,
     keys: Option<Rc<dyn Keystore>>,
     io: Io,
-) -> Result<Option<Options<Native>>, Failure> {
+) -> Result<Option<Command>, Failure> {
     let mut words: Vec<String> = args.skip(1).collect();
     if words.iter().any(|a| a == "--help" || a == "-h") {
         return Ok(None);
@@ -313,8 +316,17 @@ fn options(
         .ok_or("--dir needs a value")?
         .into();
     words.drain(at..at.saturating_add(2));
+    // A device being made has no directory yet; one that has is locked
+    // while the command runs, as while a domain is open.
+    let lock = dir
+        .is_dir()
+        .then(|| crate::session::lock(&dir))
+        .transpose()?;
     let keys = keys.unwrap_or_else(|| Rc::new(Files(dir.clone())));
-    Ok(Some(Options::new(Native::new(dir), keys, io, words)?))
+    Ok(Some((
+        Options::new(Native::new(dir), keys, io, words)?,
+        lock,
+    )))
 }
 
 /// Runs one of the program's commands in this thread, as `kontor <args>
@@ -347,7 +359,7 @@ pub fn main() -> ExitCode {
     let r = options(std::env::args(), None, Io::std())
         .map_err(|e| Failure::from(format!("{e} (see --help)")))
         .and_then(|o| {
-            let Some(o) = o else {
+            let Some((o, _lock)) = o else {
                 return Ok(std::io::stdout().write_all(USAGE.as_bytes())?);
             };
             let r = Executor::new(Fifo).run(cli::run(o));

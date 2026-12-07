@@ -651,6 +651,9 @@ fn applications_open_the_domain() {
     // One engine at a time: a second open of the device is refused.
     let twice = kontor::Kontor::open(&device).err().unwrap();
     assert!(twice.message().contains("in use"), "{}", twice.message());
+    // Nor does the program run on it meanwhile.
+    let program = kontor(&device, &["members"], "").unwrap_err();
+    assert!(program.contains("in use"), "{program}");
     k.run("CREATE KEYSPACE app", &[]).unwrap();
     k.run("CREATE TABLE app.t (id INT PRIMARY KEY, name TEXT)", &[])
         .unwrap();
