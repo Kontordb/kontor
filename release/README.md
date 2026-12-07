@@ -25,10 +25,21 @@ gh api -X PUT repos/Kontordb/kontor/environments/release
 gh secret set MINISIGN_SECRET_KEY -R Kontordb/kontor --env release < kontor-release.key
 ```
 
-Then, in the repository's settings, give the `release` environment a
-required reviewer and limit it to tags `v*`: only a release someone approved
-can use the key, and a workflow on another branch cannot read it. The key
-has no password (`-W`), as the workflow signs unattended, so the secret
-alone signs.
+Then limit the `release` environment to tags `v*`, so that a workflow on a
+branch cannot read the key:
+
+```text
+gh api -X PUT repos/Kontordb/kontor/environments/release \
+  -F 'deployment_branch_policy[protected_branches]=false' \
+  -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST repos/Kontordb/kontor/environments/release/deployment-branch-policies \
+  -f name='v*' -f type=tag
+```
+
+Where the plan allows it, give the environment a required reviewer too.
+Kontordb/kontor's does not, for a private repository: pushing a tag `v*`
+is the approval, and whoever may push tags can publish a signed release.
+The key has no password (`-W`), as the workflow signs unattended, so the
+secret alone signs.
 
 Commit `minisign.pub` here; keep `kontor-release.key` offline.
