@@ -237,6 +237,12 @@ fn uniffi_sets_a_device_up() {
         .unwrap();
     assert_eq!(a.rows, [[Cell::Int { value: 2 }]]);
     assert!(Domain::open(device.clone()).is_err());
+    // While the domain is open, nothing else writes the device's directory.
+    let Err(KontorError::Failed { reason }) = command(&["members"]) else {
+        panic!("a command ran while the domain was open");
+    };
+    assert!(reason.contains("in use"), "{reason}");
+    drop(d);
     let Err(KontorError::Failed { reason }) = command(&["nonsense"]) else {
         panic!("a command that does not exist ran");
     };

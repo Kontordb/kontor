@@ -64,7 +64,12 @@ k.close()?;
 ```
 
 `kontor::Shared` is the same domain on a thread of its own, for programs
-whose threads all use it.
+whose threads all use it; closing or dropping it waits until the domain is
+closed and its last check with the witness done.
+
+One engine at a time has a device's directory: while a domain is open, it
+holds a lock on the file `lock` there, and opening the domain again, or
+running a `kontor` command on the device, says the device is in use.
 
 Where there is no `kontor` program to run, as on a phone, `kontor::command`
 runs its commands in the application: `key`, `init`, `apply`, `add`,

@@ -648,6 +648,9 @@ fn applications_open_the_domain() {
 
     let mut k = kontor::Kontor::open(&device).unwrap();
     assert!(k.online());
+    // One engine at a time: a second open of the device is refused.
+    let twice = kontor::Kontor::open(&device).err().unwrap();
+    assert!(twice.message().contains("in use"), "{}", twice.message());
     k.run("CREATE KEYSPACE app", &[]).unwrap();
     k.run("CREATE TABLE app.t (id INT PRIMARY KEY, name TEXT)", &[])
         .unwrap();

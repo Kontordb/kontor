@@ -63,6 +63,33 @@ pub struct Kontor {
     domain: Option<Domain<Native>>,
     online: bool,
     exec: Executor<Fifo>,
+    /// The device's directory, locked while the domain is open: one engine
+    /// at a time writes its pages.
+    _lock: std::fs::File,
+}
+
+/// Locks the device's directory, or says another holds it.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the composition root keeps its own settings (D-66)"
+)]
+pub(crate) fn lock(dir: &std::path::Path) -> Result<std::fs::File, Error> {
+    if !dir.is_dir() {
+        return Err(Error::from("there is no device in that directory"));
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .map_err(|e| Error(e.to_string()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::from(
+            "the device is in use: its domain is open elsewhere",
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(Error(e.to_string())),
+    }
 }
 
 impl Kontor {
@@ -91,6 +118,7 @@ impl Kontor {
         keys: Option<Rc<dyn Keystore>>,
     ) -> Result<Self, Error> {
         let dir = dir.into();
+        let lock = lock(&dir)?;
         let keys = keys.unwrap_or_else(|| Rc::new(Files(dir.clone())));
         let mut exec = Executor::new(Fifo);
         let out = exec.run(Domain::open(Native::new(dir), keys));
@@ -101,6 +129,7 @@ impl Kontor {
             online: domain.online(),
             domain: Some(domain),
             exec,
+            _lock: lock,
         })
     }
 
@@ -216,9 +245,39 @@ impl Keystore for Sent {
 type Job = Box<dyn FnOnce(&mut Kontor) + Send>;
 
 /// A domain open on a thread of its own, which any thread can send
-/// statements to. Dropping it closes the domain.
+/// statements to. Dropping it closes the domain, and waits until it is.
 pub struct Shared {
-    jobs: mpsc::Sender<Job>,
+    jobs: Option<mpsc::Sender<Job>>,
+    thread: Option<std::thread::JoinHandle<Result<(), Error>>>,
+}
+
+impl Shared {
+    /// Closes the domain, as [`Kontor::close`] does, and waits until it is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Kontor::close`], or if the domain's thread stopped.
+    pub fn close(mut self) -> Result<(), Error> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Result<(), Error> {
+        drop(self.jobs.take());
+        match self.thread.take() {
+            Some(t) => t.join().map_err(|_| closed())?,
+            None => Ok(()),
+        }
+    }
+
+    fn jobs(&self) -> Result<&mpsc::Sender<Job>, Error> {
+        self.jobs.as_ref().ok_or_else(closed)
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
 
 impl Shared {
@@ -257,18 +316,21 @@ impl Shared {
                     Ok(k) => k,
                     Err(e) => {
                         let _ = ready.send(Err(e));
-                        return;
+                        return Ok(());
                     }
                 };
                 let _ = ready.send(Ok(()));
                 while let Ok(job) = todo.recv() {
                     job(&mut k);
                 }
-                let _ = k.close();
+                k.close()
             });
-        started.map_err(|e| Error(e.to_string()))?;
+        let thread = started.map_err(|e| Error(e.to_string()))?;
         opened.recv().map_err(|_| closed())??;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs: Some(jobs),
+            thread: Some(thread),
+        })
     }
 
     /// Runs one statement, as [`Kontor::run`] does.
@@ -282,7 +344,7 @@ impl Shared {
         let job: Job = Box::new(move |k| {
             let _ = answer.send(k.run(&sql, &params));
         });
-        self.jobs.send(job).map_err(|_| closed())?;
+        self.jobs()?.send(job).map_err(|_| closed())?;
         answered.recv().map_err(|_| closed())?
     }
 
@@ -296,7 +358,7 @@ impl Shared {
         let job: Job = Box::new(move |k| {
             let _ = answer.send(k.online());
         });
-        self.jobs.send(job).map_err(|_| closed())?;
+        self.jobs()?.send(job).map_err(|_| closed())?;
         answered.recv().map_err(|_| closed())
     }
 }

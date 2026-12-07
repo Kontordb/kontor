@@ -326,6 +326,11 @@ pub(crate) fn command(
     input: Vec<u8>,
     keys: Option<Rc<dyn Keystore>>,
 ) -> Result<(Vec<u8>, String), Failure> {
+    // A device being made has no directory yet; one that has is locked.
+    let _lock = dir
+        .is_dir()
+        .then(|| crate::session::lock(&dir))
+        .transpose()?;
     let keys = keys.unwrap_or_else(|| Rc::new(Files(dir.clone())));
     let run = crate::domain::command(Native::new(dir), keys, args.to_vec(), input);
     let r = Executor::new(Fifo).run(run);
