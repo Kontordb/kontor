@@ -87,10 +87,10 @@ fn uniffi_runs_statements() {
         changed: 0,
     };
     assert_eq!(a, want);
-    let Err(KontorError::Failed { message }) = run("SELEC", Vec::new()) else {
+    let Err(KontorError::Failed { reason }) = run("SELEC", Vec::new()) else {
         panic!("a statement that does not parse ran");
     };
-    assert!(!message.is_empty());
+    assert!(!reason.is_empty());
     assert!(Domain::open(device.join("none").to_str().unwrap().into()).is_err());
 }
 

@@ -141,5 +141,23 @@ the statement casts, as in `CAST($1 AS DATE)`.
   shape: `kontor_open`, `kontor_params_*` to bind values, `kontor_run`, and
   `kontor_answer_*` to read the answer cell by cell.
 
-The packages for each language, and TypeScript and JavaScript through
-WebAssembly, follow in M2 (W13).
+The wrappers for each language are in `bindings/` (its README says how to
+build and test them):
+
+```python
+import kontor
+with kontor.open("/home/me/.kontor") as k:
+    k.run("INSERT INTO shop.customers VALUES ($1, $2, $3)", 3, "lin@example.com", "SG")
+    print(k.run("SELECT email FROM shop.customers WHERE country = $1", "SG").rows)
+```
+
+```go
+k, err := kontor.Open("/home/me/.kontor")
+if err != nil { return err }
+defer k.Close()
+a, err := k.Run("SELECT email FROM shop.customers WHERE country = $1", "SG")
+```
+
+Kotlin has `Kontor.open(dir).use { k -> k.run(sql, params...) }`, and Swift
+`try Kontor.open(dir).run(sql, params...)`. TypeScript and JavaScript come
+with the engine for browsers, Node and Deno (W14).

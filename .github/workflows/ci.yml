@@ -81,6 +81,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
+  bindings:
+    name: Python, Go, Kotlin and Swift run the walkthrough
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bindings/uniffi-bindgen
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build the library and generate the bindings
+        run: bindings/generate.sh
+      - name: Python
+        working-directory: bindings/python
+        run: ../with-domain.py --bin ../../target/release -- python3 -m unittest -v test_walkthrough
+      - name: Go
+        working-directory: bindings/go
+        run: ../with-domain.py --bin ../../target/release -- go test -count=1 -v ./...
+      - name: Kotlin
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/kotlinc.zip" https://github.com/JetBrains/kotlin/releases/download/v2.2.0/kotlin-compiler-2.2.0.zip
+          unzip -q "$RUNNER_TEMP/kotlinc.zip" -d "$RUNNER_TEMP"
+          curl -sSfL -o "$RUNNER_TEMP/jna.jar" https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.17.0/jna-5.17.0.jar
+          export PATH="$RUNNER_TEMP/kotlinc/bin:$PATH" JNA="$RUNNER_TEMP/jna.jar"
+          bindings/with-domain.py --bin target/release -- bindings/kotlin/run-test.sh
+      - name: Swift
+        working-directory: bindings/swift
+        run: ../with-domain.py --bin ../../target/release -- swift test
+
   differential:
     name: Differential tests against PostgreSQL and SQLite
     runs-on: ubuntu-latest

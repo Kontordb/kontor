@@ -1,0 +1,13 @@
+# UniFFI's binding generator, kept out of the workspace: it runs when the
+# bindings are generated and is never linked into Kontor, so cargo-vet and
+# cargo-deny do not cover its dependencies (as with fuzz/ and bench/).
+[package]
+name = "uniffi-bindgen"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+uniffi = { version = "=0.33.0", features = ["cli"] }
+
+[workspace]

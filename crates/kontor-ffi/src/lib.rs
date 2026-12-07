@@ -113,15 +113,16 @@ impl From<kontor::Answer> for Answer {
 pub enum KontorError {
     /// It failed, for the reason given.
     Failed {
-        /// What went wrong, in words.
-        message: String,
+        /// What went wrong, in words. (Not `message`, which Kotlin's
+        /// exceptions have already.)
+        reason: String,
     },
 }
 
 impl core::fmt::Display for KontorError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Failed { message } => f.write_str(message),
+            Self::Failed { reason } => f.write_str(reason),
         }
     }
 }
@@ -131,7 +132,7 @@ impl core::error::Error for KontorError {}
 impl From<kontor::Error> for KontorError {
     fn from(e: kontor::Error) -> Self {
         Self::Failed {
-            message: e.message().to_owned(),
+            reason: e.message().to_owned(),
         }
     }
 }

@@ -80,6 +80,10 @@ Decision IDs (`D-n`) refer to the specification,
   `Cell`, `Answer`) for Python, Swift and Kotlin, and a C ABI
   (`include/kontor.h`, in SQLite's shape) for Go. The `kontor` program
   moved into the `kontor` crate; `kontor-server` still builds it.
+- Bindings for Python, Go, Kotlin and Swift (W13, D-20, D-61), in
+  `bindings/`: thin wrappers over `kontor-ffi`, each running the same
+  walkthrough against a real node in the CI's new `bindings` job.
+  `bindings/generate.sh` builds the library and generates the UniFFI code.
 - Extensions (W10, D-34, D-35, D-39): WebAssembly modules compute
   functions in queries, policies, checks and index keys, and run as
   triggers after rows change. They run in an interpreter (wasmi) that is

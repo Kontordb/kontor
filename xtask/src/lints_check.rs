@@ -37,11 +37,12 @@ pub fn check(manifests: &[SourceFile]) -> Vec<String> {
 }
 
 /// `fuzz/` (cargo-fuzz) and `lints/` (dylint) are their own workspaces on
-/// pinned nightlies, and `bench/` holds workspaces that pull in other
-/// databases for comparison; none can inherit the root lints. Their code
-/// is tooling only and never ships.
+/// pinned nightlies, `bench/` holds workspaces that pull in other
+/// databases for comparison, and `bindings/uniffi-bindgen/` is UniFFI's
+/// generator; none can inherit the root lints. Their code is tooling only
+/// and never ships.
 fn is_tool_root(manifest: &SourceFile) -> bool {
-    ["fuzz/", "lints/", "bench/"]
+    ["fuzz/", "lints/", "bench/", "bindings/uniffi-bindgen/"]
         .iter()
         .any(|root| manifest.path.starts_with(root))
         && manifest
