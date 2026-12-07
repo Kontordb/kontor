@@ -154,7 +154,7 @@ notes = "Not reviewed. Buffer types for block processing of data. Linked into th
 [[exemptions.bumpalo]]
 version = "3.20.4"
 criteria = "no-ambient-authority"
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+notes = "Not reviewed. Built only at build time for wasm32, through wasm-bindgen-macro-support (the browser link, kontor-tls)."
 
 [[exemptions.bytes]]
 version = "1.12.2"
@@ -444,7 +444,7 @@ notes = "Not reviewed. An implementation of the GNU Make jobserver for Rust. Use
 [[exemptions.js-sys]]
 version = "0.3.107"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+notes = "Not reviewed. Built only for wasm32 (the browser link, kontor-tls): JavaScript bindings that getrandom and web-time use. Published by the rustwasm group."
 
 [[exemptions.leb128fmt]]
 version = "0.1.0"
@@ -864,22 +864,22 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 [[exemptions.wasm-bindgen]]
 version = "0.2.130"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+notes = "Not reviewed. Built only for wasm32 (the browser link, kontor-tls): the bridge to JavaScript that getrandom and web-time use. Published by the rustwasm group."
 
 [[exemptions.wasm-bindgen-macro]]
 version = "0.2.130"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+notes = "Not reviewed. Built only at build time for wasm32, as part of wasm-bindgen."
 
 [[exemptions.wasm-bindgen-macro-support]]
 version = "0.2.130"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+notes = "Not reviewed. Built only at build time for wasm32, as part of wasm-bindgen."
 
 [[exemptions.wasm-bindgen-shared]]
 version = "0.2.130"
 criteria = ["safe-to-deploy", "no-ambient-authority"]
-notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
+notes = "Not reviewed. Built only for wasm32, as part of wasm-bindgen."
 
 [[exemptions.wasm-encoder]]
 version = "0.243.0"
@@ -925,6 +925,11 @@ notes = "Not reviewed. Parses the WebAssembly text format. Used by tests only, t
 version = "1.243.0"
 criteria = "safe-to-run"
 notes = "Not reviewed. Turns the WebAssembly text format into binaries, for the modules tests run as extensions. Used by tests only, through wat."
+
+[[exemptions.web-time]]
+version = "1.1.0"
+criteria = ["safe-to-deploy", "no-ambient-authority"]
+notes = "Not reviewed. Built only for wasm32 in the browser (kontor-tls), where it reads the time from JavaScript for rustls; elsewhere it re-exports std::time."
 
 [[exemptions.webpki-roots]]
 version = "1.0.12"

@@ -85,6 +85,13 @@ Decision IDs (`D-n`) refer to the specification,
   and output as bytes, and `kontor::Keystore` puts the device's secrets
   where the platform keeps secrets instead of in files
   (`Kontor::open_with`, `Shared::open_with`).
+- `kontor-tls` (W14): the link's TLS 1.3 in pure Rust, for the browser,
+  where AWS-LC does not build. It speaks to the node exactly as the native
+  client does: X25519MLKEM768 only, Ed25519 raw public keys, no
+  certificates, no resumption; ChaCha20-Poly1305 or AES-128-GCM. It holds
+  no socket, so a WebSocket can carry its bytes (P-57). Tests handshake
+  with the node's own TLS over TCP for each suite, and check that the node
+  dialed and the clients a node accepts are enforced.
 - Windows and Linux on ARM64 (W14). The capabilities on an operating
   system build on Windows: positioned reads and writes, `ProcessPrng` for
   randomness, and files that take their directory's access list. The CI
