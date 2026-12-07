@@ -11,17 +11,15 @@ use core::fmt;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use kontor_client::database::Database;
 use kontor_exec::{Executor, Fifo};
-use kontor_log::KvError;
-use kontor_types::DomainId;
 
 use alloc::sync::Arc;
 
-use crate::cli::{self, Db, Device, Failure, Keystore, Options, Ran, now};
+use crate::domain::Domain;
+use crate::host::{Failure, Keystore};
+use crate::native::{self, Files, Native};
 
-pub use kontor_client::database::Answer;
-pub use kontor_ir::Value;
+use crate::{Answer, Value};
 
 /// Why something failed, in words.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -62,9 +60,8 @@ fn closed() -> Error {
 /// which needs a large stack: several megabytes, more in debug builds.
 /// [`Shared`] runs it on a thread of its own with one.
 pub struct Kontor {
-    device: Rc<Device>,
-    db: Option<Db>,
-    domain: DomainId,
+    domain: Option<Domain<Native>>,
+    online: bool,
     exec: Executor<Fifo>,
 }
 
@@ -93,25 +90,16 @@ impl Kontor {
         dir: impl Into<PathBuf>,
         keys: Option<Rc<dyn Keystore>>,
     ) -> Result<Self, Error> {
-        let device = Rc::new(Device::load(&Options::at(dir.into(), keys))?);
+        let dir = dir.into();
+        let keys = keys.unwrap_or_else(|| Rc::new(Files(dir.clone())));
         let mut exec = Executor::new(Fifo);
-        let d = Rc::clone(&device);
-        let out = exec.run(async move {
-            let c = Box::pin(d.open()).await?;
-            let domain = c.control().domain().ok_or(KvError::Missing)?;
-            let mut db = Database::new(c)?;
-            if !d.online() {
-                db.work_offline(Some(now()?));
-            }
-            Ok::<_, Failure>((db, domain))
-        });
-        let (db, domain) = out
+        let out = exec.run(Domain::open(Native::new(dir), keys));
+        let domain = out
             .map_err(|_| Error::from("the executor refused it"))?
             .ok_or_else(|| Error::from("stalled"))??;
         Ok(Self {
-            device,
-            db: Some(db),
-            domain,
+            online: domain.online(),
+            domain: Some(domain),
             exec,
         })
     }
@@ -126,27 +114,23 @@ impl Kontor {
     ///
     /// Why the statement did nothing.
     pub fn run(&mut self, sql: &str, params: &[Value]) -> Result<Answer, Error> {
-        let mut db = self.db.take().ok_or_else(closed)?;
-        let d = Rc::clone(&self.device);
+        let mut domain = self.domain.take().ok_or_else(closed)?;
         let (sql, params) = (sql.to_owned(), params.to_vec());
         let out = self.exec.run(async move {
-            let r = d.statement(&mut db, &sql, &params).await;
-            (db, r)
+            let r = domain.run(&sql, &params).await;
+            (domain, r)
         });
-        let (db, r) = out
+        let (domain, r) = out
             .map_err(|_| Error::from("the executor refused it"))?
             .ok_or_else(|| Error::from("stalled"))?;
-        self.db = Some(db);
-        Ok(match r? {
-            Ran::Read(a) | Ran::Wrote(a) => a,
-            Ran::Done => Answer::default(),
-        })
+        self.domain = Some(domain);
+        Ok(r?)
     }
 
     /// Whether the node could be reached when the domain was opened. If
     /// not, writes are queued on the device.
     pub fn online(&self) -> bool {
-        self.device.online()
+        self.online
     }
 
     /// Closes the domain, and checks the node's history with the witness
@@ -156,12 +140,8 @@ impl Kontor {
     ///
     /// If the witness does not confirm what the node showed.
     pub fn close(mut self) -> Result<(), Error> {
-        let mut db = self.db.take().ok_or_else(closed)?;
-        let (d, domain) = (Rc::clone(&self.device), self.domain);
-        let out = self.exec.run(async move {
-            let c = db.client(domain)?;
-            Box::pin(d.attest(c)).await
-        });
+        let domain = self.domain.take().ok_or_else(closed)?;
+        let out = self.exec.run(domain.close());
         out.map_err(|_| Error::from("the executor refused it"))?
             .ok_or_else(|| Error::from("stalled"))??;
         Ok(())
@@ -196,7 +176,7 @@ pub fn command(
     let (dir, args) = (dir.into(), args.to_vec());
     let said = on_own_thread(move || {
         let keys = keys.map(|k| -> Rc<dyn Keystore> { Rc::new(Sent(k)) });
-        cli::command(dir, &args, input, keys).map_err(Error::from)
+        native::command(dir, &args, input, keys).map_err(Error::from)
     })?;
     let (out, warnings) = said?;
     Ok(Said { out, warnings })

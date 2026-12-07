@@ -3,7 +3,7 @@
 
 #[cfg(any(unix, windows))]
 fn main() -> std::process::ExitCode {
-    kontor::cli::main()
+    kontor::native::main()
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -1,21 +1,29 @@
 //! Kontor for applications (spec doc 17 W12): a device's domain, opened
 //! from the directory the `kontor` program keeps it in, and SQL on it.
 //!
-//! The `kontor` program is [`cli`]; this crate is also what other languages
-//! reach, through the C ABI and UniFFI.
+//! The `kontor` program is [`native`] on an operating system. The same
+//! device runs on any [`Host`]: in a browser, `kontor-web`'s. This crate is
+//! also what other languages reach, through the C ABI and UniFFI.
 
 extern crate alloc;
 
-#[cfg(any(unix, windows))]
-pub mod cli;
+mod cli;
+mod domain;
+pub mod host;
 pub mod import;
+#[cfg(any(unix, windows))]
+pub mod native;
 #[cfg(any(unix, windows))]
 mod session;
 
+pub use domain::{Domain, command as run_command};
+pub use host::{Failure, Host, Keystore};
+pub use kontor_client::database::Answer;
+pub use kontor_ir::Value;
 #[cfg(any(unix, windows))]
-pub use cli::{Files, Keystore};
+pub use native::{Files, Native};
 #[cfg(any(unix, windows))]
-pub use session::{Answer, Error, Kontor, Said, Shared, Value, command};
+pub use session::{Error, Kontor, Said, Shared, command};
 
 use core::fmt::Write as _;
 

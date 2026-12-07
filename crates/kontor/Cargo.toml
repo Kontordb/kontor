@@ -12,8 +12,6 @@ publish.workspace = true
 kontor-caps = { path = "../kontor-caps" }
 kontor-client = { path = "../kontor-client" }
 kontor-crypto = { path = "../kontor-crypto" }
-kontor-exec = { path = "../kontor-exec" }
-kontor-host-std = { path = "../kontor-host-std" }
 kontor-ir = { path = "../kontor-ir" }
 kontor-log = { path = "../kontor-log" }
 kontor-mls = { path = "../kontor-mls" }
@@ -22,6 +20,13 @@ kontor-types = { path = "../kontor-types" }
 kontor-wire = { path = "../kontor-wire" }
 kontor-witness = { path = "../kontor-witness" }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false }
+
+# The host of the `kontor` program: an operating system's files, sockets
+# and processes. The browser's engine brings its own (kontor-web).
+[target.'cfg(any(unix, windows))'.dependencies]
+kontor-exec = { path = "../kontor-exec" }
+kontor-host-std = { path = "../kontor-host-std" }
 
 [lints]
 workspace = true
