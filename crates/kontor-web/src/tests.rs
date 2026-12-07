@@ -136,8 +136,13 @@ async fn a_device_keeps_its_keys_under_its_passkey() {
     assert_ne!(e, "there is a device already");
     other.release();
 
-    // Without one, they are not there, and nothing is kept.
-    let session = Device::load(name, None).await.unwrap();
+    // Without one, the device does not load: it would look like one with
+    // no keys, whose next `key` would replace them.
+    let e = Device::load(name, None).await.err().unwrap();
+    assert!(message(e).contains("sealed under a passkey"));
+
+    // A device made without one keeps nothing.
+    let session = Device::load(fresh("session"), None).await.unwrap();
     assert!(!session.kept());
     session.release();
 

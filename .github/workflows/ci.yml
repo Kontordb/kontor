@@ -129,9 +129,10 @@ jobs:
         run: |
           cargo build --locked -p kontor-server
           mkdir -p "$RUNNER_TEMP/node"
-          # The client crates/kontor-web/src/tests.rs dials as.
+          # The client crates/kontor-web/src/tests.rs dials as, and no other:
+          # without --passes, the node lets only the clients it lists in.
           target/debug/kontor-server --listen 127.0.0.1:0 --key "$RUNNER_TEMP/node/key" \
-            --data "$RUNNER_TEMP/node/a" --passes --websocket 127.0.0.1:0 \
+            --data "$RUNNER_TEMP/node/a" --websocket 127.0.0.1:0 \
             --client ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c \
             > "$RUNNER_TEMP/node/ready" &
           for _ in $(seq 100); do [ -s "$RUNNER_TEMP/node/ready" ] && break; sleep 0.1; done
