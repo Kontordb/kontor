@@ -349,10 +349,17 @@ where
         let statement = prepared.envelope.statement();
         let (p, tx) = (prepared.partition, (statement.author, statement.seq));
         let root = statement.root;
+        // Only its author may send it; the node would refuse anyone else,
+        // and that says nothing of the write.
+        if submitter.id() != tx.0 {
+            return Err(KvError::Unauthorized);
+        }
+        let again = self.local.queue.sent.contains(&id);
         self.mark_sent(id).await?;
         let outcome = match self.submit(&prepared, submitter).await {
             Ok(ack) => Outcome::Committed(ack),
-            // Refusals of the write itself.
+            // Refusals of the write itself. Sent before, it may have been
+            // ordered then, with its answer lost: the log tells.
             Err(
                 e @ (KvError::Conflict
                 | KvError::Unauthorized
@@ -361,7 +368,15 @@ where
                 | KvError::TooLarge
                 | KvError::Config
                 | KvError::Missing),
-            ) => Outcome::Aborted(e),
+            ) => {
+                if again {
+                    Box::pin(self.catch_up()).await?;
+                }
+                match self.part(&p)?.by_tx.contains_key(&tx) {
+                    true => Box::pin(self.ordered(p, tx, root)).await?,
+                    false => Outcome::Aborted(e),
+                }
+            }
             // Sent before, and ordered, but not settled here: a crash, or a
             // lost answer.
             Err(KvError::Duplicate) => Box::pin(self.ordered(p, tx, root)).await?,

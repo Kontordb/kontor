@@ -1346,6 +1346,102 @@ async fn try_put(
     c.commit(t, author).await.map(|_| ())
 }
 
+/// A writer whose clock is far from the node's does not take the node's
+/// word for the hour it writes in: a node could otherwise have every write
+/// of the day sealed for the one hour a delegate holds (D-244).
+#[test]
+fn a_writer_refuses_a_node_whose_clock_is_far_from_its_own() {
+    use kontor_caps::{ClockError, UnixTime, WallClock};
+    struct Ahead(SimWallClock, u64);
+    impl WallClock for Ahead {
+        fn now(&self) -> Result<UnixTime, ClockError> {
+            Ok(UnixTime::from_millis(self.0.now()?.to_millis() + self.1))
+        }
+    }
+    run(19, |mut w| async move {
+        let mut c = w.create().await;
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, both)
+            .await
+            .unwrap();
+        // Five minutes apart: within the tolerance.
+        c.set_clock(Rc::new(Ahead(w.clock.share(), 5 * 60 * 1000)));
+        put(&mut c, p, &w.dave, b"a", b"1").await;
+        // Five hours: refused, and nothing written.
+        c.set_clock(Rc::new(Ahead(w.clock.share(), 5 * 3_600_000)));
+        let r = try_put(&mut c, p, &w.dave, b"b", b"1").await;
+        assert_eq!(r, Err(KvError::Corrupt));
+        c.set_clock(Rc::new(w.clock.share()));
+        assert_eq!(c.get(p, b"b", None).await.unwrap(), None);
+    });
+}
+
+/// A delegate that may write submits only its own writes: it cannot relay a
+/// member's mergeable write, as a member can (doc 14 §8).
+#[test]
+fn a_delegate_does_not_relay_a_members_write() {
+    use kontor_client::delegation::Grant;
+    run(18, |mut w| async move {
+        let mut e = w.entropy.pop().unwrap();
+        let (secret, public) = kem::generate(&mut e).unwrap();
+        let erin = Signer::new(sig::generate::<S, _>(&mut e).unwrap());
+        let mut c = w.create().await;
+        c.add_principal(&w.alice, erin.verifying_key(), Role::Delegate)
+            .await
+            .unwrap();
+        let both = [&w.alice, &w.bob];
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Mergeable, both)
+            .await
+            .unwrap();
+        let hour = LogTime::from_u64(1_800_000_000_000).window();
+        let grant = Grant {
+            delegate: erin.id(),
+            partition: p,
+            windows: hour..=hour + 1,
+            write: true,
+            to: &public,
+            enclave: None,
+        };
+        let keys = c.delegate(&w.alice, grant).await.unwrap();
+        let home = SimDisk::new(SIZE, 64, DiskFaults::NONE, SimRng::from_seed(6));
+        let remote = Remote::connect(w.wire.share()).await.unwrap();
+        let mut o = Opening::<S, _, _, _>::guest(remote, vec![home.store()], e, Custody::new())
+            .await
+            .unwrap();
+        o.catch_up().await.unwrap();
+        let mut g = o.finish().await.unwrap();
+        g.receive_delegation(&keys, erin.id(), &secret)
+            .await
+            .unwrap();
+        g.set_clock(Rc::new(w.clock.share()));
+        let add = |c: &mut Remotely| {
+            let mut t = c.begin(p).unwrap();
+            t.write(Op::Add {
+                key: b"hits".to_vec(),
+                delta: 1,
+                subject: None,
+            });
+            t
+        };
+
+        // Dave's write it does not submit, though bob may.
+        let t = add(&mut c);
+        let prepared = c.prepare(&w.dave, &t).await.unwrap();
+        g.catch_up().await.unwrap();
+        assert_eq!(
+            g.submit(&prepared, &erin).await.unwrap_err(),
+            KvError::Unauthorized
+        );
+        c.submit(&prepared, &w.bob).await.unwrap();
+        assert_eq!(
+            c.get(p, b"hits", None).await.unwrap(),
+            Some(Value::Counter(1))
+        );
+    });
+}
+
 /// A delegate runs statements that members signed, for them, on the rows of
 /// its windows, and says what it ran (D-86).
 #[test]
@@ -2522,6 +2618,47 @@ fn a_write_sent_again_after_its_answer_was_lost_is_committed() {
             c.get(p, b"a", None).await.unwrap(),
             Some(Value::Bytes(b"1".to_vec()))
         );
+    });
+}
+
+/// A queued write whose answer was lost, refused when sent again (here
+/// because its author was revoked meanwhile), is reported committed: the
+/// log holds it. Sent by anyone but its author, it is not sent at all.
+#[test]
+fn a_write_refused_when_sent_again_is_committed_if_the_log_holds_it() {
+    use kontor_client::offline::{Outcome, Resolution, WINDOW};
+    const NOW: u64 = 1_800_000_000_000;
+    run(3, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        // Another device revokes, so this one learns of it only by
+        // following the log.
+        let o = Box::pin(w.newcomer(w.wire.share())).await.unwrap();
+        let mut other = Box::pin(o.finish()).await.unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        let id = c.queue(t, &w.dave, NOW).await.unwrap();
+        w.wire.lose_writes.set(true);
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(matches!(report.stopped, Some(KvError::Io(_))));
+        w.wire.lose_writes.set(false);
+        w.wire.node.set(w.wire.parked.take());
+
+        let r = c.resolve_tentative(id, Resolution::Submit, &w.alice).await;
+        assert!(matches!(r, Err(KvError::Unauthorized)), "{:?}", r.err());
+        assert_eq!(c.tentative().count(), 1);
+
+        Box::pin(other.revoke(&w.alice, w.dave.id())).await.unwrap();
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(report.stopped.is_none(), "{:?}", report.stopped);
+        match report.settled.as_slice() {
+            [(_, Outcome::Committed(_))] => {}
+            [(_, Outcome::Aborted(e))] => panic!("reported aborted: {e:?}"),
+            _ => panic!("settled {}", report.settled.len()),
+        }
     });
 }
 

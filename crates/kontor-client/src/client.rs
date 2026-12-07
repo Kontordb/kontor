@@ -7,7 +7,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use kontor_caps::{BlockStore, Entropy, WallClock};
+use kontor_caps::{BlockStore, Entropy, UnixTime, WallClock};
 use kontor_crypto::{Blind, BlindingKey, CipherSuite, EpochKey, sig};
 use kontor_page::entry::{Content, Op as RecOp, Origin, Record, SubjectRef};
 use kontor_page::log::{BlindId, SignedStatement, StatementRecords, TxKind, VerifiedStatement};
@@ -317,6 +317,10 @@ impl<S: CipherSuite> Default for PartCache<S> {
         }
     }
 }
+
+/// How far the node's time may be from the device's clock, either way, for
+/// the device to write in the node's window: ten minutes.
+pub const SKEW: u64 = 10 * 60 * 1000;
 
 /// How far past the device's clock the node's time may be, in milliseconds.
 pub const AHEAD: u64 = 60 * 60 * 1000;
@@ -1150,10 +1154,19 @@ where
     }
 
     /// Learns the node's time, to tell the delegation window it orders in.
+    ///
+    /// A device with a clock refuses a node whose time is more than
+    /// [`SKEW`] from it: the window a write is sealed for is the node's,
+    /// and a node free to choose it could have a day's writes sealed for
+    /// the one hour a delegate holds.
     async fn learn_time(&mut self) -> Result<(), KvError> {
         let node = self.node.time().await?;
         let device = self.local.clock.as_ref().and_then(|c| c.now().ok());
-        self.local.node_time = Some((node, device.map(|d| d.to_millis())));
+        let device = device.map(UnixTime::to_millis);
+        if device.is_some_and(|d| d.abs_diff(node.to_u64()) > SKEW) {
+            return Err(KvError::Corrupt);
+        }
+        self.local.node_time = Some((node, device));
         Ok(())
     }
 

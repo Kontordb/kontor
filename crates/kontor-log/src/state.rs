@@ -251,7 +251,7 @@ impl<S: CipherSuite> LogState<S> {
             return Err(KvError::RetiredEpoch);
         }
         // Entries belong to the window they are ordered in, so that a
-        // delegate for other windows cannot read them (doc 14 §12).
+        // delegate for other windows cannot read them (doc 17 §9.10).
         if m.window != log_time.window() {
             return Err(KvError::RetiredEpoch);
         }
@@ -272,7 +272,11 @@ impl<S: CipherSuite> LogState<S> {
         if s.kind == TxKind::Shred {
             self.control.shredder(&s.author)?;
         }
-        if manifest.signed().submitter() != s.author && s.kind != TxKind::Mergeable {
+        // Only a member relays another's write, and only a mergeable one
+        // (doc 14 §8): not a delegate, whose submissions are its own.
+        if submitter != s.author
+            && (s.kind != TxKind::Mergeable || self.control.writer(&submitter).is_err())
+        {
             return Err(KvError::Unauthorized);
         }
         match (part.mode, s.kind) {
