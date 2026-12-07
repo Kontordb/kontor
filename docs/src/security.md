@@ -142,7 +142,9 @@ reading other keyspaces, with the keys of the principal whose write fired
 it and no others; writing, as that principal, in the same transaction; and
 reaching named hosts. An extension can still leak what it is given to a
 host it may reach, or compute wrong answers: approval is a decision to
-trust its author with the rows it sees.
+trust its author with the rows it sees. Triggers run in the writer's
+client, so they are not access control: a member can write with a client
+that runs none.
 
 ## What a breach of the node yields
 

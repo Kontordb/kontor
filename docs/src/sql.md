@@ -1212,9 +1212,19 @@ granted with `WRITE`. What it reads of other keyspaces it reads as of now,
 outside the transaction, since a transaction is in one partition. It may
 reach the hosts granted with `NET`, over `https` only, through what the
 application gives the client (`Database::set_fetch`), which must follow no
-redirects. Triggers that fire triggers go at most 8
-deep, and the triggers one statement fires ask the host at most 10,000
-times. A trigger's extension must be of its table's keyspace. An extension
+redirects. Triggers that fire triggers go at most 8 deep, and the
+triggers one statement fires ask the host at most 10,000 times. A
+statement the application gives up on, by dropping its future while a
+trigger waits for a host, writes nothing: the next statement undoes what
+it left.
+
+Triggers run in the client of the member who writes, and are no access
+control: a member may write with a client that runs none. What only
+members who may write a keyspace can do, grant with roles and keyspace
+grants; triggers keep honest writers' rows in step. A withdrawn extension
+stops running once the client next reads the domain's log: at the next
+statement outside a transaction, so not in a transaction already open,
+nor while the client is offline. A trigger's extension must be of its table's keyspace. An extension
 once dropped cannot be created again as it was, so that an older version
 admins approved is not brought back over a newer one; give it a new name or
 change it, and have it approved again.

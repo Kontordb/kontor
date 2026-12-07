@@ -89,6 +89,18 @@ pub struct Answer {
     pub changed: usize,
 }
 
+/// A statement under way. If the application drops its future before it
+/// ends, as while a trigger waits for a host, the next statement undoes
+/// what it left: an implicit transaction, its part of an explicit one, and
+/// the triggers' depth.
+struct Busy {
+    /// Whether the statement began a transaction of its own.
+    alone: bool,
+    /// How many writes an explicit transaction had before it, if it had
+    /// chosen its partition.
+    before: Option<usize>,
+}
+
 /// A transaction that was begun.
 enum Open {
     /// Nothing was read yet.
@@ -128,6 +140,8 @@ pub struct Database<S: CipherSuite, N, B, E> {
     pub(crate) answering: crate::delegation::Answering,
     /// How many times the statement's triggers asked the host so far.
     asks: u32,
+    /// The statement under way, while one is.
+    busy: Option<Busy>,
 }
 
 /// A schema statement as it is stored: random bytes that hide it from the
@@ -311,6 +325,7 @@ where
             user: None,
             answering,
             asks: 0,
+            busy: None,
         })
     }
 
@@ -1070,8 +1085,27 @@ where
         Ok(shredded)
     }
 
+    /// Undoes what a statement left that did not end (see [`Busy`]).
+    fn settle(&mut self) {
+        let Some(b) = self.busy.take() else {
+            return;
+        };
+        self.depth = 0;
+        self.user = None;
+        if b.alone {
+            self.open = None;
+            return;
+        }
+        match (&mut self.open, b.before) {
+            (Some(Open::In(_, txn)), Some(n)) => txn.ops.truncate(n),
+            (Some(open), None) => *open = Open::Empty,
+            _ => {}
+        }
+    }
+
     /// Begins a transaction, which can use one partition.
     pub async fn begin(&mut self) -> Result<(), DbError> {
+        self.settle();
         if self.open.is_some() {
             return Err(DbError::Transaction);
         }
@@ -1082,6 +1116,11 @@ where
 
     /// Commits it.
     pub async fn commit(&mut self, who: &Signer<S>) -> Result<(), DbError> {
+        self.settle();
+        self.commit_open(who).await
+    }
+
+    async fn commit_open(&mut self, who: &Signer<S>) -> Result<(), DbError> {
         match self.open.take().ok_or(DbError::Transaction)? {
             Open::In(place, txn) if !txn.ops.is_empty() => {
                 let offline = self.offline;
@@ -1098,6 +1137,7 @@ where
 
     /// Ends it without changes.
     pub fn roll_back(&mut self) {
+        self.settle();
         self.open = None;
     }
 
@@ -1121,6 +1161,7 @@ where
         s: &Statement,
         params: &[Value],
     ) -> Result<Answer, DbError> {
+        self.settle();
         let alone = self.open.is_none();
         if alone {
             self.refresh().await?;
@@ -1132,20 +1173,27 @@ where
             self.open = Some(Open::Empty);
         }
         let before = match &self.open {
-            Some(Open::In(_, txn)) => txn.ops.len(),
-            _ => 0,
+            Some(Open::In(_, txn)) => Some(txn.ops.len()),
+            _ => None,
         };
+        self.busy = Some(Busy {
+            alone: alone && !reads,
+            before,
+        });
         self.user = Some(user);
         let out = Box::pin(self.execute(&plan, reads)).await;
         self.user = None;
         if out.is_err()
             && let Some(Open::In(_, txn)) = &mut self.open
         {
-            txn.ops.truncate(before);
+            txn.ops.truncate(before.unwrap_or(0));
         }
+        // Committing takes the transaction first: dropped while it commits,
+        // a statement leaves none open.
+        self.busy = None;
         if alone && !reads {
             if out.is_ok() {
-                self.commit(who).await?;
+                self.commit_open(who).await?;
             }
             self.open = None;
         }

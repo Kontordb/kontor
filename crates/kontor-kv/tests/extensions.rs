@@ -543,6 +543,90 @@ impl Fetch for Recorded {
     }
 }
 
+/// A host that never answers.
+struct Silent;
+
+impl Fetch for Silent {
+    fn fetch<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + 'a>> {
+        Box::pin(core::future::pending())
+    }
+}
+
+/// A statement the application gives up on, while its trigger waits for a
+/// host, leaves nothing behind: its write is not committed, and the next
+/// statement commits as if it had never started.
+#[test]
+fn a_statement_given_up_on_leaves_nothing_behind() {
+    run(8, |mut db| async move {
+        db.define("CREATE KEYSPACE s").await.unwrap();
+        db.define("CREATE TABLE s.t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.define("CREATE TABLE s.u (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        let request = Node::List(vec![
+            Node::Text("https://hooks.example.com/".into()),
+            Node::Bytes(Vec::new()),
+        ]);
+        let wat = trigger("fetch", &request.encode(), &Null);
+        let e = db
+            .extension("hook", &wat, may(&[], &[], &["hooks.example.com"]))
+            .await;
+        db.approve(&e).await;
+        db.define("CREATE TRIGGER hook AFTER INSERT ON s.t EXECUTE EXTENSION s.hook 'go'")
+            .await
+            .unwrap();
+        db.db.set_fetch(Box::new(Silent));
+        {
+            let s = kontor_sql::parse("INSERT INTO s.t VALUES (1)").unwrap();
+            let mut waiting = Box::pin(db.db.run(&db.dave, &s, &[]));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            for _ in 0..1000 {
+                assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        db.run("INSERT INTO s.u VALUES (2)").await.unwrap();
+        // No transaction is left open, and what was written is committed.
+        db.db.begin().await.unwrap();
+        db.db.roll_back();
+        assert_eq!(db.run("SELECT id FROM s.u").await.unwrap(), [[Int(2)]]);
+        assert_eq!(
+            db.run("SELECT id FROM s.t").await.unwrap(),
+            Vec::<Vec<Value>>::new()
+        );
+        // In a transaction, the statement's writes are undone, and the
+        // transaction's own stay.
+        db.define("CREATE TABLE s.v (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.define("CREATE TRIGGER hook AFTER INSERT ON s.v EXECUTE EXTENSION s.hook 'go'")
+            .await
+            .unwrap();
+        db.db.begin().await.unwrap();
+        db.db.set_fetch(Box::new(Recorded(Rc::default())));
+        db.run("INSERT INTO s.v VALUES (3)").await.unwrap();
+        db.db.set_fetch(Box::new(Silent));
+        {
+            let s = kontor_sql::parse("INSERT INTO s.v VALUES (4)").unwrap();
+            let mut waiting = Box::pin(db.db.run(&db.dave, &s, &[]));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        }
+        db.db.set_fetch(Box::new(Recorded(Rc::default())));
+        db.run("INSERT INTO s.v VALUES (5)").await.unwrap();
+        db.db.commit(&db.dave).await.unwrap();
+        assert_eq!(
+            db.run("SELECT id FROM s.v").await.unwrap(),
+            [[Int(3)], [Int(5)]]
+        );
+    });
+}
+
 #[test]
 fn triggers_reach_only_granted_hosts() {
     run(5, |mut db| async move {
