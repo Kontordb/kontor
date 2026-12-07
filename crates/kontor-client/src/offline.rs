@@ -9,9 +9,20 @@
 //! so it commits or aborts exactly as if it had been sent late. A write
 //! queued longer than the window (7 days by default, D-56) is no longer
 //! sent on its own; the application resolves it.
+//!
+//! A write that was sent may have been ordered even if no answer came, and
+//! a request may reach the node after the client gave up on it. So the
+//! client records durably that a write was sent before it sends it. When
+//! the node says a write is a duplicate, the client follows the log and
+//! looks for it there. And it discards a write that was sent by ordering,
+//! under the same sequence number, a write that deletes a row no one has
+//! (a key starting `\xffkontor/void/`): the original can never be
+//! ordered after it, and if it already was, the client reports it
+//! committed. What is at a sequence number is told by its statement's
+//! commitment root, which the client keeps for each queued write. `tla/OfflineSubmission.tla` checks these rules.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, Entropy};
@@ -19,7 +30,7 @@ use kontor_crypto::CipherSuite;
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::log::NodeApi;
-use kontor_log::store::{F_SETTLED, F_TENTATIVE, Frame};
+use kontor_log::store::{F_SENT, F_SETTLED, F_TENTATIVE, Frame};
 use kontor_page::entry::{Op as RecOp, Record, SubjectRef};
 use kontor_page::log::SignedStatement;
 use kontor_types::{AuthorId, PartitionId, Seq, Version};
@@ -133,7 +144,7 @@ pub enum Outcome<D> {
     /// device was offline, or [`KvError::KeyCustody`] or
     /// [`KvError::Unauthorized`], because the device was removed.
     Aborted(KvError),
-    /// The application dropped it.
+    /// The application dropped it, and it was not ordered.
     Discarded,
 }
 
@@ -155,7 +166,9 @@ pub struct Report<S: CipherSuite> {
 pub enum Resolution {
     /// Send it now, however old.
     Submit,
-    /// Drop it.
+    /// Drop it. One that was sent before is dropped only once the node
+    /// has ordered a write in its place that changes nothing; if the node
+    /// had ordered it already, it is reported committed.
     Discard,
 }
 
@@ -163,6 +176,8 @@ pub enum Resolution {
 pub(crate) struct Queue<S: CipherSuite> {
     pub(crate) pending: BTreeMap<u64, Tentative<S>>,
     pub(crate) next: u64,
+    /// The pending writes that were sent at least once.
+    pub(crate) sent: BTreeSet<u64>,
 }
 
 impl<S: CipherSuite> Default for Queue<S> {
@@ -170,6 +185,7 @@ impl<S: CipherSuite> Default for Queue<S> {
         Self {
             pending: BTreeMap::new(),
             next: 0,
+            sent: BTreeSet::new(),
         }
     }
 }
@@ -187,13 +203,12 @@ impl<S: CipherSuite> Queue<S> {
                     q.pending.insert(t.id, t);
                 }
                 F_SETTLED => {
-                    let id = u64::from_be_bytes(
-                        f.payload
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| KvError::Corrupt)?,
-                    );
+                    let id = number(&f.payload)?;
                     q.pending.remove(&id);
+                    q.sent.remove(&id);
+                }
+                F_SENT => {
+                    q.sent.insert(number(&f.payload)?);
                 }
                 _ => {}
             }
@@ -209,6 +224,12 @@ impl<S: CipherSuite> Queue<S> {
     }
 }
 
+fn number(payload: &[u8]) -> Result<u64, KvError> {
+    Ok(u64::from_be_bytes(
+        payload.try_into().map_err(|_| KvError::Corrupt)?,
+    ))
+}
+
 impl<S, N, B, E> Client<S, N, B, E>
 where
     S: CipherSuite,
@@ -222,7 +243,14 @@ where
     /// durably before this returns. `now` is the device's time, in
     /// milliseconds since the Unix epoch. Reads do not see it until it
     /// commits.
+    ///
+    /// # Errors
+    ///
+    /// [`KvError::Config`] if it writes nothing.
     pub async fn queue(&mut self, txn: Txn, author: &Signer<S>, now: u64) -> Result<u64, KvError> {
+        if txn.ops.is_empty() {
+            return Err(KvError::Config);
+        }
         let prepared = self.prepare(author, &txn).await?;
         let id = self.local.queue.next;
         let t = Tentative {
@@ -290,6 +318,9 @@ where
         submitter: &Signer<S>,
     ) -> Result<Option<(Tentative<S>, Outcome<S::Digest>)>, KvError> {
         match resolution {
+            Resolution::Discard if self.local.queue.sent.contains(&id) => {
+                Box::pin(self.void(id, submitter)).await
+            }
             Resolution::Discard => {
                 let t = self.settle_tentative(id).await?;
                 Ok(t.map(|t| (t, Outcome::Discarded)))
@@ -312,6 +343,8 @@ where
         let prepared = t.prepared.clone();
         let statement = prepared.envelope.statement();
         let (p, tx) = (prepared.partition, (statement.author, statement.seq));
+        let root = statement.root;
+        self.mark_sent(id).await?;
         let outcome = match self.submit(&prepared, submitter).await {
             Ok(ack) => Outcome::Committed(ack),
             // Refusals of the write itself.
@@ -326,14 +359,7 @@ where
             ) => Outcome::Aborted(e),
             // Sent before, and ordered, but not settled here: a crash, or a
             // lost answer.
-            Err(KvError::Duplicate) => match self.part(&p)?.by_tx.get(&tx).copied() {
-                Some(position) => Outcome::Committed(Ack {
-                    partition: p,
-                    position,
-                    chain: self.part(&p)?.chain_at(position),
-                }),
-                None => Outcome::Aborted(KvError::Duplicate),
-            },
+            Err(KvError::Duplicate) => Box::pin(self.ordered(p, tx, root)).await?,
             // The node could not be reached, or showed something this
             // client refuses (a rollback, a fork, a forgery), or this client
             // must be reopened: nothing was decided about the write.
@@ -341,6 +367,84 @@ where
         };
         let t = self.settle_tentative(id).await?;
         Ok(t.map(|t| (t, outcome)))
+    }
+
+    /// Discards queued write `id`, which was sent before: orders a write
+    /// that changes nothing under its sequence number, so that it cannot be
+    /// ordered after. `Err` if nothing was decided, as for
+    /// [`Client::send`].
+    async fn void(
+        &mut self,
+        id: u64,
+        submitter: &Signer<S>,
+    ) -> Result<Option<(Tentative<S>, Outcome<S::Digest>)>, KvError> {
+        let Some(t) = self.local.queue.pending.get(&id) else {
+            return Ok(None);
+        };
+        let statement = t.prepared.envelope.statement();
+        let (p, tx, root) = (
+            t.partition(),
+            (statement.author, statement.seq),
+            statement.root,
+        );
+        if submitter.id() != tx.0 {
+            return Err(KvError::Unauthorized);
+        }
+        // Shreds ordered since the client last looked would make the
+        // replacement conflict.
+        Box::pin(self.catch_up()).await?;
+        let void = Box::pin(self.prepare_void(submitter, p, tx.1)).await?;
+        let outcome = match self.submit(&void, submitter).await {
+            Ok(_) => Outcome::Discarded,
+            Err(KvError::Duplicate) => Box::pin(self.ordered(p, tx, root)).await?,
+            // Refused, for the device or the partition: nothing was decided
+            // about the write, which stays queued.
+            Err(e) => return Err(e),
+        };
+        let t = self.settle_tentative(id).await?;
+        Ok(t.map(|t| (t, outcome)))
+    }
+
+    /// What became of `tx`, whose statement has commitment root `root`,
+    /// when the node says it ordered that number before: the client follows
+    /// the log to find it. Another statement there is the replacement a
+    /// discard ordered.
+    async fn ordered(
+        &mut self,
+        p: PartitionId,
+        tx: (AuthorId, Seq),
+        root: S::Digest,
+    ) -> Result<Outcome<S::Digest>, KvError> {
+        Box::pin(self.catch_up()).await?;
+        let Some(position) = self.part(&p)?.by_tx.get(&tx).copied() else {
+            // The node said the number is used, yet the log it showed does
+            // not hold it.
+            return Err(KvError::Corrupt);
+        };
+        let view = Box::pin(self.view(p, position)).await?;
+        if view.statement.statement().root != root {
+            return Ok(Outcome::Discarded);
+        }
+        Ok(Outcome::Committed(Ack {
+            partition: p,
+            position,
+            chain: self.part(&p)?.chain_at(position),
+        }))
+    }
+
+    /// Records durably that queued write `id` is about to be sent.
+    async fn mark_sent(&mut self, id: u64) -> Result<(), KvError> {
+        if self.local.queue.sent.contains(&id) {
+            return Ok(());
+        }
+        let r = async {
+            self.local.home.put_frame(F_SENT, &id.to_be_bytes()).await?;
+            self.local.home.sync().await
+        }
+        .await;
+        self.poison(r)?;
+        self.local.queue.sent.insert(id);
+        Ok(())
     }
 
     /// Records durably that queued write `id` is settled, and takes it out
@@ -358,6 +462,7 @@ where
         }
         .await;
         self.poison(r)?;
+        self.local.queue.sent.remove(&id);
         Ok(self.local.queue.pending.remove(&id))
     }
 }

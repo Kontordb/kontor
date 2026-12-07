@@ -214,6 +214,10 @@ pub(crate) struct TxView<S: CipherSuite> {
     pub(crate) records: Vec<TxRecord>,
 }
 
+/// The start of the key a discarded write's replacement deletes: see
+/// [`Client::prepare_void`].
+pub const VOID: &[u8] = b"\xffkontor/void/";
+
 /// A client of one domain (spec doc 15 §9): the keys and everything that
 /// needs them, working against a storage node that has none.
 pub struct Client<S: CipherSuite, N, B, E> {
@@ -962,6 +966,49 @@ where
             write_set,
         };
         self.prepare_records(author, meta, records, false)
+    }
+
+    /// A transaction of `author` in serializable partition `p`, under
+    /// sequence number `seq`, that reads nothing and deletes a row no one
+    /// has: [`VOID`] and 16 random bytes. Ordered, it uses that number, so
+    /// that nothing else signed with it can be ordered after. (A
+    /// transaction has at least one record.)
+    pub(crate) async fn prepare_void(
+        &mut self,
+        author: &Signer<S>,
+        p: PartitionId,
+        seq: Seq,
+    ) -> Result<Prepared<S>, KvError> {
+        self.live()?;
+        let mut random = [0u8; 16];
+        self.local
+            .entropy
+            .fill(&mut random)
+            .map_err(kontor_crypto::CryptoError::Entropy)?;
+        let key = [VOID, random.as_slice()].concat();
+        let part = self.part(&p)?;
+        if part.mode != Mode::Serializable {
+            return Err(KvError::Config);
+        }
+        let (location, read_version) = (part.location, part.head());
+        let write_set = self
+            .write_set(p, read_version, core::iter::once(key.as_slice()))
+            .await?;
+        let meta = TxMeta {
+            location,
+            author: author.id(),
+            seq,
+            kind: TxKind::Serializable,
+            read_version,
+            read_set: Vec::new(),
+            write_set,
+        };
+        let record = Record {
+            op: RecOp::Delete,
+            key,
+            value: Vec::new(),
+        };
+        self.prepare_records(author, meta, alloc::vec![(record, None)], true)
     }
 
     pub(crate) fn next_seq(&mut self, author: AuthorId, p: PartitionId) -> Seq {

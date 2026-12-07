@@ -22,6 +22,23 @@ so these are bounded checks, not proofs. Two things keep them honest:
 | | `MCClientNode_author.cfg`, `_replay.cfg` | Clients that do not check who signed an entry, or whether they have seen it | Fail `Authentic`, `Once` |
 | | `MCClientNode_proof.cfg` | A witness that signs any history that is long enough | Fails `Agreement` |
 | | `MCClientNode_unasked.cfg` | What clients know without asking a witness | Fails `AgreementUnasked` |
+| `OfflineSubmission.tla` | `MCOfflineSubmission.cfg` | A device queues writes offline and sends them later, while another client writes; requests can arrive late, answers can be lost, and the application discards writes. Nothing is ordered twice (`Once`) or lost (`NoLoss`); a write reported committed is in the log (`CommittedTrue`) and one reported aborted or discarded is not, then or ever (`RefusedTrue`); what is ordered is serializable. | Pass: 36.7 M distinct states (about 6 minutes) |
+| | `MCOfflineSubmission_dedup.cfg` | A node that orders a transaction number twice | Fails `Once` |
+| | `MCOfflineSubmission_validate.cfg` | A node that does not check read sets | Fails `Serializable` |
+| | `MCOfflineSubmission_checklog.cfg` | A client that reports a duplicate as aborted without looking in the log | Fails `RefusedTrue` |
+| | `MCOfflineSubmission_discard.cfg` | A client that drops a discarded write that it had sent | Fails `RefusedTrue` |
+
+`OfflineSubmission` found two faults in the client when it was written
+(2026-12-06), each confirmed by a test before it was fixed (in
+`crates/kontor-kv/tests/messages.rs`). A write whose answer was lost was
+reported aborted when sent again, because the client looked for it in a
+log it had not followed (`a_write_sent_again_after_its_answer_was_lost_is_committed`).
+And discarding a write that had been sent reported it discarded though
+the node had ordered it (`discarding_a_write_that_was_ordered_says_it_committed`);
+a request held up in the network could also be ordered after the discard
+(`a_discarded_write_that_arrives_late_is_not_ordered`). The client now
+follows the log before it decides, and discards a write it sent by
+ordering a replacement under the same transaction number.
 
 ## Trace validation
 

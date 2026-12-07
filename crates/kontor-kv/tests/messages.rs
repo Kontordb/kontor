@@ -73,6 +73,14 @@ struct Wire {
     rng: Rc<RefCell<SimRng>>,
     /// Changes answers, given the request.
     forge: Rc<RefCell<Option<Forge>>>,
+    /// Loses the answer to a transaction (request 5) that the node ordered,
+    /// and the node with it, into `parked`.
+    lose_writes: Rc<Cell<bool>>,
+    parked: Rc<Cell<Option<Server>>>,
+    /// Holds back requests for transactions (request 5), as a network
+    /// that delivers them late.
+    hold: Rc<Cell<bool>>,
+    held: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 type Forge = Box<dyn FnMut(&[u8], &mut Vec<u8>)>;
@@ -121,6 +129,10 @@ impl Wire {
             rng: Rc::clone(&self.rng),
             device: Rc::clone(&self.device),
             forge: Rc::clone(&self.forge),
+            lose_writes: Rc::clone(&self.lose_writes),
+            parked: Rc::clone(&self.parked),
+            hold: Rc::clone(&self.hold),
+            held: Rc::clone(&self.held),
         }
     }
 }
@@ -142,9 +154,19 @@ impl Transport for Wire {
             return Ok(vec![0]);
         }
         self.link.trip().await.map_err(KvError::Io)?;
+        if self.hold.get() && request.first() == Some(&5) {
+            self.held.borrow_mut().push(request.to_vec());
+            return Err(KvError::Io(IoError::Device));
+        }
         // No node: it cannot be reached.
         let mut node = self.node.take().ok_or(KvError::Io(IoError::Device))?;
         let mut answer = serve::<S, _>(&mut node, self.device.get(), request).await;
+        if self.lose_writes.get() && request.first() == Some(&5) && answer.first() == Some(&0) {
+            // The node ordered it; then the answer is lost, and the node
+            // cannot be reached until the test brings it back.
+            self.parked.set(Some(node));
+            return Err(KvError::Io(IoError::Device));
+        }
         self.node.set(Some(node));
         self.damage(&mut answer);
         if let Some(f) = self.forge.borrow_mut().as_mut() {
@@ -190,6 +212,10 @@ impl World {
                 mangle: Rc::default(),
                 rng: Rc::new(RefCell::new(SimRng::from_seed(sim.seed()))),
                 forge: Rc::default(),
+                lose_writes: Rc::default(),
+                parked: Rc::default(),
+                hold: Rc::default(),
+                held: Rc::default(),
             },
             disk,
             clock,
@@ -2294,4 +2320,136 @@ fn the_session_recorded_is_the_same_each_time() {
     // and the comparison above means what it says.
     let a = record_the_wire();
     assert_eq!(encode_exchanges(&a), encode_exchanges(&record_the_wire()));
+}
+
+/// OfflineSubmission.tla's VoidOnDiscard: a queued write that was sent,
+/// and whose answer was lost, is in the log, so discarding it reports it
+/// committed.
+#[test]
+fn discarding_a_write_that_was_ordered_says_it_committed() {
+    use kontor_client::offline::{Outcome, Resolution, WINDOW};
+    const NOW: u64 = 1_800_000_000_000;
+    run(3, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        let id = c.queue(t, &w.dave, NOW).await.unwrap();
+        w.wire.lose_writes.set(true);
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(matches!(report.stopped, Some(KvError::Io(_))));
+        assert_eq!(c.tentative().count(), 1);
+        w.wire.lose_writes.set(false);
+        w.wire.node.set(w.wire.parked.take());
+
+        let (_, outcome) = c
+            .resolve_tentative(id, Resolution::Discard, &w.dave)
+            .await
+            .unwrap()
+            .unwrap();
+        // Another client that follows the log reads the write.
+        let mut other = w.open().await.unwrap();
+        let read = other.get(p, b"a", None).await.unwrap();
+        assert_eq!(read, Some(Value::Bytes(b"1".to_vec())));
+        assert!(
+            matches!(outcome, Outcome::Committed(_)),
+            "reported {}, yet the node ordered it",
+            match outcome {
+                Outcome::Committed(_) => "committed",
+                Outcome::Aborted(_) => "aborted",
+                Outcome::Discarded => "discarded",
+            }
+        );
+        assert_eq!(c.tentative().count(), 0);
+    });
+}
+
+/// OfflineSubmission.tla's ClientChecksLog: a queued write that was
+/// ordered, whose answer was lost, is sent again; the node says it is a
+/// duplicate, and the client reports it committed.
+#[test]
+fn a_write_sent_again_after_its_answer_was_lost_is_committed() {
+    use kontor_client::offline::{Outcome, WINDOW};
+    const NOW: u64 = 1_800_000_000_000;
+    run(3, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        c.queue(t, &w.dave, NOW).await.unwrap();
+        w.wire.lose_writes.set(true);
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(matches!(report.stopped, Some(KvError::Io(_))));
+        w.wire.lose_writes.set(false);
+        w.wire.node.set(w.wire.parked.take());
+
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(report.stopped.is_none());
+        match report.settled.as_slice() {
+            [(_, Outcome::Committed(_))] => {}
+            [(_, Outcome::Aborted(e))] => panic!("reported aborted: {e:?}"),
+            _ => panic!("settled {}", report.settled.len()),
+        }
+        assert_eq!(
+            c.get(p, b"a", None).await.unwrap(),
+            Some(Value::Bytes(b"1".to_vec()))
+        );
+    });
+}
+
+/// OfflineSubmission.tla's VoidOnDiscard, the other way: a queued write
+/// whose request is held up in the network is discarded, through a lost
+/// answer, and when the request reaches the node at last, it is not
+/// ordered.
+#[test]
+fn a_discarded_write_that_arrives_late_is_not_ordered() {
+    use kontor_client::offline::{Outcome, Resolution, WINDOW};
+    const NOW: u64 = 1_800_000_000_000;
+    run(3, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"a", b"1");
+        let id = c.queue(t, &w.dave, NOW).await.unwrap();
+        w.wire.hold.set(true);
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(matches!(report.stopped, Some(KvError::Io(_))));
+        w.wire.hold.set(false);
+
+        // The replacement is ordered, and its answer lost: nothing is
+        // decided yet.
+        w.wire.lose_writes.set(true);
+        let r = c.resolve_tentative(id, Resolution::Discard, &w.dave).await;
+        assert!(matches!(r, Err(KvError::Io(_))));
+        assert_eq!(c.tentative().count(), 1);
+        w.wire.lose_writes.set(false);
+        w.wire.node.set(w.wire.parked.take());
+
+        // Asked again, the node says the number is used: by the
+        // replacement, not the write.
+        let (_, outcome) = c
+            .resolve_tentative(id, Resolution::Discard, &w.dave)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Discarded));
+        assert_eq!(c.tentative().count(), 0);
+
+        // The request arrives.
+        let late = w.wire.held.borrow_mut().pop().unwrap();
+        let mut node = w.wire.node.take().unwrap();
+        let _ = serve::<S, _>(&mut node, w.wire.device.get(), &late).await;
+        w.wire.node.set(Some(node));
+        let mut other = w.open().await.unwrap();
+        assert_eq!(other.get(p, b"a", None).await.unwrap(), None);
+    });
 }

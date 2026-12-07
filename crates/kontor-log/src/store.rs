@@ -59,6 +59,9 @@ pub const F_PAGE: u8 = 14;
 /// A node's answer to a client's greeting, kept for when it cannot be
 /// reached, on the client's own mirrors.
 pub const F_HELLO: u8 = 15;
+/// The number of a queued write that was sent at least once, on a
+/// client's own mirrors.
+pub const F_SENT: u8 = 16;
 
 /// A frame read back during recovery.
 pub struct Frame {

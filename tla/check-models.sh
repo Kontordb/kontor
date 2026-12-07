@@ -24,6 +24,11 @@ models=(
   "ClientNode|MCClientNode_replay|Once"
   "ClientNode|MCClientNode_proof|Agreement"
   "ClientNode|MCClientNode_unasked|AgreementUnasked"
+  "OfflineSubmission|MCOfflineSubmission|pass"
+  "OfflineSubmission|MCOfflineSubmission_dedup|Once"
+  "OfflineSubmission|MCOfflineSubmission_validate|Serializable"
+  "OfflineSubmission|MCOfflineSubmission_checklog|RefusedTrue"
+  "OfflineSubmission|MCOfflineSubmission_discard|RefusedTrue"
 )
 
 for entry in "${models[@]}"; do
