@@ -19,14 +19,20 @@
 //! (a key starting `\xffkontor/void/`): the original can never be
 //! ordered after it, and if it already was, the client reports it
 //! committed. What is at a sequence number is told by its statement's
-//! commitment root, which the client keeps for each queued write. `tla/OfflineSubmission.tla` checks these rules.
+//! commitment root, which the client keeps for each queued write.
+//! `tla/OfflineSubmission.tla` checks these rules.
+//!
+//! A queued write is kept sealed under a key of its own, held in the key
+//! tree (D-118): when it settles, its key is dropped, and once the tree is
+//! stored again and older roots are destroyed, what it wrote cannot be read
+//! back from the device's storage, whatever was erased since.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use kontor_caps::{BlockStore, Entropy};
-use kontor_crypto::CipherSuite;
+use kontor_crypto::{CipherSuite, WrapKey, siv};
 use kontor_log::KvError;
 use kontor_log::codec::{Reader, Writer};
 use kontor_log::log::NodeApi;
@@ -35,7 +41,10 @@ use kontor_page::entry::{Op as RecOp, Record, SubjectRef};
 use kontor_page::log::SignedStatement;
 use kontor_types::{AuthorId, PartitionId, Seq, Version};
 
+use zeroize::Zeroizing;
+
 use crate::client::{Ack, Client, Prepared, Signer, Txn};
+use crate::keytree::{KeyTree, read_ct, write_ct};
 
 /// How long a queued write is sent on its own, in milliseconds: 7 days
 /// (D-56).
@@ -105,6 +114,34 @@ impl<S: CipherSuite> Tentative<S> {
             w.put(blind);
         }
         Ok(w.finish())
+    }
+
+    /// Its number, then the rest sealed under `key`, bound to the number.
+    fn seal(&self, key: &WrapKey<S>) -> Result<Vec<u8>, KvError> {
+        let id = self.id.to_be_bytes();
+        let plain = Zeroizing::new(self.encode()?);
+        let mut w = Writer::new();
+        w.put(&id);
+        write_ct(
+            &mut w,
+            &siv::seal(key, &[&b"tentative"[..], &id].concat(), &plain)?,
+        )?;
+        Ok(w.finish())
+    }
+
+    /// Opens what [`Tentative::seal`] sealed.
+    fn open(key: &WrapKey<S>, payload: &[u8]) -> Result<Self, KvError> {
+        let mut r = Reader::new(payload);
+        let id: [u8; 8] = r.array()?;
+        let ct = read_ct::<S>(&mut r)?;
+        r.finish()?;
+        let ad = [&b"tentative"[..], &id].concat();
+        let plain = Zeroizing::new(siv::open(key, &ad, &ct).map_err(|_| KvError::KeyCustody)?);
+        let t = Self::decode(&plain)?;
+        if t.id.to_be_bytes() != id {
+            return Err(KvError::Corrupt);
+        }
+        Ok(t)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, KvError> {
@@ -197,19 +234,23 @@ impl<S: CipherSuite> Default for Queue<S> {
 
 impl<S: CipherSuite> Queue<S> {
     /// The queue that `frames` leave, and the sequence numbers its writes
-    /// hold.
-    pub(crate) fn read(frames: &[Frame]) -> Result<(Self, BTreeMap<AuthorId, Seq>), KvError> {
+    /// hold. Each pending write opens with its key from `keys`.
+    pub(crate) fn read(
+        frames: &[Frame],
+        keys: &KeyTree<S>,
+    ) -> Result<(Self, BTreeMap<AuthorId, Seq>), KvError> {
         let mut q = Self::default();
+        let mut sealed = BTreeMap::new();
         for f in frames {
             match f.kind {
                 F_TENTATIVE => {
-                    let t = Tentative::decode(&f.payload)?;
-                    q.next = q.next.max(t.id.checked_add(1).ok_or(KvError::Corrupt)?);
-                    q.pending.insert(t.id, t);
+                    let id = number(f.payload.get(..8).ok_or(KvError::Corrupt)?)?;
+                    q.next = q.next.max(id.checked_add(1).ok_or(KvError::Corrupt)?);
+                    sealed.insert(id, f.payload.as_slice());
                 }
                 F_SETTLED => {
                     let id = number(&f.payload)?;
-                    q.pending.remove(&id);
+                    sealed.remove(&id);
                     q.sent.remove(&id);
                 }
                 F_SENT => {
@@ -217,6 +258,10 @@ impl<S: CipherSuite> Queue<S> {
                 }
                 _ => {}
             }
+        }
+        for (id, payload) in sealed {
+            let key = keys.queue_key(id).ok_or(KvError::KeyCustody)?;
+            q.pending.insert(id, Tentative::open(key, payload)?);
         }
         let mut seqs: BTreeMap<AuthorId, Seq> = BTreeMap::new();
         for t in q.pending.values() {
@@ -263,7 +308,12 @@ where
             queued: now,
             prepared,
         };
-        let bytes = t.encode()?;
+        // Its key is durable first: a frame without one could not be read.
+        let r = self.local.keys.add_queue_key(id, &mut self.local.entropy);
+        self.poison(r)?;
+        self.persist_keys().await?;
+        let key = self.local.keys.queue_key(id).ok_or(KvError::KeyCustody)?;
+        let bytes = t.seal(key)?;
         let r = async {
             self.local.home.put_frame(F_TENTATIVE, &bytes).await?;
             self.local.home.sync().await
@@ -483,6 +533,21 @@ where
         .await;
         self.poison(r)?;
         self.local.queue.sent.remove(&id);
-        Ok(self.local.queue.pending.remove(&id))
+        let t = self.local.queue.pending.remove(&id);
+        // Its key goes, with any a crash left of writes no longer queued.
+        let pending = &self.local.queue.pending;
+        let gone: Vec<u64> = self
+            .local
+            .keys
+            .queue_keys()
+            .filter(|k| !pending.contains_key(k))
+            .collect();
+        let r = self
+            .local
+            .keys
+            .drop_queue_keys(&gone, &mut self.local.entropy);
+        self.poison(r)?;
+        self.persist_keys().await?;
+        Ok(t)
     }
 }

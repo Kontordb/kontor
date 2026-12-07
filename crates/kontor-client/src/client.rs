@@ -1986,7 +1986,7 @@ where
             .rfind(|f| f.kind == F_CHECKPOINT)
             .map(|f| Checkpoint::decode(&f.payload))
             .transpose()?;
-        let (queue, seqs) = crate::offline::Queue::read(&kept.frames)?;
+        let (queue, seqs) = crate::offline::Queue::read(&kept.frames, &keys)?;
         let mut local = Local::new(home, entropy, custody, keys);
         local.queue = queue;
         local.next_seq = seqs;

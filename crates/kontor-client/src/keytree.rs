@@ -286,6 +286,10 @@ pub struct KeyTree<S: CipherSuite> {
     rekeys: BTreeMap<PartitionId, u32>,
     /// Other secrets stored under the root.
     vault: Vec<u8>,
+    /// The key each queued write is sealed under on the device, by its
+    /// number: dropped when it settles, so that what it wrote cannot be read
+    /// back once the root it was stored under is destroyed.
+    queue: BTreeMap<u64, WrapKey<S>>,
 }
 
 const fn leaf_node(slot: u32) -> u32 {
@@ -368,6 +372,7 @@ impl<S: CipherSuite> KeyTree<S> {
             leaves: BTreeMap::new(),
             rekeys: BTreeMap::new(),
             vault: Vec::new(),
+            queue: BTreeMap::new(),
         })
     }
 
@@ -383,6 +388,39 @@ impl<S: CipherSuite> KeyTree<S> {
         entropy: &mut impl Entropy,
     ) -> Result<(), KvError> {
         self.vault = secrets;
+        self.rotate_root(entropy)
+    }
+
+    /// The key queued write `id` is sealed under, if it has one.
+    pub(crate) fn queue_key(&self, id: u64) -> Option<&WrapKey<S>> {
+        self.queue.get(&id)
+    }
+
+    /// The numbers of the queued writes that have keys.
+    pub(crate) fn queue_keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.queue.keys().copied()
+    }
+
+    /// A new key for queued write `id`.
+    pub(crate) fn add_queue_key(
+        &mut self,
+        id: u64,
+        entropy: &mut impl Entropy,
+    ) -> Result<(), KvError> {
+        self.queue.insert(id, WrapKey::generate(entropy)?);
+        self.rotate_root(entropy)
+    }
+
+    /// Drops the keys of queued writes `ids`. They cannot be read once the
+    /// tree is stored and older roots are destroyed.
+    pub(crate) fn drop_queue_keys(
+        &mut self,
+        ids: &[u64],
+        entropy: &mut impl Entropy,
+    ) -> Result<(), KvError> {
+        for id in ids {
+            self.queue.remove(id);
+        }
         self.rotate_root(entropy)
     }
 
@@ -531,6 +569,15 @@ impl<S: CipherSuite> KeyTree<S> {
             write_ct(&mut w, &wrap_leaf(parent, &leaf_ad(*slot, label), key)?)?;
         }
         write_ct(&mut w, &siv::seal(&self.root, b"vault", &self.vault)?)?;
+        // Only with queued writes: a tree without is stored as before.
+        if !self.queue.is_empty() {
+            let mut keys = Zeroizing::new(Vec::with_capacity(self.queue.len().saturating_mul(40)));
+            for (id, k) in &self.queue {
+                keys.extend_from_slice(&id.to_be_bytes());
+                keys.extend_from_slice(k.reveal().as_slice());
+            }
+            write_ct(&mut w, &siv::seal(&self.root, b"queue", &keys)?)?;
+        }
         Ok(w.finish())
     }
 
@@ -550,8 +597,21 @@ impl<S: CipherSuite> KeyTree<S> {
             wrapped_leaves.push((slot, label, read_ct::<S>(&mut r)?));
         }
         let vault = read_ct::<S>(&mut r)?;
+        let queued = (r.remaining() > 0)
+            .then(|| read_ct::<S>(&mut r))
+            .transpose()?;
         r.finish()?;
         let vault = siv::open(&root, b"vault", &vault).map_err(|_| KvError::KeyCustody)?;
+        let mut queue = BTreeMap::new();
+        if let Some(q) = queued {
+            let keys =
+                Zeroizing::new(siv::open(&root, b"queue", &q).map_err(|_| KvError::KeyCustody)?);
+            let mut r = Reader::new(&keys);
+            while r.remaining() > 0 {
+                let id = u64::from_be_bytes(r.array()?);
+                queue.insert(id, WrapKey::from_secret(Secret32::from_bytes(r.array()?)));
+            }
+        }
         let mut t = Self {
             version,
             root,
@@ -559,6 +619,7 @@ impl<S: CipherSuite> KeyTree<S> {
             leaves: BTreeMap::new(),
             rekeys: BTreeMap::new(),
             vault,
+            queue,
         };
         // Parents have smaller indices, so ascending order unwraps
         // top-down.

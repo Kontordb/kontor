@@ -329,6 +329,18 @@ impl SimDisk {
         self.disk.with(|s| s.pages.len()).unwrap_or(0)
     }
 
+    /// Whether `bytes` appear in any stored page, as a thief who took the
+    /// disk would look for them.
+    pub fn holds(&self, bytes: &[u8]) -> bool {
+        self.disk
+            .with(|s| {
+                s.pages
+                    .iter()
+                    .any(|p| p.data.windows(bytes.len()).any(|w| w == bytes))
+            })
+            .unwrap_or(false)
+    }
+
     /// Whether no page is stored.
     pub fn is_empty(&self) -> bool {
         self.len() == 0

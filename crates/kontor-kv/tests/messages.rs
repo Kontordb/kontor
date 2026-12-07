@@ -2662,6 +2662,38 @@ fn a_write_refused_when_sent_again_is_committed_if_the_log_holds_it() {
     });
 }
 
+/// What a queued write writes is not on the device's disk in the clear,
+/// and once it settles, not even sealed under a key the device still has.
+#[test]
+fn queued_writes_are_sealed_on_the_device() {
+    use kontor_client::offline::WINDOW;
+    const NOW: u64 = 1_800_000_000_000;
+    run(3, |mut w| async move {
+        let mut c = w.create().await;
+        let p = c
+            .create_partition(&w.alice, KS, Mode::Serializable, [&w.alice, &w.bob])
+            .await
+            .unwrap();
+        let mut t = c.begin(p).unwrap();
+        t.put(b"k-a7f3c2", b"MARKER-7f3a9b");
+        c.queue(t, &w.dave, NOW).await.unwrap();
+        assert!(!w.home.holds(b"MARKER-7f3a9b"));
+        assert!(!w.home.holds(b"k-a7f3c2"));
+        // Reopened, the device reads its queue.
+        drop(c);
+        let mut c = w.open().await.unwrap();
+        let queued: Vec<_> = c.tentative().map(|t| t.writes().count()).collect();
+        assert_eq!(queued, [1]);
+        let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
+        assert!(report.stopped.is_none());
+        assert_eq!(report.settled.len(), 1);
+        assert_eq!(c.tentative().count(), 0);
+        drop(c);
+        let c = w.open().await.unwrap();
+        assert_eq!(c.tentative().count(), 0);
+    });
+}
+
 /// OfflineSubmission.tla's VoidOnDiscard, the other way: a queued write
 /// whose request is held up in the network is discarded, through a lost
 /// answer, and when the request reaches the node at last, it is not
