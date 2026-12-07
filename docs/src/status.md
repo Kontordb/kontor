@@ -42,6 +42,11 @@ every push; and AI red-team rounds on each new design (not audits).
   [what browsers keep](browsers.md). Safari does after seven days without
   a visit.
 - **Packages** are on GitHub releases only, not on public registries.
+- **On Windows, debug builds of extensions crash.** The tests that call
+  the host from an extension end in an access violation inside `wasmi`,
+  the WebAssembly interpreter, when built for debugging; release builds,
+  which the packages are, pass them, and Windows is tested in release.
+  The cause is not yet known.
 
 ## Next
 

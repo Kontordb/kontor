@@ -298,6 +298,13 @@ a test that failed first:
   their device; and a device sealed under a passkey does not load without
   it.
 
+### Known limits
+
+- On Windows, the tests that call the host from a WebAssembly extension end
+  in an access violation inside `wasmi` in debug builds, with any stack
+  size. Release builds pass every test, and CI tests Windows in release.
+  The cause is not yet known (spec doc 18, open points).
+
 ### Changed
 
 - Index names are unique in their keyspace, not only in their table, so

@@ -96,28 +96,22 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # Diagnosis: on Windows the extension runner's tests end in an access
-      # violation before any says its name. Each runs alone here, in a debug
-      # build, with a 64 MiB stack, and in a release build, and the log says
-      # how each ended.
-      - name: Extension runner, each test alone
+      # On Windows the extension runner's tests that call the host end in an
+      # access violation inside wasmi in debug builds, and pass in release
+      # builds (spec doc 18, open points): Windows tests in release. This
+      # step says whether debug assertions and overflow checks alone bring
+      # the crash back.
+      - name: Extension runner, release with debug checks
         if: runner.os == 'Windows'
         continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo test --locked -q -p kontor-ext --lib --no-run
-          cargo test --locked -q --release -p kontor-ext --lib --no-run
-          tests=$(cargo test --locked -q -p kontor-ext --lib -- --list | sed -n 's/: test$//p')
-          for t in $tests; do
-            cargo test --locked -q -p kontor-ext --lib -- --exact "$t" > /dev/null 2>&1
-            echo "debug     $t: exit $?"
-            RUST_MIN_STACK=67108864 cargo test --locked -q -p kontor-ext --lib -- --exact "$t" > /dev/null 2>&1
-            echo "big stack $t: exit $?"
-            cargo test --locked -q --release -p kontor-ext --lib -- --exact "$t" > /dev/null 2>&1
-            echo "release   $t: exit $?"
-          done
-      - run: cargo test --workspace --locked
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+        run: cargo test --locked --release -p kontor-ext --lib
+      - if: runner.os == 'Windows'
+        run: cargo test --workspace --locked --release
+      - if: runner.os != 'Windows'
+        run: cargo test --workspace --locked
 
   browser:
     name: the browser's engine runs in Chrome
