@@ -79,7 +79,20 @@ policies that keys do not enforce.
 Stating these plainly is part of the design (doc 00 §3.2):
 
 - **Denial of service** by the node operator cannot be prevented. With one
-  node in M1, it cannot even be mitigated by replication.
+  node in M1, it cannot even be mitigated by replication. Nor are the
+  services that anyone may reach protected from it by Kontor itself: an
+  anchor log takes entries from anyone (`POST /add`; it cannot forge one,
+  as devices check each entry's signature, but it can grow the log), and
+  a node's WebSocket port counts its 64 connections per address, which
+  behind a proxy is the proxy's. Put such services behind the access
+  control and rate limits of the network they serve. A node, or the proxy
+  in front of it, can also make a browser hold up to 256 MiB for one
+  message.
+- **Rolling back a device's storage**, by someone who can write it, is not
+  detected on the device: as with files on a computer restored from a
+  backup, a browser profile put back to an older state opens with the
+  older keys and queued writes. The log's freshness checks still catch a
+  node that rolls back.
 - **A compromised client device** exposes what its keys protect. Timing
   side channels of query execution on the device are out of scope; key
   handling is written to run in constant time (D-43).

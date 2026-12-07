@@ -142,6 +142,12 @@ impl Keys {
     pub const fn kept(&self) -> bool {
         self.prf.is_some()
     }
+
+    /// Whether the device has keys sealed under a passkey: then, without
+    /// it, none of its secrets load or are replaced.
+    pub fn sealed(&self) -> bool {
+        self.files.any(PREFIX)
+    }
 }
 
 impl Keystore for Keys {
@@ -165,6 +171,7 @@ impl SecretStore for Secret {
                 Some(sealed) => Ok(open(prf, &self.keys.device, &self.name, &sealed)?.to_vec()),
                 None => Ok(Vec::new()),
             },
+            None if self.keys.sealed() => Err(IoError::Device),
             None => Ok(self
                 .keys
                 .memory
@@ -181,6 +188,7 @@ impl SecretStore for Secret {
                 let sealed = seal(prf, &self.keys.device, &self.name, secrets)?;
                 self.keys.files.put(&[PREFIX, &self.name].concat(), sealed);
             }
+            None if self.keys.sealed() => return Err(IoError::Device),
             None => {
                 let kept = Zeroizing::new(secrets.to_vec());
                 self.keys
@@ -242,11 +250,18 @@ mod tests {
         assert_eq!(again.open("device").load().unwrap(), b"secret");
         // Another passkey opens nothing.
         assert!(
-            Keys::new(Some([4; 32]), "a", files)
+            Keys::new(Some([4; 32]), "a", files.clone())
                 .open("device")
                 .load()
                 .is_err()
         );
+        // Nor does no passkey: it would look like a device with no keys,
+        // whose next `kontor key` would replace them.
+        let none = Keys::new(None, "a", files.clone());
+        assert!(none.sealed());
+        assert!(none.open("device").load().is_err());
+        assert!(none.open("device").replace(b"new").is_err());
+        assert_eq!(again.open("device").load().unwrap(), b"secret");
     }
 
     #[test]

@@ -4,10 +4,12 @@
  *
  * A failing call returns NULL, or -1, and stores its reason in *error if
  * error is not NULL; free that with kontor_string_free. A handle may be
- * used from any thread; params and answers from one thread at a time.
- * Text is UTF-8, passed with its length; text that comes out also ends
- * with a NUL, which the length leaves out. Every pointer a call returns
- * stays valid until the object it came from is freed.
+ * used from any thread; params and answers from one thread at a time, and
+ * none of them while it is being freed or closed. Text is UTF-8, passed
+ * with its length; text that comes out also ends with a NUL, which the
+ * length leaves out. Column names and reasons come as C strings only: a
+ * NUL in one ends it. Every pointer a call returns stays valid until the
+ * object it came from is freed.
  */
 #ifndef KONTOR_H
 #define KONTOR_H
@@ -35,6 +37,7 @@ enum {
 
 /* Opens the domain of the device in dir, which the kontor program set up. */
 kontor *kontor_open(const char *dir, char **error);
+/* Closes the domain, and returns once it is closed. */
 void kontor_close(kontor *k);
 /* 1 if the node could be reached when the domain was opened, 0 if not
  * (writes then wait on the device), -1 if the domain stopped. */
@@ -63,7 +66,8 @@ int kontor_answer_type(const kontor_answer *a, size_t row, size_t column);
 int kontor_answer_bool(const kontor_answer *a, size_t row, size_t column);
 int64_t kontor_answer_int(const kontor_answer *a, size_t row, size_t column);
 double kontor_answer_float(const kontor_answer *a, size_t row, size_t column);
-/* Text and bytes cells; *len (if len is not NULL) gets their length. */
+/* Text and bytes cells; *len (if len is not NULL) gets their length.
+ * Empty bytes give a pointer that is not NULL but must not be read. */
 const uint8_t *kontor_answer_bytes(const kontor_answer *a, size_t row,
                                    size_t column, size_t *len);
 

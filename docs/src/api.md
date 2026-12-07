@@ -102,7 +102,8 @@ await db.close();
   extension: `bindings/web/passkey.js` makes the passkey (`enroll`) and
   gets its output (`unlock`). With it, the device's keys are sealed under it and kept;
   without it (`undefined`), they live for the session only, and the
-  device must be set up again next time.
+  device must be set up again next time. A device whose keys are sealed
+  under a passkey does not load without it.
 - **Pages.** In a dedicated worker, pages are kept in the Origin Private
   File System; on a page, in IndexedDB. Run Kontor in a worker where you
   can; `device.release()` lets another worker open the same device.
@@ -117,7 +118,8 @@ await db.close();
   speak the node's own TLS, so the proxy sees only ciphertext.
 - **Witnesses and logs** are reached over `fetch`, so they must be
   served over HTTPS to an HTTPS page. `kontor-server` allows any origin
-  to read what they answer.
+  to read what they answer: it is public and signed, but a log on an
+  intranet can then be read by any page an insider visits.
 - Commands that need files or processes, such as importing from SQLite,
   loading an extension from a file or serving as a delegate, are for the
   `kontor` program.

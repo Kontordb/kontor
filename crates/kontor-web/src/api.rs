@@ -83,7 +83,8 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// If `prf` is not 32 bytes, or the browser's storage cannot be opened.
+    /// If `prf` is not 32 bytes, or is missing for a device whose keys are
+    /// sealed under a passkey, or the browser's storage cannot be opened.
     pub async fn load(name: String, prf: Option<Vec<u8>>) -> Result<Self, JsError> {
         let prf = match prf {
             Some(p) => Some(
@@ -119,6 +120,11 @@ impl Device {
             Kept::Idb(db)
         };
         let keys = Keys::new(prf, &name, files.clone());
+        if !keys.kept() && keys.sealed() {
+            return Err(fail(
+                "this device's keys are sealed under a passkey: load it with the passkey's PRF output",
+            ));
+        }
         Ok(Self {
             host: Browser::new(kept, files),
             keys,

@@ -27,6 +27,16 @@ impl Files {
         })))
     }
 
+    /// Whether there is a file whose name starts with `prefix`.
+    pub fn any(&self, prefix: &str) -> bool {
+        let k = self.0.borrow();
+        let mut after = k.files.range::<str, _>((
+            core::ops::Bound::Included(prefix),
+            core::ops::Bound::Unbounded,
+        ));
+        after.next().is_some_and(|(n, _)| n.starts_with(prefix))
+    }
+
     /// The file of that name, if there is one.
     pub fn get(&self, name: &str) -> Option<Vec<u8>> {
         self.0.borrow().files.get(name).cloned()

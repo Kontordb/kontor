@@ -96,7 +96,8 @@ impl Answer {
     }
 }
 
-/// `s` for C: a NUL inside it ends it.
+/// `s` for C: a NUL inside it ends it. Only column names and reasons are
+/// passed so; cells carry their length.
 fn c_string(s: String) -> CString {
     let mut b = s.into_bytes();
     if let Some(at) = b.iter().position(|&c| c == 0) {
@@ -212,7 +213,8 @@ pub unsafe extern "C" fn kontor_online(k: *const Kontor) -> c_int {
 ///
 /// `k` came from `kontor_open` and was not closed; `sql` is a
 /// NUL-terminated string; `params` is null or came from
-/// `kontor_params_new` and was not freed; `error` is null or writable.
+/// `kontor_params_new` and was not freed, and no other call is using it;
+/// `error` is null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kontor_run(
     k: *const Kontor,
@@ -243,7 +245,8 @@ pub unsafe extern "C" fn kontor_run(
 ///
 /// # Safety
 ///
-/// `s` is null or came from a call here, and was not freed.
+/// `s` is null or came from a call here, and was not freed, and no other
+/// call is using it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kontor_string_free(s: *mut c_char) {
     if !s.is_null() {
@@ -262,7 +265,8 @@ pub extern "C" fn kontor_params_new() -> *mut Params {
 ///
 /// # Safety
 ///
-/// `p` is null or came from `kontor_params_new` and was not freed.
+/// `p` is null or came from `kontor_params_new` and was not freed, and no
+/// other call is using it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kontor_params_free(p: *mut Params) {
     if !p.is_null() {
@@ -367,7 +371,8 @@ pub unsafe extern "C" fn kontor_params_bytes(p: *mut Params, at: *const u8, len:
 ///
 /// # Safety
 ///
-/// `a` is null or came from `kontor_run` and was not freed.
+/// `a` is null or came from `kontor_run` and was not freed, and no other
+/// call is using it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kontor_answer_free(a: *mut Answer) {
     if !a.is_null() {
@@ -496,7 +501,8 @@ pub unsafe extern "C" fn kontor_answer_float(a: *const Answer, row: usize, colum
 
 /// A text or bytes cell: where its bytes are, with their number in `*len`
 /// if `len` is not null. Text ends with a NUL, which `*len` leaves out.
-/// Any other cell gives null and 0.
+/// Empty bytes give a pointer that is not null but must not be read, and
+/// 0. Any other cell gives null and 0.
 ///
 /// # Safety
 ///
@@ -667,6 +673,36 @@ mod tests {
             kontor_string_free(error);
             assert_eq!(kontor_online(ptr::null()), -1);
             kontor_close(ptr::null_mut());
+        }
+    }
+
+    /// Cells come out as the header says: empty bytes with a pointer and 0,
+    /// any other cell that is no text or bytes with null and 0, and a NUL
+    /// in a column's name ends it.
+    #[test]
+    fn cells_come_out_as_the_header_says() {
+        let a = Answer {
+            columns: vec![c_string("a\0b".into())],
+            rows: vec![vec![
+                Out::Bytes(Vec::new()),
+                Out::Int(1),
+                Out::Text(vec![0]),
+            ]],
+            changed: 0,
+        };
+        let mut len = 7;
+        // SAFETY: `a` lives through the calls, and `len` is writable.
+        unsafe {
+            assert!(!kontor_answer_bytes(&raw const a, 0, 0, &raw mut len).is_null());
+            assert_eq!(len, 0);
+            len = 7;
+            assert!(kontor_answer_bytes(&raw const a, 0, 1, &raw mut len).is_null());
+            assert_eq!(len, 0);
+            len = 7;
+            assert!(!kontor_answer_bytes(&raw const a, 0, 2, &raw mut len).is_null());
+            assert_eq!(len, 0);
+            let name = CStr::from_ptr(kontor_answer_column(&raw const a, 0));
+            assert_eq!(name.to_bytes(), b"a");
         }
     }
 }
