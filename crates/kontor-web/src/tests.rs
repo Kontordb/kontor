@@ -21,6 +21,9 @@ use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 use crate::api::Device;
 use crate::browser::{Database, IdbPages, Opfs, OpfsPages};
+use crate::files::Files;
+use crate::host::{Browser, Kept};
+use crate::keys::Keys;
 use crate::link::WsDialer;
 use crate::pages::{PageStore, Pages};
 
@@ -141,6 +144,48 @@ async fn a_device_keeps_its_keys_under_its_passkey() {
     // A passkey's PRF output is 32 bytes.
     let e = Device::load(fresh("short"), Some(alloc::vec![1; 31])).await;
     assert!(e.is_err());
+}
+
+/// A secret replaced before a page sync is durable once the sync is: a
+/// key tree's frame never outlives the root it is wrapped under.
+#[wasm_bindgen_test]
+async fn secrets_are_saved_before_the_pages_after_them() {
+    use kontor::{Host as _, Keystore as _};
+    let name = fresh("roots");
+    let db = Database::open(&name).await.unwrap();
+    let files = Files::loaded(db.files().await.unwrap());
+    let host = Browser::new(Kept::Idb(db), files.clone());
+    let keys = Keys::new(Some([5; 32]), &name, files);
+    keys.open("roots").replace(b"new").unwrap();
+    let store = host.store("data", PageSize::MIN).unwrap();
+    store.append(&page(PageSize::MIN, 1)).await.unwrap();
+    let _ = store.sync().await.unwrap();
+    // The tab closes here, before the command saves anything.
+    drop((store, host, keys));
+    let db = Database::open(&name).await.unwrap();
+    let files = Files::loaded(db.files().await.unwrap());
+    let keys = Keys::new(Some([5; 32]), &name, files);
+    assert_eq!(keys.open("roots").load().unwrap(), b"new");
+}
+
+/// Where a device's pages are is kept when it is made, and it loads from
+/// there after.
+#[wasm_bindgen_test]
+async fn a_device_loads_its_pages_from_where_it_kept_them() {
+    let name = fresh("where");
+    let db = Database::open(&name).await.unwrap();
+    db.save_files(&[("storage".into(), b"indexeddb".to_vec())])
+        .await
+        .unwrap();
+    let d = Device::load(name, None).await.unwrap();
+    assert_eq!(d.storage(), "indexeddb");
+    d.release();
+    let name = fresh("where");
+    let d = Device::load(name.clone(), None).await.unwrap();
+    assert_eq!(d.storage(), "opfs");
+    d.release();
+    let kept = Database::open(&name).await.unwrap().files().await.unwrap();
+    assert_eq!(kept.get("storage").map(Vec::as_slice), Some(&b"opfs"[..]));
 }
 
 /// The identity CI's node lets in (`.github/workflows/ci.yml`).

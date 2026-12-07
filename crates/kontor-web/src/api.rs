@@ -69,14 +69,17 @@ pub struct Said {
     pub warnings: String,
 }
 
+/// The small file that says where a device's pages are kept.
+const STORAGE: &str = "storage";
+
 #[wasm_bindgen]
 impl Device {
     /// The device named `name` in this browser, made by the first command.
     /// `prf` is the 32-byte output of a passkey's WebAuthn PRF extension:
     /// with it, the device's keys are kept, sealed under it (D-91);
-    /// without, they are held for this session only (D-92). In a worker,
-    /// pages are kept in the Origin Private File System; elsewhere, in
-    /// IndexedDB (D-88).
+    /// without, they are held for this session only (D-92). Made in a
+    /// worker, its pages are kept in the Origin Private File System, and it
+    /// loads only in a worker after; made elsewhere, in IndexedDB (D-88).
     ///
     /// # Errors
     ///
@@ -91,12 +94,31 @@ impl Device {
         };
         let db = Database::open(&name).await.map_err(fail)?;
         let files = Files::loaded(db.files().await.map_err(fail)?);
-        let kept = if browser::has_opfs() {
+        // Where its pages are is chosen once, when it is made, and kept: a
+        // device loaded where it was not made would otherwise find no pages.
+        let opfs = match files.get(STORAGE).as_deref() {
+            Some(b"opfs") if !browser::has_opfs() => {
+                return Err(fail(
+                    "this device keeps its pages in OPFS: load it in a dedicated worker",
+                ));
+            }
+            Some(b"opfs") => true,
+            Some(b"indexeddb") => false,
+            Some(_) => return Err(fail("this device's storage is not one this build knows")),
+            None => {
+                let opfs = browser::has_opfs();
+                let chosen: &[u8] = if opfs { b"opfs" } else { b"indexeddb" };
+                files.put(STORAGE, chosen.to_vec());
+                db.save_files(&files.changed()).await.map_err(fail)?;
+                opfs
+            }
+        };
+        let kept = if opfs {
             Kept::Opfs(Opfs::new(&name), db)
         } else {
             Kept::Idb(db)
         };
-        let keys = Keys::new(prf, files.clone());
+        let keys = Keys::new(prf, &name, files.clone());
         Ok(Self {
             host: Browser::new(kept, files),
             keys,

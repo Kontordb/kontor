@@ -75,8 +75,10 @@ pub struct PageStore<P> {
 struct State {
     /// How many pages are durable, once known.
     durable: Option<u64>,
-    /// Pages appended since, in order.
+    /// Pages appended since, in order, those a sync is writing among them.
     pending: Vec<Vec<u8>>,
+    /// Whether a sync is writing.
+    syncing: bool,
 }
 
 impl<P: Pages> PageStore<P> {
@@ -88,6 +90,7 @@ impl<P: Pages> PageStore<P> {
             state: RefCell::new(State {
                 durable: None,
                 pending: Vec::new(),
+                syncing: false,
             }),
         }
     }
@@ -101,6 +104,21 @@ impl<P: Pages> PageStore<P> {
         let mut s = self.state.borrow_mut();
         // Another call may have asked meanwhile; the first answer stands.
         Ok(*s.durable.get_or_insert(n))
+    }
+
+    /// Writes `pages` from `durable` on, if the storage holds as many
+    /// pages as this store knows of: if it holds more, another store over
+    /// it (another tab, or another command at once) wrote them, and
+    /// writing here would overwrite pages it attested durable.
+    async fn write(&self, durable: u64, pages: &[Vec<u8>]) -> Result<u64, IoError> {
+        let count = u64::try_from(pages.len()).map_err(|_| IoError::Full)?;
+        if count > 0 {
+            if self.pages.count().await? != durable {
+                return Err(IoError::Device);
+            }
+            self.pages.save(durable, pages).await?;
+        }
+        Ok(count)
     }
 
     fn index(pos: SegmentPos) -> Option<u64> {
@@ -155,19 +173,24 @@ impl<P: Pages> BlockStore for PageStore<P> {
     )]
     async fn sync(&self) -> Result<Synced, IoError> {
         let durable = self.durable().await?;
-        let pending = core::mem::take(&mut self.state.borrow_mut().pending);
-        let count = u64::try_from(pending.len()).map_err(|_| IoError::Full)?;
-        if count > 0
-            && let Err(e) = self.pages.save(durable, &pending).await
-        {
-            // What was not written stays to be written.
+        // The pages stay pending, and keep their positions, until they are
+        // written: one appended meanwhile follows them.
+        let pending = {
             let mut s = self.state.borrow_mut();
-            let later = core::mem::replace(&mut s.pending, pending);
-            s.pending.extend(later);
-            return Err(e);
-        }
-        let total = durable.checked_add(count).ok_or(IoError::Full)?;
+            if s.syncing {
+                // Two syncs at once could finish in either order, the
+                // shorter last: one engine uses a store at a time.
+                return Err(IoError::Device);
+            }
+            s.syncing = true;
+            s.pending.clone()
+        };
+        let written = self.write(durable, &pending).await;
         let mut s = self.state.borrow_mut();
+        s.syncing = false;
+        let count = written?;
+        s.pending.drain(..pending.len());
+        let total = durable.checked_add(count).ok_or(IoError::Full)?;
         s.durable = Some(total);
         let through = match total.checked_sub(1) {
             Some(last) => Some(Self::position(last)?),
@@ -240,6 +263,86 @@ mod tests {
             assert!(buf.as_bytes().iter().all(|x| *x == 4));
             assert_eq!(again.sync().await.unwrap().through(), Some(next));
         });
+    }
+
+    /// Two stores over the same pages, as two tabs or two commands at once
+    /// would have: the second to sync finds pages it did not know of, and
+    /// refuses, rather than write over pages the first attested durable.
+    #[test]
+    fn a_store_does_not_write_over_anothers_pages() {
+        let size = PageSize::MIN;
+        let memory = Memory::default();
+        let (a, b) = (
+            PageStore::new(memory.clone(), size),
+            PageStore::new(memory.clone(), size),
+        );
+        run(async {
+            let at = a.append(&page(size, 1)).await.unwrap();
+            b.append(&page(size, 2)).await.unwrap();
+            assert!(b.sync().await.unwrap().covers(at));
+            assert_eq!(a.sync().await.err(), Some(IoError::Device));
+            let mut buf = PageBuf::zeroed(size).unwrap();
+            b.read(at, &mut buf).await.unwrap();
+            assert!(buf.as_bytes().iter().all(|x| *x == 2));
+        });
+    }
+
+    /// Memory that takes a turn to save: the first poll of a save waits.
+    #[derive(Clone, Default)]
+    struct Slow(Memory);
+
+    impl Pages for Slow {
+        async fn count(&self) -> Result<u64, IoError> {
+            self.0.count().await
+        }
+
+        async fn load(&self, index: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            self.0.load(index, buf).await
+        }
+
+        async fn save(&self, index: u64, pages: &[Vec<u8>]) -> Result<(), IoError> {
+            let mut waited = false;
+            core::future::poll_fn(|cx| {
+                if waited {
+                    core::task::Poll::Ready(())
+                } else {
+                    waited = true;
+                    cx.waker().wake_by_ref();
+                    core::task::Poll::Pending
+                }
+            })
+            .await;
+            self.0.save(index, pages).await
+        }
+    }
+
+    /// A page appended while a sync is writing gets a position of its own,
+    /// and is written by the next sync.
+    #[test]
+    fn appends_during_a_sync_follow_what_it_writes() {
+        let size = PageSize::MIN;
+        let store = PageStore::new(Slow::default(), size);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        run(store.append(&page(size, 1))).unwrap();
+        let mut sync = core::pin::pin!(store.sync());
+        assert!(sync.as_mut().poll(&mut cx).is_pending());
+        let next = run(store.append(&page(size, 2))).unwrap();
+        assert_eq!(next, SegmentPos::new(0, 1));
+        let core::task::Poll::Ready(Ok(synced)) = sync.as_mut().poll(&mut cx) else {
+            panic!("the sync did not finish");
+        };
+        assert!(!synced.covers(next));
+        let mut again = core::pin::pin!(store.sync());
+        assert!(again.as_mut().poll(&mut cx).is_pending());
+        let core::task::Poll::Ready(Ok(synced)) = again.as_mut().poll(&mut cx) else {
+            panic!("the sync did not finish");
+        };
+        assert!(synced.covers(next));
+        let mut buf = PageBuf::zeroed(size).unwrap();
+        run(store.read(SegmentPos::new(0, 0), &mut buf)).unwrap();
+        assert!(buf.as_bytes().iter().all(|x| *x == 1));
+        run(store.read(next, &mut buf)).unwrap();
+        assert!(buf.as_bytes().iter().all(|x| *x == 2));
     }
 
     #[test]

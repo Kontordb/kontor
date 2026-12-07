@@ -51,7 +51,7 @@ impl Pages for Backend {
 }
 
 /// A device's store of pages in the browser.
-pub struct Store(PageStore<Backend>);
+pub struct Store(PageStore<Backend>, Browser);
 
 impl BlockReader for Store {
     async fn read(&self, at: SegmentPos, buf: &mut PageBuf) -> Result<(), IoError> {
@@ -64,7 +64,11 @@ impl BlockStore for Store {
         self.0.append(page).await
     }
 
+    /// Saves the small files that changed first: the sealed keys a page
+    /// refers to (a key tree's root, deposited just before) must be durable
+    /// before the page is, as on a file system (D-91).
     async fn sync(&self) -> Result<Synced, IoError> {
+        self.1.save().await?;
         self.0.sync().await
     }
 }
@@ -155,7 +159,7 @@ impl Host for Browser {
             }
             Kept::Idb(db) => Backend::Idb(IdbPages::new(db.clone(), name)),
         };
-        Ok(Store(PageStore::new(backend, size)))
+        Ok(Store(PageStore::new(backend, size), self.clone()))
     }
 
     fn dialer(

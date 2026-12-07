@@ -2,7 +2,8 @@
 //!
 //! With a passkey that has the WebAuthn PRF extension, each secret is
 //! sealed with ChaCha20-Poly1305 under a key derived from the PRF's output
-//! by HKDF-SHA256, with its name as associated data, and kept with the
+//! by HKDF-SHA256, with the device's name and its own as associated data,
+//! and kept with the
 //! other small files. Stolen browser storage is useless without the
 //! authenticator. Without one, secrets are held in memory for the session
 //! only, and never written: nothing weaker than a passkey protects keys at
@@ -42,20 +43,32 @@ fn key(prf: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     key
 }
 
-fn aad(name: &str) -> Vec<u8> {
-    [&b"kontor-web/"[..], name.as_bytes()].concat()
+/// What a sealed secret is bound to: the device it is of, and its name, so
+/// that one cannot pass for another device's, or for another secret.
+fn aad(device: &str, name: &str) -> Vec<u8> {
+    let len = u32::try_from(device.len())
+        .unwrap_or(u32::MAX)
+        .to_be_bytes();
+    [
+        &b"kontor-web/"[..],
+        &len,
+        device.as_bytes(),
+        name.as_bytes(),
+    ]
+    .concat()
 }
 
-/// Seals `secrets`, named `name`, under the passkey's PRF output.
+/// Seals `secrets`, named `name`, of device `device`, under the passkey's
+/// PRF output.
 ///
 /// # Errors
 ///
 /// If no randomness is to be had.
-pub fn seal(prf: &[u8; 32], name: &str, secrets: &[u8]) -> Result<Vec<u8>, IoError> {
+pub fn seal(prf: &[u8; 32], device: &str, name: &str, secrets: &[u8]) -> Result<Vec<u8>, IoError> {
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|_| IoError::Device)?;
     let cipher = ChaCha20Poly1305::new((&*key(prf)).into());
-    let aad = aad(name);
+    let aad = aad(device, name);
     let sealed = cipher
         .encrypt(
             &nonce.into(),
@@ -72,16 +85,22 @@ pub fn seal(prf: &[u8; 32], name: &str, secrets: &[u8]) -> Result<Vec<u8>, IoErr
 ///
 /// # Errors
 ///
-/// If it was sealed under another passkey or another name, was changed,
+/// If it was sealed under another passkey, for another device or under
+/// another name, was changed,
 /// or is in a format this does not know.
-pub fn open(prf: &[u8; 32], name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, IoError> {
+pub fn open(
+    prf: &[u8; 32],
+    device: &str,
+    name: &str,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, IoError> {
     let (&version, rest) = sealed.split_first().ok_or(IoError::Device)?;
     let (nonce, body) = rest.split_first_chunk::<12>().ok_or(IoError::Device)?;
     if version != VERSION {
         return Err(IoError::Device);
     }
     let cipher = ChaCha20Poly1305::new((&*key(prf)).into());
-    let aad = aad(name);
+    let aad = aad(device, name);
     let plain = cipher
         .decrypt(
             &(*nonce).into(),
@@ -99,17 +118,21 @@ pub fn open(prf: &[u8; 32], name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u
 pub struct Keys {
     /// The passkey's PRF output, if there is a passkey.
     prf: Option<Rc<Zeroizing<[u8; 32]>>>,
+    /// The device's name.
+    device: Rc<str>,
     files: Files,
     /// Secrets held for this session only, without a passkey.
     memory: Rc<RefCell<BTreeMap<String, Zeroizing<Vec<u8>>>>>,
 }
 
 impl Keys {
-    /// Keys sealed under the passkey whose PRF output is `prf`, kept in
-    /// `files`; or, without one, in memory for this session only.
-    pub fn new(prf: Option<[u8; 32]>, files: Files) -> Self {
+    /// Keys of device `device`, sealed under the passkey whose PRF output
+    /// is `prf`, kept in `files`; or, without one, in memory for this
+    /// session only.
+    pub fn new(prf: Option<[u8; 32]>, device: &str, files: Files) -> Self {
         Self {
             prf: prf.map(|p| Rc::new(Zeroizing::new(p))),
+            device: device.into(),
             files,
             memory: Rc::default(),
         }
@@ -139,7 +162,7 @@ impl SecretStore for Secret {
     fn load(&mut self) -> Result<Vec<u8>, IoError> {
         match &self.keys.prf {
             Some(prf) => match self.keys.files.get(&[PREFIX, &self.name].concat()) {
-                Some(sealed) => Ok(open(prf, &self.name, &sealed)?.to_vec()),
+                Some(sealed) => Ok(open(prf, &self.keys.device, &self.name, &sealed)?.to_vec()),
                 None => Ok(Vec::new()),
             },
             None => Ok(self
@@ -155,7 +178,7 @@ impl SecretStore for Secret {
     fn replace(&mut self, secrets: &[u8]) -> Result<(), IoError> {
         match &self.keys.prf {
             Some(prf) => {
-                let sealed = seal(prf, &self.name, secrets)?;
+                let sealed = seal(prf, &self.keys.device, &self.name, secrets)?;
                 self.keys.files.put(&[PREFIX, &self.name].concat(), sealed);
             }
             None => {
@@ -177,26 +200,32 @@ mod tests {
     #[test]
     fn sealed_secrets_open_only_as_sealed() {
         let (prf, other) = ([1; 32], [2; 32]);
-        let sealed = seal(&prf, "device", b"secret").unwrap();
-        assert_eq!(open(&prf, "device", &sealed).unwrap().as_slice(), b"secret");
-        assert!(open(&other, "device", &sealed).is_err());
-        assert!(open(&prf, "roots", &sealed).is_err());
+        let sealed = seal(&prf, "a", "device", b"secret").unwrap();
+        assert_eq!(
+            open(&prf, "a", "device", &sealed).unwrap().as_slice(),
+            b"secret"
+        );
+        assert!(open(&other, "a", "device", &sealed).is_err());
+        assert!(open(&prf, "a", "roots", &sealed).is_err());
+        // Another device's, though under the same passkey on the same site.
+        assert!(open(&prf, "b", "device", &sealed).is_err());
+        assert!(open(&prf, "ad", "evice", &sealed).is_err());
         let mut changed = sealed.clone();
         *changed.last_mut().unwrap() ^= 1;
-        assert!(open(&prf, "device", &changed).is_err());
+        assert!(open(&prf, "a", "device", &changed).is_err());
         let mut version = sealed.clone();
         *version.first_mut().unwrap() = 2;
-        assert!(open(&prf, "device", &version).is_err());
-        assert!(open(&prf, "device", &[]).is_err());
+        assert!(open(&prf, "a", "device", &version).is_err());
+        assert!(open(&prf, "a", "device", &[]).is_err());
         // A fresh nonce each time.
-        assert_ne!(seal(&prf, "device", b"secret").unwrap(), sealed);
+        assert_ne!(seal(&prf, "a", "device", b"secret").unwrap(), sealed);
         assert!(!sealed.windows(6).any(|w| w == b"secret"));
     }
 
     #[test]
     fn with_a_passkey_keys_are_kept_sealed() {
         let files = Files::default();
-        let keys = Keys::new(Some([3; 32]), files.clone());
+        let keys = Keys::new(Some([3; 32]), "a", files.clone());
         assert!(keys.kept());
         let mut s = keys.open("device");
         assert!(s.load().unwrap().is_empty());
@@ -209,11 +238,11 @@ mod tests {
         assert_eq!(name, "keys/device");
         assert!(!sealed.windows(6).any(|w| w == b"secret"));
         // Next visit, with the same passkey.
-        let again = Keys::new(Some([3; 32]), files.clone());
+        let again = Keys::new(Some([3; 32]), "a", files.clone());
         assert_eq!(again.open("device").load().unwrap(), b"secret");
         // Another passkey opens nothing.
         assert!(
-            Keys::new(Some([4; 32]), files)
+            Keys::new(Some([4; 32]), "a", files)
                 .open("device")
                 .load()
                 .is_err()
@@ -223,7 +252,7 @@ mod tests {
     #[test]
     fn without_a_passkey_keys_stay_in_memory() {
         let files = Files::default();
-        let keys = Keys::new(None, files.clone());
+        let keys = Keys::new(None, "a", files.clone());
         assert!(!keys.kept());
         keys.open("device").replace(b"secret").unwrap();
         assert_eq!(keys.open("device").load().unwrap(), b"secret");
@@ -231,7 +260,7 @@ mod tests {
         assert!(files.is_empty());
         // The next session has none.
         assert!(
-            Keys::new(None, files)
+            Keys::new(None, "a", files)
                 .open("device")
                 .load()
                 .unwrap()
