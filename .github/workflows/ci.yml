@@ -96,6 +96,14 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # Diagnosis: on Windows the extension runner's tests ended in an access
+      # violation; one at a time, the log shows which.
+      - name: Extension runner, one test at a time
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --locked -p kontor-ext --lib -- --test-threads=1 --nocapture
       - run: cargo test --workspace --locked
 
   browser:

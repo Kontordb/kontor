@@ -47,7 +47,7 @@ jobs:
       - name: Run the C ABI's tests under Miri
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
-        run: cargo +nightly miri test --locked -p kontor-ffi --lib c::
+        run: cargo +nightly miri test --locked -p kontor-ffi --lib "c::"
 
   fuzz:
     name: long fuzzing run

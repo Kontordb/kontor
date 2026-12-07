@@ -259,10 +259,13 @@ fn empty_pages(n: u32) -> Vec<u8> {
     r
 }
 
-/// The peak resident size in KiB since the last reset.
+/// The peak resident size in KiB since the last reset, where Linux says
+/// it; 0 elsewhere.
 #[expect(clippy::disallowed_methods, reason = "a test measures its own process")]
 fn peak_kib() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
     let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
     let n = line.split_whitespace().nth(1).unwrap();
     n.parse().unwrap()
@@ -270,7 +273,8 @@ fn peak_kib() -> u64 {
 
 #[expect(clippy::disallowed_methods, reason = "a test measures its own process")]
 fn reset_peak() {
-    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    // Only Linux has it; elsewhere the test checks the refusal alone.
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
 }
 
 /// Fixed. Claim 1: each empty page in a request became a whole page in
