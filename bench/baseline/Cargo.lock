@@ -1224,14 +1224,14 @@ dependencies = [
 
 [[package]]
 name = "kontor-caps"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-types",
 ]
 
 [[package]]
 name = "kontor-client"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-crypto"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
@@ -1267,14 +1267,14 @@ dependencies = [
 
 [[package]]
 name = "kontor-exec"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-caps",
 ]
 
 [[package]]
 name = "kontor-ext"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-ir",
  "wasmi",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-host-std"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "ed25519-dalek",
@@ -1296,14 +1296,14 @@ dependencies = [
 
 [[package]]
 name = "kontor-ir"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "kontor-kv"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-caps",
  "kontor-client",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-log"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-node"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-page"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-caps",
  "kontor-crypto",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-query"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-ir",
  "kontor-types",
@@ -1354,7 +1354,7 @@ dependencies = [
 
 [[package]]
 name = "kontor-sim"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "kontor-caps",
  "kontor-exec",
@@ -1363,11 +1363,11 @@ dependencies = [
 
 [[package]]
 name = "kontor-types"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 
 [[package]]
 name = "kontor-witness"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "ed25519-dalek",
  "kontor-caps",

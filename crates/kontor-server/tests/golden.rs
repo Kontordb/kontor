@@ -144,6 +144,8 @@ INSERT INTO app.regional VALUES (1, 'us', 20);
 BEGIN;
 DELETE FROM app.items;
 ROLLBACK;
+
+CREATE TABLE app.later (id INT PRIMARY KEY, note TEXT);
 ";
 
 /// What the files must answer: each query and, in `write_golden`, what it
@@ -243,7 +245,14 @@ fn write_golden() {
     }
     std::fs::write(dir.join("answers"), recorded).unwrap();
     std::fs::write(dir.join("clients"), format!("{}\n{log}\n", common::hex(id))).unwrap();
-    drop((node, witness));
+
+    // A write queued while the node was away, sealed on the device.
+    drop(node);
+    let later = "INSERT INTO app.later VALUES (1, 'queued')";
+    assert_eq!(kontor(&device, &["sql", later], "").unwrap(), "1 changed\n");
+    let queued = kontor(&device, &["queued"], "").unwrap();
+    assert_eq!(queued.lines().count(), 2, "{queued}");
+    drop(witness);
 }
 
 fn strs(v: &[String]) -> Vec<&str> {
@@ -332,6 +341,19 @@ fn reads_what_earlier_versions_wrote() {
             let now = kontor(&device, &["sql", q], "").unwrap();
             assert_eq!(&now, answer, "{version}: {q}");
         }
+
+        // The write it queued is sent: by now on its own if it is young
+        // enough, or when its owner says so.
+        let queued = kontor(&device, &["queued"], "").unwrap();
+        for l in queued.lines().skip(1) {
+            let id = l.split('\t').next().unwrap();
+            kontor(&device, &["resolve", id, "submit"], "").unwrap();
+        }
+        assert_eq!(
+            kontor(&device, &["sql", "SELECT * FROM app.later"], "").unwrap(),
+            "id\tnote\n1\tqueued\n",
+            "{version}"
+        );
 
         // It takes writes, and the members are who they were.
         let insert = "INSERT INTO app.people (id, name, age) VALUES (6, 'Flo', 60)";

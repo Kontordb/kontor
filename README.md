@@ -13,10 +13,12 @@ This repository is the code. The specification lives in
 [Kontordb/spec](https://github.com/Kontordb/spec); commits reference its
 decision IDs (`D-n`).
 
-Status: **v0.1.0**, milestone **M1** (a secure single node, as a preview), following
-[spec doc 15](https://github.com/Kontordb/spec/blob/master/docs/15-m1-plan.md).
-**Do not trust it with data you need:** nothing has been reviewed by others, and
-formats still change.
+Status: **v1.0.0-rc.1**, milestone **M2** (the full first release, as a release
+candidate), following
+[spec doc 17](https://github.com/Kontordb/spec/blob/master/docs/17-m2-plan.md).
+Its formats are frozen: what it writes, every later build reads. **1.0.0 waits
+for an external security audit;** until then, nobody outside the project has
+reviewed it.
 
 ## Documentation
 

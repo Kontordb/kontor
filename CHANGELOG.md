@@ -3,7 +3,16 @@
 Decision IDs (`D-n`) refer to the specification,
 [Kontordb/spec](https://github.com/Kontordb/spec).
 
-## [Unreleased]
+## [1.0.0-rc.1] - 2026-12-07
+
+The first release candidate: milestone M2, the full first release
+([spec doc 17](https://github.com/Kontordb/spec/blob/master/docs/17-m2-plan.md)).
+Its formats are frozen: the node's, the witness's and a device's files,
+the wire, and the IR, as the golden files hold them, are read by every
+later build. AI agents attacked it before the release (D-243); nobody
+outside the project has reviewed it, and **1.0.0 waits for an external
+security audit** (D-101, D-251). Release candidates are on GitHub only,
+signed with the project's minisign key (`release/minisign.pub`).
 
 ### Added
 
@@ -281,7 +290,8 @@ a test that failed first:
 - **The library.** A UniFFI keystore that fails gives an error rather than
   aborting. Closing a shared domain waits until it is closed and its last
   check with the witness is done. One engine at a time has a device's
-  directory: a second says the device is in use.
+  directory, the library or the `kontor` program: a second says the
+  device is in use.
 - **The browser.** Secrets are saved before the pages written after them;
   two stores over one storage no longer write over each other; a device
   loads its pages from where it kept them; sealed secrets are bound to
