@@ -1,7 +1,7 @@
 //! Kontor from other languages: through the UniFFI interface, and through
 //! the C ABI as a C program calls it, against a node in another process.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(unsafe_code, reason = "it calls the C ABI as C does (UNSAFE.md)")]
 #![expect(
     clippy::unwrap_used,

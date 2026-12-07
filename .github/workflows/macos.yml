@@ -1,8 +1,11 @@
-# The full test suite on macOS (spec doc 15 §2). Only on request: GitHub counts
-# each macOS minute of a private repository as ten.
+# The full test suite on macOS (spec doc 15 §2), on every push (spec doc 17
+# W14: the user chose native CI for every M2 platform, though GitHub counts
+# each macOS minute of a private repository as ten).
 name: macOS
 
 on:
+  push:
+    branches: [master]
   workflow_dispatch:
 
 permissions:

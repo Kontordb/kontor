@@ -2,7 +2,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 
 use kontor_caps::{IoError, SecretStore};
@@ -42,11 +41,7 @@ impl FileSecrets {
 
     fn write(&self, secrets: &[u8]) -> io::Result<()> {
         let new = self.path.with_extension("new");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut f = crate::sys::private(OpenOptions::new().write(true).create(true).truncate(true))
             .open(&new)?;
         f.write_all(secrets)?;
         f.sync_all()?;
@@ -57,7 +52,7 @@ impl FileSecrets {
         };
         std::fs::rename(&new, &self.path)?;
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            File::open(dir)?.sync_all()?;
+            crate::sys::sync_dir(dir)?;
         }
         if let Some(mut f) = old {
             let len = usize::try_from(f.metadata()?.len()).map_err(io::Error::other)?;
@@ -81,7 +76,6 @@ impl SecretStore for FileSecrets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     #[expect(clippy::disallowed_methods, reason = "looks at the files it made")]
@@ -97,8 +91,12 @@ mod tests {
         s.replace(b"second").unwrap();
         assert_eq!(s.load(), Ok(b"second".to_vec()));
         assert_eq!(std::fs::read(dir.join("old")).unwrap(), [0; 12]);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

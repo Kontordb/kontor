@@ -6,13 +6,13 @@
 
 extern crate alloc;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod cli;
 pub mod import;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod session;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use session::{Answer, Error, Kontor, Shared, Value};
 
 use core::fmt::Write as _;

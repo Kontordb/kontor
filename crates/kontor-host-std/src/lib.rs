@@ -14,7 +14,7 @@
 //! - [`HttpLog`]: a tiled transparency log that others run, likewise.
 //! - [`SystemWallClock`] and [`SystemMonotonicClock`]: the system clocks.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 extern crate alloc;
 
@@ -23,6 +23,7 @@ mod entropy;
 mod file_store;
 mod http;
 mod secrets;
+mod sys;
 mod tls;
 
 pub use clock::{SystemMonotonicClock, SystemWallClock};

@@ -1,6 +1,6 @@
 //! A client in this process and a storage node in another.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -332,59 +332,62 @@ fn rows_are_imported() {
             .contains("no column nope")
     );
 
-    // From a table of an SQLite file, through the sqlite3 program.
-    let file = dir.join("old.db");
-    let made = Command::new("sqlite3")
-        .arg(&file)
-        .arg(
-            "CREATE TABLE people (id INTEGER, name TEXT, active INTEGER, tag BLOB, ref BLOB, region TEXT);
-             INSERT INTO people VALUES (10, 'it''s', 1, X'0aff', NULL, 'us'), (11, 'k', NULL, NULL, NULL, 'eu');",
-        )
-        .status()
-        .unwrap();
-    assert!(made.success());
-    let from = [
-        "import",
-        "app.people",
-        "--sqlite",
-        file.to_str().unwrap(),
-        "--from",
-        "people",
-    ];
-    assert_eq!(kontor(&me, &from, "").unwrap(), "2 rows\n");
-    let missing = [
-        "import",
-        "app.people",
-        "--sqlite",
-        file.to_str().unwrap(),
-        "--from",
-        "nope",
-    ];
-    assert!(
-        kontor(&me, &missing, "")
-            .unwrap_err()
-            .contains("no such table")
-    );
-    // One that does not fit fails, and sqlite3 is not left waiting.
-    let wrong = Command::new("sqlite3")
-        .arg(&file)
-        .arg(
-            "CREATE TABLE many (id, name, active, tag, ref, region);
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
-             INSERT INTO many SELECT 'x' || i, 'n', NULL, NULL, NULL, 'eu' FROM n;",
-        )
-        .status()
-        .unwrap();
-    assert!(wrong.success());
-    let many = [
-        "import",
-        "app.people",
-        "--sqlite",
-        file.to_str().unwrap(),
-        "--from",
-        "many",
-    ];
-    assert!(kontor(&me, &many, "").unwrap_err().contains("not int: x1"));
+    // From a table of an SQLite file, through the sqlite3 program, which
+    // Windows machines may lack.
+    if cfg!(unix) || Command::new("sqlite3").arg("-version").status().is_ok() {
+        let file = dir.join("old.db");
+        let made = Command::new("sqlite3")
+            .arg(&file)
+            .arg(
+                "CREATE TABLE people (id INTEGER, name TEXT, active INTEGER, tag BLOB, ref BLOB, region TEXT);
+                 INSERT INTO people VALUES (10, 'it''s', 1, X'0aff', NULL, 'us'), (11, 'k', NULL, NULL, NULL, 'eu');",
+            )
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let from = [
+            "import",
+            "app.people",
+            "--sqlite",
+            file.to_str().unwrap(),
+            "--from",
+            "people",
+        ];
+        assert_eq!(kontor(&me, &from, "").unwrap(), "2 rows\n");
+        let missing = [
+            "import",
+            "app.people",
+            "--sqlite",
+            file.to_str().unwrap(),
+            "--from",
+            "nope",
+        ];
+        assert!(
+            kontor(&me, &missing, "")
+                .unwrap_err()
+                .contains("no such table")
+        );
+        // One that does not fit fails, and sqlite3 is not left waiting.
+        let wrong = Command::new("sqlite3")
+            .arg(&file)
+            .arg(
+                "CREATE TABLE many (id, name, active, tag, ref, region);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+                 INSERT INTO many SELECT 'x' || i, 'n', NULL, NULL, NULL, 'eu' FROM n;",
+            )
+            .status()
+            .unwrap();
+        assert!(wrong.success());
+        let many = [
+            "import",
+            "app.people",
+            "--sqlite",
+            file.to_str().unwrap(),
+            "--from",
+            "many",
+        ];
+        assert!(kontor(&me, &many, "").unwrap_err().contains("not int: x1"));
+    }
 
     // A subject named by a UUID can be forgotten too.
     let sql = "CREATE TABLE app.contacts (id UUID PRIMARY KEY, email TEXT)

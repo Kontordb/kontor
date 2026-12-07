@@ -10,7 +10,7 @@
 //! types come out as their text, and go in as text that SQL casts, as in
 //! `CAST($1 AS DATE)`.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 extern crate alloc;
 

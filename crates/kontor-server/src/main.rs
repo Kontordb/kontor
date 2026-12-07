@@ -30,7 +30,7 @@
 //! The node holds no keys to the data. After a storage error it exits, and
 //! recovers when started again (crash-only, D-217).
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 extern crate alloc;
 
@@ -41,7 +41,6 @@ use alloc::collections::BTreeSet;
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -172,11 +171,12 @@ fn secret(path: &Path) -> Result<[u8; 32], String> {
         OsEntropy::open()
             .and_then(|mut e| e.fill(&mut seed))
             .map_err(|_| "no randomness")?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        // On Windows, the file takes its directory's access list.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(path)
             .and_then(|mut f| f.write_all(&seed).and_then(|()| f.sync_all()))
             .map_err(fail)?;
     }

@@ -80,6 +80,12 @@ Decision IDs (`D-n`) refer to the specification,
   `Cell`, `Answer`) for Python, Swift and Kotlin, and a C ABI
   (`include/kontor.h`, in SQLite's shape) for Go. The `kontor` program
   moved into the `kontor` crate; `kontor-server` still builds it.
+- Windows and Linux on ARM64 (W14). The capabilities on an operating
+  system build on Windows: positioned reads and writes, `ProcessPrng` for
+  randomness, and files that take their directory's access list. The CI
+  tests the workspace on Windows and on Linux ARM64 on every push, and on
+  macOS too. Releases carry the programs and `libkontor_ffi` for Linux on
+  x86_64 and ARM64, macOS on ARM64 and Windows on x86_64.
 - Bindings for Python, Go, Kotlin and Swift (W13, D-20, D-61), in
   `bindings/`: thin wrappers over `kontor-ffi`, each running the same
   walkthrough against a real node in the CI's new `bindings` job.

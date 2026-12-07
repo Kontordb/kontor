@@ -16,6 +16,9 @@ rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_r
 webpki-roots = { version = "=1.0.12", default-features = false }
 zeroize = { version = "=1.9.2", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+getrandom = { version = "=0.4.3", default-features = false }
+
 [dev-dependencies]
 kontor-crypto = { path = "../kontor-crypto" }
 kontor-exec = { path = "../kontor-exec" }

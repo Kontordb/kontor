@@ -1,6 +1,7 @@
-# A release: pushing a tag `v<version>` builds the programs and publishes
-# them, with their checksums, as a GitHub release whose notes are the tag's
-# section of CHANGELOG.md. The toolchain comes from rust-toolchain.toml, and
+# A release: pushing a tag `v<version>` builds the programs and the library
+# for other languages on each platform and publishes them, with their
+# checksums, as a GitHub release whose notes are the tag's section of
+# CHANGELOG.md. The toolchain comes from rust-toolchain.toml, and
 # Cargo.lock decides every dependency.
 name: Release
 
@@ -16,9 +17,19 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  linux:
-    name: Linux x86_64
-    runs-on: ubuntu-24.04
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { name: x86_64-linux, os: ubuntu-24.04 }
+          - { name: aarch64-linux, os: ubuntu-24.04-arm }
+          - { name: aarch64-macos, os: macos-latest }
+          - { name: x86_64-windows, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
@@ -28,15 +39,44 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           test "v$version" = "$GITHUB_REF_NAME"
       - name: Build
-        run: cargo build --release --locked -p kontor-server --bins
+        run: cargo build --release --locked -p kontor-server --bins -p kontor-ffi
       - name: Package
         run: |
-          name="kontor-${GITHUB_REF_NAME}-x86_64-linux"
-          mkdir "$name"
-          cp target/release/kontor target/release/kontor-server "$name/"
+          name="kontor-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          mkdir -p "$name/lib" "$name/include"
           cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "$name/"
-          tar -czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > SHA256SUMS
+          cp crates/kontor-ffi/include/kontor.h "$name/include/"
+          case "${{ matrix.name }}" in
+            *windows)
+              cp target/release/kontor.exe target/release/kontor-server.exe "$name/"
+              cp target/release/kontor_ffi.dll target/release/kontor_ffi.dll.lib target/release/kontor_ffi.lib "$name/lib/"
+              7z a "$name.zip" "$name" ;;
+            *macos)
+              cp target/release/kontor target/release/kontor-server "$name/"
+              cp target/release/libkontor_ffi.a target/release/libkontor_ffi.dylib "$name/lib/"
+              tar -czf "$name.tar.gz" "$name" ;;
+            *)
+              cp target/release/kontor target/release/kontor-server "$name/"
+              cp target/release/libkontor_ffi.a target/release/libkontor_ffi.so "$name/lib/"
+              tar -czf "$name.tar.gz" "$name" ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            kontor-v*.tar.gz
+            kontor-v*.zip
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+      - name: Checksums
+        run: sha256sum kontor-v*.tar.gz kontor-v*.zip > SHA256SUMS
       - name: Notes
         run: |
           awk -v v="${GITHUB_REF_NAME#v}" '
@@ -50,4 +90,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --title "Kontor $GITHUB_REF_NAME" \
             --notes-file notes.md --prerelease \
-            kontor-*.tar.gz SHA256SUMS
+            kontor-v*.tar.gz kontor-v*.zip SHA256SUMS

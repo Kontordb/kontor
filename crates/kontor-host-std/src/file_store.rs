@@ -12,7 +12,6 @@ use alloc::rc::Rc;
 use core::cell::Cell;
 use std::fs::{DirBuilder, File};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use kontor_caps::{BlockReader, BlockStore, IoError, PageBuf, SegmentPos, Share, Synced};
@@ -161,11 +160,12 @@ impl Inner {
             return Err(IoError::OutOfRange);
         }
         let f = self.files.get(&at.segment()).ok_or(IoError::OutOfRange)?;
-        f.read_exact_at(buf.as_bytes_mut(), self.offset(at.slot())?)
-            .map_err(|e| match e.kind() {
+        crate::sys::read_exact_at(f, buf.as_bytes_mut(), self.offset(at.slot())?).map_err(|e| {
+            match e.kind() {
                 io::ErrorKind::UnexpectedEof => IoError::OutOfRange,
                 _ => IoError::Device,
-            })
+            }
+        })
     }
 
     fn append(&mut self, page: &PageBuf) -> Result<SegmentPos, IoError> {
@@ -181,11 +181,12 @@ impl Inner {
             self.new_files = true;
         }
         let f = self.files.get(&at.segment()).ok_or(IoError::Device)?;
-        f.write_all_at(page.as_bytes(), self.offset(at.slot())?)
-            .map_err(|e| match e.raw_os_error() {
-                Some(28) => IoError::Full,
+        crate::sys::write_all_at(f, page.as_bytes(), self.offset(at.slot())?).map_err(
+            |e| match e.kind() {
+                io::ErrorKind::StorageFull => IoError::Full,
                 _ => IoError::Device,
-            })?;
+            },
+        )?;
         self.dirty.insert(at.segment());
         let slot = at.slot().checked_add(1).ok_or(IoError::Full)?;
         self.next = if slot >= self.slots_per_segment {
@@ -208,9 +209,7 @@ impl Inner {
             }
         }
         if self.new_files {
-            File::open(&self.dir)
-                .and_then(|d| d.sync_all())
-                .map_err(device)?;
+            crate::sys::sync_dir(&self.dir).map_err(device)?;
             self.new_files = false;
         }
         Ok(Synced::after_durable_barrier(self.last))
