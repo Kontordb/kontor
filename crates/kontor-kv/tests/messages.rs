@@ -11,6 +11,10 @@ extern crate alloc;
 
 #[path = "messages/byzantine.rs"]
 mod byzantine;
+#[path = "messages/delegates.rs"]
+mod delegates;
+#[path = "messages/offline.rs"]
+mod offline;
 
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
@@ -77,10 +81,17 @@ struct Wire {
     /// and the node with it, into `parked`.
     lose_writes: Rc<Cell<bool>>,
     parked: Rc<Cell<Option<Server>>>,
-    /// Holds back requests for transactions (request 5), as a network
-    /// that delivers them late.
+    /// Holds back the next request for a transaction (request 5), as a
+    /// network that delivers it late, and the node with it, into `parked`.
     hold: Rc<Cell<bool>>,
     held: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// Loses the answer to the next request for a transaction, whatever
+    /// it is, and the node with it, into `parked`.
+    lose_next: Rc<Cell<bool>>,
+    /// Every request for a transaction that reached the wire, with the
+    /// first byte of the node's answer (`None`: held back) and whether
+    /// the answer reached the client.
+    orders: Rc<RefCell<Vec<Order>>>,
 }
 
 type Forge = Box<dyn FnMut(&[u8], &mut Vec<u8>)>;
@@ -133,8 +144,17 @@ impl Wire {
             parked: Rc::clone(&self.parked),
             hold: Rc::clone(&self.hold),
             held: Rc::clone(&self.held),
+            lose_next: Rc::clone(&self.lose_next),
+            orders: Rc::clone(&self.orders),
         }
     }
+}
+
+/// A request for a transaction, as the wire saw it.
+struct Order {
+    request: Vec<u8>,
+    said: Option<u8>,
+    heard: bool,
 }
 
 impl Wire {
@@ -154,16 +174,33 @@ impl Transport for Wire {
             return Ok(vec![0]);
         }
         self.link.trip().await.map_err(KvError::Io)?;
-        if self.hold.get() && request.first() == Some(&5) {
-            self.held.borrow_mut().push(request.to_vec());
-            return Err(KvError::Io(IoError::Device));
-        }
         // No node: it cannot be reached.
         let mut node = self.node.take().ok_or(KvError::Io(IoError::Device))?;
+        let order = request.first() == Some(&5);
+        if order && self.hold.replace(false) {
+            self.held.borrow_mut().push(request.to_vec());
+            self.orders.borrow_mut().push(Order {
+                request: request.to_vec(),
+                said: None,
+                heard: false,
+            });
+            self.parked.set(Some(node));
+            return Err(KvError::Io(IoError::Device));
+        }
         let mut answer = serve::<S, _>(&mut node, self.device.get(), request).await;
-        if self.lose_writes.get() && request.first() == Some(&5) && answer.first() == Some(&0) {
-            // The node ordered it; then the answer is lost, and the node
-            // cannot be reached until the test brings it back.
+        let lost = order
+            && (self.lose_next.replace(false)
+                || (self.lose_writes.get() && answer.first() == Some(&0)));
+        if order {
+            self.orders.borrow_mut().push(Order {
+                request: request.to_vec(),
+                said: answer.first().copied(),
+                heard: !lost,
+            });
+        }
+        if lost {
+            // The node acted; then the answer is lost, and the node cannot
+            // be reached until the test brings it back.
             self.parked.set(Some(node));
             return Err(KvError::Io(IoError::Device));
         }
@@ -216,6 +253,8 @@ impl World {
                 parked: Rc::default(),
                 hold: Rc::default(),
                 held: Rc::default(),
+                lose_next: Rc::default(),
+                orders: Rc::default(),
             },
             disk,
             clock,
@@ -2435,7 +2474,7 @@ fn a_discarded_write_that_arrives_late_is_not_ordered() {
         w.wire.hold.set(true);
         let report = c.submit_tentative(&w.dave, NOW, WINDOW).await;
         assert!(matches!(report.stopped, Some(KvError::Io(_))));
-        w.wire.hold.set(false);
+        w.wire.node.set(w.wire.parked.take());
 
         // The replacement is ordered, and its answer lost: nothing is
         // decided yet.

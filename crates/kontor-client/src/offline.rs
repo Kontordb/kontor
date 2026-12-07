@@ -70,6 +70,11 @@ impl<S: CipherSuite> Tentative<S> {
         self.prepared.author()
     }
 
+    /// Its author's sequence number for it.
+    pub fn seq(&self) -> Seq {
+        self.prepared.envelope.statement().seq
+    }
+
     /// The version it read.
     pub fn read_version(&self) -> Version {
         self.prepared.envelope.statement().read_version

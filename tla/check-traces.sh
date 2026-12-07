@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Validates simulator traces (spec doc 06 §4): seed-* against SingleNodeCommit,
-# and byzantine-* against ClientNode.
+# byzantine-* against ClientNode, offline-* against OfflineSubmission, and
+# delegation-* against Delegation.
 #
 #   KONTOR_SIM_TRACE_DIR=<dir> cargo test --release -p kontor-kv
 #   tla/check-traces.sh <tla2tools.jar> <dir>
@@ -18,12 +19,14 @@ count=0
 tlc() {
   local module=SingleNodeCommitTrace
   [[ $1 == */byzantine-* ]] && module=ClientNodeTrace
+  [[ $1 == */offline-* ]] && module=OfflineSubmissionTrace
+  [[ $1 == */delegation-* ]] && module=DelegationTrace
   rm -rf "$1/states"
   java -XX:+UseParallelGC -DTLA-Library="$1" -cp "$jar" tlc2.TLC -noGenerateSpecTE \
     -deadlock -workers "$2" -metadir "$1/states" \
     -config "$here/$module.cfg" "$here/$module.tla" 2>&1 || true
 }
-for t in "$dir"/{seed,byzantine}-*/SimTrace.tla; do
+for t in "$dir"/{seed,byzantine,offline,delegation}-*/SimTrace.tla; do
   [ -e "$t" ] || continue
   seed_dir=$(dirname "$t")
   count=$((count + 1))

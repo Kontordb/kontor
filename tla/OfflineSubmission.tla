@@ -170,11 +170,12 @@ Answer(a) ==
                 /\ Settle(a.id, "aborted") /\ UNCHANGED seen
          [] a.says = "duplicate" /\ ClientChecksLog ->
                 \* It follows the log to find the write: there, it was
-                \* committed; if not, its id went to an empty write, which
-                \* only a discard sends, or to nothing this device sent.
+                \* committed; if its id went to a replacement instead, which
+                \* only a discard sends (perhaps an earlier one whose answer
+                \* was lost), it was discarded.
                 /\ seen' = Len(log)
                 /\ Settle(a.id, IF Ordered(a.id) THEN "committed"
-                                ELSE IF a.void THEN "discarded" ELSE "aborted")
+                                ELSE IF Used(a.id) THEN "discarded" ELSE "aborted")
          [] a.says = "duplicate" ->
                 /\ Settle(a.id, "aborted") /\ UNCHANGED seen
     /\ UNCHANGED <<log, sent, net, online, nextId, others>>

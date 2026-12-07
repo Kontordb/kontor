@@ -33,6 +33,11 @@ jobs:
           KONTOR_SIM_SEEDS: "3000"
           KONTOR_SIM_FROM: ${{ github.run_number }}000000
         run: cargo test --release --locked -p kontor-kv --test sim -- --nocapture
+      - name: Offline clients and delegates, 3000 seeds
+        env:
+          KONTOR_SIM_SEEDS: "3000"
+          KONTOR_SIM_FROM: ${{ github.run_number }}000000
+        run: cargo test --release --locked -p kontor-kv --test messages -- many_runs queued_writes_settle
 
   miri:
     name: Miri on the C ABI

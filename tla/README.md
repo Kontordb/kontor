@@ -22,7 +22,7 @@ so these are bounded checks, not proofs. Two things keep them honest:
 | | `MCClientNode_author.cfg`, `_replay.cfg` | Clients that do not check who signed an entry, or whether they have seen it | Fail `Authentic`, `Once` |
 | | `MCClientNode_proof.cfg` | A witness that signs any history that is long enough | Fails `Agreement` |
 | | `MCClientNode_unasked.cfg` | What clients know without asking a witness | Fails `AgreementUnasked` |
-| `OfflineSubmission.tla` | `MCOfflineSubmission.cfg` | A device queues writes offline and sends them later, while another client writes; requests can arrive late, answers can be lost, and the application discards writes. Nothing is ordered twice (`Once`) or lost (`NoLoss`); a write reported committed is in the log (`CommittedTrue`) and one reported aborted or discarded is not, then or ever (`RefusedTrue`); what is ordered is serializable. | Pass: 36.7 M distinct states (about 6 minutes) |
+| `OfflineSubmission.tla` | `MCOfflineSubmission.cfg` | A device queues writes offline and sends them later, while another client writes; requests can arrive late, answers can be lost, and the application discards writes. Nothing is ordered twice (`Once`) or lost (`NoLoss`); a write reported committed is in the log (`CommittedTrue`) and one reported aborted or discarded is not, then or ever (`RefusedTrue`); what is ordered is serializable. | Pass: 36.4 M distinct states (about 6 minutes) |
 | | `MCOfflineSubmission_dedup.cfg` | A node that orders a transaction number twice | Fails `Once` |
 | | `MCOfflineSubmission_validate.cfg` | A node that does not check read sets | Fails `Serializable` |
 | | `MCOfflineSubmission_checklog.cfg` | A client that reports a duplicate as aborted without looking in the log | Fails `RefusedTrue` |
@@ -85,7 +85,34 @@ and switches between them at random. The trace has every entry a client
 followed, and every request to the witness with the status it answered.
 `ClientNodeTrace.tla` has to give the same answers.
 
+`crates/kontor-kv/tests/messages/offline.rs` does it for
+`OfflineSubmission`: a device queues writes, sends, resends and discards
+them over a wire that holds requests back (delivering them later) and
+loses answers, while another client writes. The trace has each write
+queued and the version it read, each request for a transaction that
+reached the wire and the node's answer, each lost answer, and what the
+device said became of each write; `OfflineSubmissionTrace.tla` leaves
+open only when the device follows the log, gives up waiting or
+reconnects. The test also checks, without TLC, that each write reported
+committed is in the log and no other is (a row only that write writes).
+`crates/kontor-kv/tests/messages/delegates.rs` does it for `Delegation`:
+hours pass, epochs rotate, an admin delegates a random range, members
+and the delegate write, the delegation is ended or its delegate revoked,
+and the delegate reads entries. `DelegationTrace.tla` has to allow every
+write and read that happened, and refuse every write that was refused.
+Both run 3,000 seeds per range in the gate and fresh seeds each night,
+next to the engine's.
+
 What it has caught so far:
+
+- **A model rule the code got right.** The first offline traces failed
+  where a write was sent again after a discard whose answer was lost: the
+  node said its number was used, by the replacement, and the device
+  reported the write discarded where the model said aborted. Discarded is
+  the truth, and the model now says so.
+- **A node that skips the read-set check** (a mutation) passed the offline
+  test's own checks, which only compare reports with the log; 10 of 12
+  traces failed validation.
 
 - **A deviation the simulation passed.** With the engine mutated to sync
   only the first mirror, seeds 0 and 1 still passed the simulation (one
