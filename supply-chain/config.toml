@@ -727,22 +727,22 @@ criteria = "no-ambient-authority"
 notes = "Not reviewed. Parser and evaluator for Cargo's flavor of Semantic Versioning. Used at build time, through rustc_version. Published by dtolnay."
 
 [[exemptions.serde]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.serde_core]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "no-ambient-authority"
 notes = "Not reviewed. Serde traits only, with no support for derive -- use the `serde` crate instead. Used by tests or tools, through serde, serde_json. Published by dtolnay."
 
 [[exemptions.serde_derive]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "no-ambient-authority"
 notes = "Never built: no target in deny.toml pulls it in, for code, build scripts or tests."
 
 [[exemptions.serde_json]]
-version = "1.0.154"
+version = "1.0.157"
 criteria = "no-ambient-authority"
 notes = "Not reviewed. A JSON serialization file format. Used by tests or tools, through hax-lib-macros-types, kontor-crypto. Published by dtolnay."
 
@@ -1013,8 +1013,8 @@ notes = "Never built: no target in deny.toml pulls it in, for code, build script
 
 [[exemptions.windows-sys]]
 version = "0.61.2"
-criteria = "safe-to-run"
-notes = "Not reviewed. Only for kontor-web's tests in a browser (wasm-bindgen-test, a dev-dependency built for wasm32), which run in CI's sandboxed headless Chrome; never in what Kontor ships."
+criteria = "safe-to-deploy"
+notes = "Not reviewed. Microsoft's bindings to the Windows API. On Windows, errno, rustix and tempfile use it (tempfile through UniFFI, in kontor-ffi); kontor-web's browser tests (wasm-bindgen-test) too."
 
 [[exemptions.windows_aarch64_msvc]]
 version = "0.52.6"

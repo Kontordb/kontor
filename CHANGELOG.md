@@ -236,6 +236,10 @@ signed with the project's minisign key (`release/minisign.pub`).
 
 ### Fixed
 
+- `serde_json` 1.0.157, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 (deeply
+  nested input could overflow the stack) and RUSTSEC-2026-0659; it reaches
+  the library through OpenMLS's storage, and the tests. `serde` 1.0.229 was
+  yanked: 1.0.230.
 - A queued offline write whose answer was lost, sent again, was reported
   aborted: the client looked for it in a log it had not followed. It now
   follows the log first (found by `tla/OfflineSubmission.tla`).
