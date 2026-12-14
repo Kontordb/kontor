@@ -71,8 +71,12 @@ jobs:
           echo "RUSTFLAGS=-D warnings $map" >> "$GITHUB_ENV"
           echo "CFLAGS=-ffile-prefix-map=$GITHUB_WORKSPACE=/kontor -ffile-prefix-map=$home=/cargo" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      # Two builds: `--bins` applies to every package named, so with it
+      # cargo would build none of kontor-ffi's libraries.
       - name: Build
-        run: cargo build --release --locked -p kontor-server --bins -p kontor-ffi
+        run: |
+          cargo build --release --locked -p kontor-server --bins
+          cargo build --release --locked -p kontor-ffi
       - name: Package
         run: |
           name="kontor-${GITHUB_REF_NAME}-${{ matrix.name }}"
@@ -121,7 +125,8 @@ jobs:
               export RUSTFLAGS="-D warnings --remap-path-prefix=$PWD=/kontor --remap-path-prefix=$home=/cargo"
               export CFLAGS="-ffile-prefix-map=$PWD=/kontor -ffile-prefix-map=$home=/cargo"
               export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-              cargo build --release --locked -p kontor-server --bins -p kontor-ffi
+              cargo build --release --locked -p kontor-server --bins
+              cargo build --release --locked -p kontor-ffi
             )
           done
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
