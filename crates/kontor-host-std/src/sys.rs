@@ -62,7 +62,7 @@ pub(crate) fn write_all_at(f: &File, mut buf: &[u8], mut offset: u64) -> io::Res
     clippy::disallowed_methods,
     reason = "used by the BlockStore and SecretStore capabilities (D-66)"
 )]
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
@@ -70,7 +70,7 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 /// directory cannot be flushed through std, so this does nothing; the files'
 /// own flushes are what count.
 #[cfg(windows)]
-pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
+pub fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 

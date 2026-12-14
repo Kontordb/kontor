@@ -46,7 +46,8 @@ impl FileHeads {
         f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(&new, &path)?;
-        File::open(&self.dir)?.sync_all()
+        // Windows opens no directory as a file: this flushes it where it can.
+        kontor_host_std::sync_dir(&self.dir)
     }
 }
 

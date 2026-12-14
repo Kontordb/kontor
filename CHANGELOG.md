@@ -236,6 +236,9 @@ signed with the project's minisign key (`release/minisign.pub`).
 
 ### Fixed
 
+- On Windows, a witness could not keep what it had seen: after replacing
+  its file it opened its directory to flush it, which Windows refuses. It
+  now flushes the directory only where the system can.
 - `serde_json` 1.0.157, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 (deeply
   nested input could overflow the stack) and RUSTSEC-2026-0659; it reaches
   the library through OpenMLS's storage, and the tests. `serde` 1.0.229 was

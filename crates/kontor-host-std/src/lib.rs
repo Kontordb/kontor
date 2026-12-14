@@ -32,4 +32,5 @@ pub use entropy::OsEntropy;
 pub use file_store::FileBlockStore;
 pub use http::{HttpLog, HttpWitness};
 pub use secrets::FileSecrets;
+pub use sys::sync_dir;
 pub use tls::{Request, TlsDialer, TlsLink, TlsServer, TransportKey, usable};
