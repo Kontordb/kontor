@@ -334,7 +334,8 @@ fn rows_are_imported() {
 
     // From a table of an SQLite file, through the sqlite3 program, which
     // Windows machines may lack.
-    if cfg!(unix) || Command::new("sqlite3").arg("-version").status().is_ok() {
+    let sqlite = cfg!(unix) || Command::new("sqlite3").arg("-version").status().is_ok();
+    if sqlite {
         let file = dir.join("old.db");
         let made = Command::new("sqlite3")
             .arg(&file)
@@ -401,14 +402,17 @@ fn rows_are_imported() {
     kontor(&me, &["tend"], "").unwrap();
     let left = ["sql", "SELECT email FROM app.contacts"];
     assert_eq!(kontor(&me, &left, "").unwrap(), "email\nb\n");
-    let some = [
-        "sql",
-        "SELECT id, name, active, tag FROM app.people WHERE id >= 10 ORDER BY id",
-    ];
-    assert_eq!(
-        kontor(&me, &some, "").unwrap(),
-        "id\tname\tactive\ttag\n10\tit's\ttrue\t0aff\n11\tk\tNULL\tNULL\n"
-    );
+    // The rows from SQLite are still there, if they were imported.
+    if sqlite {
+        let some = [
+            "sql",
+            "SELECT id, name, active, tag FROM app.people WHERE id >= 10 ORDER BY id",
+        ];
+        assert_eq!(
+            kontor(&me, &some, "").unwrap(),
+            "id\tname\tactive\ttag\n10\tit's\ttrue\t0aff\n11\tk\tNULL\tNULL\n"
+        );
+    }
     drop((server, notary));
 }
 

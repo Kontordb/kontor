@@ -239,6 +239,11 @@ signed with the project's minisign key (`release/minisign.pub`).
 - On Windows, a witness could not keep what it had seen: after replacing
   its file it opened its directory to flush it, which Windows refuses. It
   now flushes the directory only where the system can.
+- On Windows, a log of anchored heads did not start: it opened its file to
+  append and then cut off any entry left half written, and Windows refuses
+  to cut a file opened only to append. It now opens the file to write.
+- The import test no longer expects the rows from SQLite where `sqlite3`
+  is missing and they were never imported, as on Windows runners.
 - `serde_json` 1.0.157, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 (deeply
   nested input could overflow the stack) and RUSTSEC-2026-0659; it reaches
   the library through OpenMLS's storage, and the tests. `serde` 1.0.229 was

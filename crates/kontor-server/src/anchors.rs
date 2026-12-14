@@ -2,7 +2,7 @@
 //! after its length, synced before an entry is acknowledged.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 use kontor_host_std::HttpWitness;
@@ -41,9 +41,15 @@ impl Anchors {
             kept = kept.saturating_add(2).saturating_add(n);
             rest = after;
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // Not opened to append: Windows refuses to cut a file opened so.
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)?;
         // An entry cut short was never acknowledged.
         file.set_len(u64::try_from(kept).map_err(io::Error::other)?)?;
+        file.seek(SeekFrom::End(0))?;
         let witnesses = witnesses.into_iter().map(|w| (w, 0)).collect();
         let mut a = Self {
             log,
