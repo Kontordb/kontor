@@ -1,0 +1,3 @@
+# Check every file out byte for byte, on Windows too: the golden files of
+# frozen formats, keys and test data must not gain carriage returns.
+* -text
